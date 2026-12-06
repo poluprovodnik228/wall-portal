@@ -1,0 +1,47 @@
+# AGENT.md — Инструкции для AI-агентов в репозитории Wall Portal
+
+## 1. Контекст проекта
+
+**Wall Portal** — нативное приложение для проекционного маппинга «окна в стене» с off-axis перспективой на Rust (`wgpu` + `winit` + `egui`), поддержкой двух экранов (настройки на ноутбуке + вывод на HDMI-проектор), загрузкой мира Minecraft (`.prbm` + `LOD1` из BlueMap) и встроенным HTTPS/WSS-сервером трекинга для смартфона.
+
+Архитектурная схема всех модулей: [PROJECT_MAP.md](PROJECT_MAP.md).
+
+## 2. Стек и целевые платформы
+
+* **Язык:** Rust (`edition = "2021"`).
+* **Графика:** `wgpu 23` (`Metal` на macOS, `Vulkan` с fallback на `GL` на Linux).
+* **Окна и ввод:** `winit 0.30` (`x11` + `wayland-dlopen` на Linux, `AppKit` на macOS) + `egui 0.30` / `egui-wgpu 0.30`.
+* **Сеть/TLS:** `axum 0.7`, `axum-server 0.7` (`tls-rustls`), `rustls 0.23` (`ring`), `rcgen 0.13`, `qrcode 0.14`.
+* **Целевое железо:** встроенная графика уровня `Intel UHD Graphics 620` (macOS 12+ и Linux X11/Wayland).
+
+## 3. Команды проверки и сборки
+
+Всегда запускать после любых правок в `src/` или `assets/web/`:
+
+```zsh
+cargo test
+cargo build --release
+```
+
+При работе с git:
+* Никогда не коммитить `/target/`, `crash.log`, `runtime.log`, `*.log`, `.DS_Store`.
+* Если `git push` по HTTPS падает с `HTTP 400` на большом пакете ассетов `assets/bluemap/`, использовать:
+  ```zsh
+  git -c http.postBuffer=524288000 -c http.version=HTTP/1.1 push origin main
+  ```
+
+## 4. Критические инварианты кодовой базы
+
+1. **Выравнивание Uniform-структур WGSL (`16` байт):**
+   * Любое изменение полей `SceneUniforms`, `WeatherUniforms`, `MapperUniforms` в [src/renderer.rs](src/renderer.rs) обязано зеркально совпадать с [src/shaders.wgsl](src/shaders.wgsl) (иначе Metal/Vulkan/GL валидация упадёт).
+2. **Нулевые аллокации GPU-буферов маппера на горячем пути:**
+   * В `PortalRenderer::sync_surfaces` вершинный буфер поверхности пересоздаётся только при изменении `s.points` (`cached_points != s.points`). Не возвращай пересоздание `vertex_buf` на каждом кадре.
+3. **Размеры текстуры swapchain при ресайзе/фулскрине:**
+   * В `PortalRenderer::render_to_window` `set_viewport`, `set_scissor_rect` и `egui_wgpu::ScreenDescriptor` обязаны опираться на фактические `frame.texture.width()` и `frame.texture.height()`, а не только на `win_surf.config` (иначе `wgpu` паникует при рассинхроне с композитором Wayland/macOS).
+4. **Кроссплатформенный вывод на второй HDMI-монитор:**
+   * **macOS (`#[cfg(target_os = "macos")]`):** избегать `Fullscreen::Borderless(Some(mon))` при старте (ломает macOS Spaces); использовать безрамочное окно `WindowLevel::AlwaysOnTop` + `elevate_projector_above_menubar` (`NSWindow setLevel: 26`).
+   * **Linux (`#[cfg(not(target_os = "macos"))]`):** использовать `Fullscreen::Borderless(Some(mon))` (`xdg_toplevel::set_fullscreen` на Wayland и `_NET_WM_STATE_FULLSCREEN` на X11), плюс fallback поиска второго монитора, когда `primary_monitor()` равен `None` на Wayland, и выбор `alpha_mode` из `caps.alpha_modes`.
+5. **Синхронизация 4x4 fiducial-меток:**
+   * Коды `0x103f`, `0x11c7`, `0x11f8`, `0x164b` и геометрия `pu/pv/mw/mh` в [src/shaders.wgsl](src/shaders.wgsl), [src/renderer.rs](src/renderer.rs), [src/tracker_server.rs](src/tracker_server.rs) (`/markers`) и [assets/web/tracker.html](assets/web/tracker.html) должны меняться синхронно.
+6. **Никаких зашитых абсолютных путей пользователя:**
+   * Для ассетов и логов использовать `resolve_assets_dir` / `resolve_log_path` (`CARGO_MANIFEST_DIR`, `current_exe()`, `./assets`, `/usr/share/wall-portal/assets`), чтобы бинарник работал и на macOS, и на любом Linux-дистрибутиве.

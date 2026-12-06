@@ -1,6 +1,6 @@
-# Карта проекта Wall Portal (Rust + Metal / wgpu)
+# Карта проекта Wall Portal (Rust / wgpu: macOS Metal & Linux Vulkan/GL)
 
-Нативное macOS-приложение для проекционного маппинга «портала в стене» (off-axis перспектива + MadMapper-подобный вывод на второй HDMI-экран + встроенный HTTPS/WSS-трекер для телефона).
+Кроссплатформенное нативное приложение (macOS и Linux X11/Wayland) для проекционного маппинга «портала в стене» (off-axis перспектива + MadMapper-подобный вывод на второй HDMI-экран + встроенный HTTPS/WSS-трекер для телефона).
 
 ---
 
@@ -10,11 +10,12 @@
 wall-portal-rs/
 ├── Cargo.toml                  # Зависимости, thin LTO в release, macOS AppKit FFI (objc2 + raw-window-handle)
 ├── Cargo.lock
-├── README.md                   # Быстрый старт, горячие клавиши, сборка
+├── README.md                   # Быстрый старт, зависимости Linux, горячие клавиши
 ├── PROJECT_MAP.md              # Архитектурная карта проекта (этот файл)
+├── AGENT.md                    # Инструкции и инварианты для AI-агентов
 ├── src/
-│   ├── main.rs                 # winit ApplicationHandler, 2 окна, 3-колоночный UI (egui), ввод, цикл симуляции
-│   ├── renderer.rs             # wgpu/Metal-рендерер, offscreen render target, frustum culling, dual-window present
+│   ├── main.rs                 # winit ApplicationHandler, 2 окна (macOS/Linux X11/Wayland), 3-колоночный UI (egui)
+│   ├── renderer.rs             # wgpu-рендерер (Metal / Vulkan / GL), frustum culling, dual-window present
 │   ├── shaders.wgsl            # Все WGSL-шейдеры (блоки BlueMap, LOD1, руины/тоннель, небо, погода, маппер и метки)
 │   ├── bluemap.rs              # Парсер бинарных .prbm тайлов BlueMap, Texture2DArray атлас, запечка LOD1 мешей
 │   ├── mapper.rs               # Модель поверхностей (Quad / Polygon / Mask), триангуляция earcutr, inputRect

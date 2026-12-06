@@ -2,7 +2,21 @@
 
 Нативное приложение на Rust (`wgpu` + `winit` + `egui`) для проекционного маппинга «окна в стене» с параллаксом (off-axis перспектива), поддержкой двух дисплеев (интерфейс на ноутбуке + чистый полноэкранный вывод на HDMI-проектор), миром Minecraft из BlueMap и встроенным HTTPS/WSS-трекером для смартфона.
 
-Подробная схема модулей и рендер-пайплайна: **[PROJECT_MAP.md](PROJECT_MAP.md)**.
+Подробная схема модулей: **[PROJECT_MAP.md](PROJECT_MAP.md)** · Правила для агентов: **[AGENT.md](AGENT.md)**.
+
+## Поддерживаемые платформы
+
+* **macOS** (Metal через `wgpu`, автоматическое поднятие окна проектора выше системной полосы меню `NSWindow setLevel: 26`).
+* **Linux — X11 и Wayland** (Vulkan с автоматическим fallback на OpenGL/EGL, `Fullscreen::Borderless` по `wl_output` / Xinerama, динамический выбор `alpha_mode` композитора и поиск ассетов рядом с бинарником или в `/usr/share/wall-portal/assets`).
+
+## Системные зависимости на Linux (Ubuntu / Debian / Arch)
+
+* **Runtime**: `libxkbcommon0`, `libwayland-client0` или `libx11-6`, драйвер Vulkan (Mesa Vulkan / RADV / ANV) или OpenGL/EGL.
+* **Для сборки из исходников**:
+  ```bash
+  # Ubuntu / Debian
+  sudo apt install build-essential pkg-config cmake libxkbcommon-dev libwayland-dev libx11-dev libvulkan1
+  ```
 
 ## Возможности
 

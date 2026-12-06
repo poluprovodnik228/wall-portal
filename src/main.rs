@@ -26,11 +26,29 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Fullscreen, WindowAttributes, WindowId, WindowLevel};
 
+fn resolve_log_path(filename: &str) -> PathBuf {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    if manifest_dir.is_dir() {
+        return manifest_dir.join(filename);
+    }
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join(filename)))
+        .unwrap_or_else(|| PathBuf::from(filename))
+}
+
 fn log_diag(msg: &str) {
+    let path = resolve_log_path("runtime.log");
     let _ = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open("/Users/pidop/wall-portal-rs/runtime.log")
+        .open(&path)
+        .or_else(|_| {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open("runtime.log")
+        })
         .and_then(|mut f| std::io::Write::write_all(&mut f, format!("{msg}\n").as_bytes()));
 }
 
@@ -1398,14 +1416,18 @@ impl WallPortalApp {
         &self,
         event_loop: &ActiveEventLoop,
     ) -> Option<winit::monitor::MonitorHandle> {
+        let monitors: Vec<_> = event_loop.available_monitors().collect();
+        if monitors.len() <= 1 {
+            return None;
+        }
         let primary = event_loop.primary_monitor();
-        for mon in event_loop.available_monitors() {
-            if let Some(ref pm) = primary {
+        if let Some(ref pm) = primary {
+            for mon in &monitors {
                 if mon.position() != pm.position()
                     || mon.size() != pm.size()
                     || mon.name() != pm.name()
                 {
-                    return Some(mon);
+                    return Some(mon.clone());
                 }
             }
         }
@@ -1413,17 +1435,24 @@ impl WallPortalApp {
             .control_win
             .as_ref()
             .and_then(|c| c.window.current_monitor());
-        for mon in event_loop.available_monitors() {
-            if let Some(ref cm) = ctrl_mon {
+        if let Some(ref cm) = ctrl_mon {
+            for mon in &monitors {
                 if mon.position() != cm.position()
                     || mon.size() != cm.size()
                     || mon.name() != cm.name()
                 {
-                    return Some(mon);
+                    return Some(mon.clone());
                 }
             }
         }
-        None
+        // Wayland fallback where primary_monitor() / current_monitor() can both be None initially
+        for mon in &monitors {
+            let n = mon.name().unwrap_or_default();
+            if !n.starts_with("eDP") && !n.starts_with("LVDS") && !n.contains("Built-in") {
+                return Some(mon.clone());
+            }
+        }
+        monitors.into_iter().nth(1)
     }
 
     fn open_projector_window(&mut self, event_loop: &ActiveEventLoop, focus_control_back: bool) {
@@ -1447,13 +1476,25 @@ impl WallPortalApp {
                 pos,
                 sz
             ));
-            // Place borderless window directly on the external HDMI monitor without macOS Space toggleFullScreen
-            attrs = attrs
-                .with_position(pos)
-                .with_inner_size(sz)
-                .with_decorations(false)
-                .with_resizable(false)
-                .with_window_level(WindowLevel::AlwaysOnTop);
+            #[cfg(target_os = "macos")]
+            {
+                // On macOS, place a borderless AlwaysOnTop window elevated above the Menu Bar without Space animation
+                attrs = attrs
+                    .with_position(pos)
+                    .with_inner_size(sz)
+                    .with_decorations(false)
+                    .with_resizable(false)
+                    .with_window_level(WindowLevel::AlwaysOnTop);
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                // On Linux (X11 & Wayland), Fullscreen::Borderless(Some(mon)) cleanly binds wl_output / Xinerama
+                attrs = attrs
+                    .with_position(pos)
+                    .with_inner_size(sz)
+                    .with_decorations(false)
+                    .with_fullscreen(Some(Fullscreen::Borderless(Some(mon.clone()))));
+            }
         } else {
             attrs = attrs.with_inner_size(LogicalSize::new(1280.0, 720.0));
         }
@@ -1461,9 +1502,16 @@ impl WallPortalApp {
         match event_loop.create_window(attrs) {
             Ok(win) => {
                 if let Some(ref mon) = ext_mon {
-                    win.set_outer_position(mon.position());
-                    let _ = win.request_inner_size(mon.size());
-                    elevate_projector_above_menubar(&win);
+                    #[cfg(target_os = "macos")]
+                    {
+                        win.set_outer_position(mon.position());
+                        let _ = win.request_inner_size(mon.size());
+                        elevate_projector_above_menubar(&win);
+                    }
+                    #[cfg(not(target_os = "macos"))]
+                    {
+                        win.set_outer_position(mon.position());
+                    }
                 }
                 log_diag(&format!(
                     "[projector created] outer_pos={:?} inner_size={:?} current_mon={:?}",
@@ -1616,7 +1664,7 @@ impl ApplicationHandler for WallPortalApp {
         if self.control_win.is_some() {
             return;
         }
-        let _ = std::fs::write("/Users/pidop/wall-portal-rs/runtime.log", "");
+        let _ = std::fs::write(resolve_log_path("runtime.log"), "");
         let primary = event_loop.primary_monitor();
         log_diag(&format!(
             "[resumed] primary={:?}",
@@ -2089,23 +2137,38 @@ fn main() {
         let bt = std::backtrace::Backtrace::force_capture();
         let msg = format!("[PANIC] {info}\n{bt}\n");
         eprintln!("{msg}");
+        let log_path = resolve_log_path("crash.log");
         let _ = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
-            .open("/Users/pidop/wall-portal-rs/crash.log")
+            .open(&log_path)
+            .or_else(|_| {
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open("crash.log")
+            })
             .and_then(|mut f| std::io::Write::write_all(&mut f, msg.as_bytes()));
     }));
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.to_path_buf()));
-    let assets_dir = [
-        PathBuf::from("assets"),
-        PathBuf::from("/Users/pidop/wall-portal-rs/assets"),
-        exe_dir.unwrap_or_else(|| PathBuf::from(".")).join("assets"),
-    ]
-    .into_iter()
-    .find(|p| p.exists())
-    .unwrap_or_else(|| PathBuf::from("assets"));
+    let mut candidates = vec![PathBuf::from("assets")];
+    if let Some(ref d) = exe_dir {
+        candidates.push(d.join("assets"));
+        if let Some(p1) = d.parent() {
+            candidates.push(p1.join("assets"));
+            if let Some(p2) = p1.parent() {
+                candidates.push(p2.join("assets"));
+            }
+        }
+    }
+    candidates.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("assets"));
+    candidates.push(PathBuf::from("/usr/share/wall-portal/assets"));
+    let assets_dir = candidates
+        .into_iter()
+        .find(|p| p.exists())
+        .unwrap_or_else(|| PathBuf::from("assets"));
 
     let event_loop = EventLoop::new().expect("create event loop");
     event_loop.set_control_flow(ControlFlow::Poll);

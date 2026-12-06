@@ -195,7 +195,7 @@ pub struct PortalRenderer {
 impl PortalRenderer {
     pub fn new(first_window: Arc<Window>, bluemap: Option<&BlueMapAssets>) -> Self {
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::PRIMARY,
+            backends: wgpu::Backends::PRIMARY | wgpu::Backends::GL,
             ..Default::default()
         });
 
@@ -208,6 +208,13 @@ impl PortalRenderer {
             compatible_surface: Some(&temp_surface),
             force_fallback_adapter: false,
         }))
+        .or_else(|| {
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::LowPower,
+                compatible_surface: Some(&temp_surface),
+                force_fallback_adapter: false,
+            }))
+        })
         .expect("request GPU adapter");
 
         let (device, queue) = pollster::block_on(adapter.request_device(
@@ -224,10 +231,20 @@ impl PortalRenderer {
         device.on_uncaptured_error(Box::new(|err| {
             let msg = format!("[wgpu uncaptured error] {err:?}\n");
             eprintln!("{msg}");
+            let log_path = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|d| d.join("crash.log")))
+                .unwrap_or_else(|| std::path::PathBuf::from("crash.log"));
             let _ = std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
-                .open("/Users/pidop/wall-portal-rs/crash.log")
+                .open(&log_path)
+                .or_else(|_| {
+                    std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open("crash.log")
+                })
                 .and_then(|mut f| std::io::Write::write_all(&mut f, msg.as_bytes()));
         }));
 
@@ -928,13 +945,24 @@ impl PortalRenderer {
         } else {
             wgpu::PresentMode::AutoVsync
         };
+        let alpha_mode = if caps
+            .alpha_modes
+            .contains(&wgpu::CompositeAlphaMode::Opaque)
+        {
+            wgpu::CompositeAlphaMode::Opaque
+        } else {
+            caps.alpha_modes
+                .first()
+                .copied()
+                .unwrap_or(wgpu::CompositeAlphaMode::Auto)
+        };
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
             format: self.surface_format,
             width: size.width.max(1),
             height: size.height.max(1),
             present_mode,
-            alpha_mode: wgpu::CompositeAlphaMode::Opaque,
+            alpha_mode,
             view_formats: vec![],
             desired_maximum_frame_latency: 2,
         };
