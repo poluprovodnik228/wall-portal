@@ -1,0 +1,229 @@
+use axum::{
+    extract::{
+        ws::{Message, WebSocket, WebSocketUpgrade},
+        State,
+    },
+    http::{header, StatusCode},
+    response::IntoResponse,
+    routing::get,
+    Router,
+};
+use axum_server::tls_rustls::RustlsConfig;
+use futures_util::StreamExt;
+use serde::Deserialize;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc,
+};
+use tokio::sync::mpsc::UnboundedSender;
+
+#[derive(Clone, Debug)]
+pub enum TrackerEvent {
+    Pose { x: f32, y: f32, z: f32 },
+    Command(String),
+    TrackerCount(usize),
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type")]
+enum WsIncoming {
+    #[serde(rename = "hello")]
+    Hello { role: Option<String> },
+    #[serde(rename = "pose")]
+    Pose { x: f32, y: f32, z: f32 },
+    #[serde(rename = "command")]
+    Command { command: String },
+}
+
+struct ServerState {
+    web_dir: PathBuf,
+    tx: UnboundedSender<TrackerEvent>,
+    tracker_count: AtomicUsize,
+}
+
+pub struct TrackerServerInfo {
+    pub url: String,
+    pub qr_modules: Vec<Vec<bool>>,
+}
+
+pub fn build_qr_modules(url: &str) -> Vec<Vec<bool>> {
+    let Ok(code) = qrcode::QrCode::new(url.as_bytes()) else {
+        return Vec::new();
+    };
+    let w = code.width();
+    let mut rows = Vec::with_capacity(w);
+    for y in 0..w {
+        let mut row = Vec::with_capacity(w);
+        for x in 0..w {
+            row.push(code[(x, y)] == qrcode::Color::Dark);
+        }
+        rows.push(row);
+    }
+    rows
+}
+
+pub fn spawn_tracker_server(
+    web_dir: PathBuf,
+    tx: UnboundedSender<TrackerEvent>,
+) -> TrackerServerInfo {
+    let lan_ip = local_ip_address::local_ip()
+        .map(|ip| ip.to_string())
+        .unwrap_or_else(|_| "127.0.0.1".to_string());
+
+    let port = if std::net::TcpListener::bind(("0.0.0.0", 3443)).is_ok() {
+        3443
+    } else {
+        3444
+    };
+    let url = format!("https://{lan_ip}:{port}/tracker");
+    let qr_modules = build_qr_modules(&url);
+
+    let san = vec![
+        "localhost".to_string(),
+        "127.0.0.1".to_string(),
+        lan_ip.clone(),
+    ];
+    let cert = rcgen::generate_simple_self_signed(san).expect("generate self-signed cert");
+    let cert_pem = cert.cert.pem().into_bytes();
+    let key_pem = cert.key_pair.serialize_pem().into_bytes();
+
+    std::thread::spawn(move || {
+        #[allow(deprecated)]
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
+
+        rt.block_on(async move {
+            let tls_config = RustlsConfig::from_pem(cert_pem, key_pem)
+                .await
+                .expect("rustls config");
+
+            let state = Arc::new(ServerState {
+                web_dir,
+                tx,
+                tracker_count: AtomicUsize::new(0),
+            });
+
+            let app = Router::new()
+                .route("/tracker", get(serve_tracker_html))
+                .route("/markers", get(serve_markers_html))
+                .route("/shared.css", get(serve_shared_css))
+                .route("/ws", get(ws_handler))
+                .with_state(state);
+
+            let addr = SocketAddr::from(([0, 0, 0, 0], port));
+            let _ = axum_server::bind_rustls(addr, tls_config)
+                .serve(app.into_make_service())
+                .await;
+        });
+    });
+
+    TrackerServerInfo { url, qr_modules }
+}
+
+async fn serve_tracker_html(State(state): State<Arc<ServerState>>) -> impl IntoResponse {
+    match tokio::fs::read_to_string(state.web_dir.join("tracker.html")).await {
+        Ok(html) => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+            html,
+        )
+            .into_response(),
+        Err(_) => (StatusCode::NOT_FOUND, "tracker.html not found").into_response(),
+    }
+}
+
+async fn serve_markers_html() -> impl IntoResponse {
+    const CODES: [(u8, &str, u16); 4] = [
+        (0, "Верх-Лево (TL)", 0x103f),
+        (1, "Верх-Право (TR)", 0x11c7),
+        (2, "Низ-Право (BR)", 0x11f8),
+        (3, "Низ-Лево (BL)", 0x164b),
+    ];
+    let mut svgs = String::new();
+    for (id, label, code) in CODES {
+        let mut rects = String::from(r##"<rect x="0" y="0" width="8" height="8" fill="#ffffff"/><rect x="1" y="1" width="6" height="6" fill="#000000"/>"##);
+        for r in 0..4 {
+            for c in 0..4 {
+                if ((code >> (15 - (r * 4 + c))) & 1) == 1 {
+                    rects.push_str(&format!(
+                        r##"<rect x="{}" y="{}" width="1" height="1" fill="#ffffff"/>"##,
+                        c + 2,
+                        r + 2
+                    ));
+                }
+            }
+        }
+        svgs.push_str(&format!(
+            r#"<div class="card"><div class="lbl">ID {id} · {label}</div><svg viewBox="0 0 8 8" shape-rendering="crispEdges">{rects}</svg></div>"#
+        ));
+    }
+    let html = format!(
+        r#"<!DOCTYPE html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Wall Portal — Метки</title><style>body{{margin:0;padding:24px;font-family:system-ui,sans-serif;background:#fff;color:#111}}.bar{{display:flex;justify-content:space-between;align-items:center;margin-bottom:16px}}.grid{{display:grid;grid-template-columns:repeat(2,minmax(160px,260px));gap:28px}}.card{{border:1px dashed #ccc;padding:12px;text-align:center}}.lbl{{font-size:13px;font-weight:600;margin-bottom:8px}}svg{{width:100%;height:auto;display:block}}button{{padding:8px 16px;font-size:14px;cursor:pointer}}@media print{{.bar{{display:none}}body{{padding:8mm}}}}</style></head><body><div class="bar"><div><b>Метки Wall Portal (ID 0–3)</b><div style="font-size:12px;color:#555">Распечатайте или включите метки на проекторе кнопкой [K]</div></div><button onclick="window.print()">Печать</button></div><div class="grid">{svgs}</div></body></html>"#
+    );
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+        html,
+    )
+}
+
+async fn serve_shared_css(State(state): State<Arc<ServerState>>) -> impl IntoResponse {
+    match tokio::fs::read_to_string(state.web_dir.join("shared.css")).await {
+        Ok(css) => (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+            css,
+        )
+            .into_response(),
+        Err(_) => (StatusCode::NOT_FOUND, "shared.css not found").into_response(),
+    }
+}
+
+async fn ws_handler(
+    ws: WebSocketUpgrade,
+    State(state): State<Arc<ServerState>>,
+) -> impl IntoResponse {
+    ws.on_upgrade(move |socket| handle_ws(socket, state))
+}
+
+async fn handle_ws(socket: WebSocket, state: Arc<ServerState>) {
+    let (mut _sender, mut receiver) = socket.split();
+    let mut is_tracker = false;
+
+    while let Some(Ok(msg)) = receiver.next().await {
+        let Message::Text(txt) = msg else {
+            continue;
+        };
+        let Ok(parsed) = serde_json::from_str::<WsIncoming>(&txt) else {
+            continue;
+        };
+        match parsed {
+            WsIncoming::Hello { role } => {
+                if role.as_deref() == Some("tracker") && !is_tracker {
+                    is_tracker = true;
+                    let c = state.tracker_count.fetch_add(1, Ordering::SeqCst) + 1;
+                    let _ = state.tx.send(TrackerEvent::TrackerCount(c));
+                }
+            }
+            WsIncoming::Pose { x, y, z } => {
+                let _ = state.tx.send(TrackerEvent::Pose { x, y, z });
+            }
+            WsIncoming::Command { command } => {
+                let _ = state.tx.send(TrackerEvent::Command(command));
+            }
+        }
+    }
+
+    if is_tracker {
+        let c = state
+            .tracker_count
+            .fetch_sub(1, Ordering::SeqCst)
+            .saturating_sub(1);
+        let _ = state.tx.send(TrackerEvent::TrackerCount(c));
+    }
+}

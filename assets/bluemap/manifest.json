@@ -1,0 +1,348 @@
+{
+  "origin": [
+    -23,
+    122,
+    92
+  ],
+  "yawDeg": 16,
+  "pitchDeg": -14,
+  "tiles": [
+    {
+      "tx": -1,
+      "tz": 2,
+      "file": "x-1_z2.prbm"
+    },
+    {
+      "tx": -2,
+      "tz": 2,
+      "file": "x-2_z2.prbm"
+    },
+    {
+      "tx": -1,
+      "tz": 1,
+      "file": "x-1_z1.prbm"
+    },
+    {
+      "tx": 0,
+      "tz": 2,
+      "file": "x0_z2.prbm"
+    },
+    {
+      "tx": -2,
+      "tz": 1,
+      "file": "x-2_z1.prbm"
+    },
+    {
+      "tx": 0,
+      "tz": 1,
+      "file": "x0_z1.prbm"
+    },
+    {
+      "tx": -3,
+      "tz": 2,
+      "file": "x-3_z2.prbm"
+    },
+    {
+      "tx": -1,
+      "tz": 0,
+      "file": "x-1_z0.prbm"
+    },
+    {
+      "tx": 1,
+      "tz": 2,
+      "file": "x1_z2.prbm"
+    },
+    {
+      "tx": -3,
+      "tz": 1,
+      "file": "x-3_z1.prbm"
+    },
+    {
+      "tx": -2,
+      "tz": 0,
+      "file": "x-2_z0.prbm"
+    },
+    {
+      "tx": 0,
+      "tz": 0,
+      "file": "x0_z0.prbm"
+    },
+    {
+      "tx": 1,
+      "tz": 1,
+      "file": "x1_z1.prbm"
+    },
+    {
+      "tx": -3,
+      "tz": 0,
+      "file": "x-3_z0.prbm"
+    },
+    {
+      "tx": 1,
+      "tz": 0,
+      "file": "x1_z0.prbm"
+    },
+    {
+      "tx": -4,
+      "tz": 2,
+      "file": "x-4_z2.prbm"
+    },
+    {
+      "tx": -1,
+      "tz": -1,
+      "file": "x-1_z-1.prbm"
+    },
+    {
+      "tx": -4,
+      "tz": 1,
+      "file": "x-4_z1.prbm"
+    },
+    {
+      "tx": -2,
+      "tz": -1,
+      "file": "x-2_z-1.prbm"
+    },
+    {
+      "tx": 0,
+      "tz": -1,
+      "file": "x0_z-1.prbm"
+    },
+    {
+      "tx": -4,
+      "tz": 0,
+      "file": "x-4_z0.prbm"
+    },
+    {
+      "tx": -3,
+      "tz": -1,
+      "file": "x-3_z-1.prbm"
+    },
+    {
+      "tx": 1,
+      "tz": -1,
+      "file": "x1_z-1.prbm"
+    },
+    {
+      "tx": -5,
+      "tz": 2,
+      "file": "x-5_z2.prbm"
+    },
+    {
+      "tx": -1,
+      "tz": -2,
+      "file": "x-1_z-2.prbm"
+    },
+    {
+      "tx": -5,
+      "tz": 1,
+      "file": "x-5_z1.prbm"
+    },
+    {
+      "tx": -2,
+      "tz": -2,
+      "file": "x-2_z-2.prbm"
+    },
+    {
+      "tx": 0,
+      "tz": -2,
+      "file": "x0_z-2.prbm"
+    },
+    {
+      "tx": -4,
+      "tz": -1,
+      "file": "x-4_z-1.prbm"
+    },
+    {
+      "tx": -5,
+      "tz": 0,
+      "file": "x-5_z0.prbm"
+    },
+    {
+      "tx": -3,
+      "tz": -2,
+      "file": "x-3_z-2.prbm"
+    },
+    {
+      "tx": 1,
+      "tz": -2,
+      "file": "x1_z-2.prbm"
+    },
+    {
+      "tx": -5,
+      "tz": -1,
+      "file": "x-5_z-1.prbm"
+    },
+    {
+      "tx": -4,
+      "tz": -2,
+      "file": "x-4_z-2.prbm"
+    },
+    {
+      "tx": -1,
+      "tz": -3,
+      "file": "x-1_z-3.prbm"
+    },
+    {
+      "tx": -2,
+      "tz": -3,
+      "file": "x-2_z-3.prbm"
+    },
+    {
+      "tx": 0,
+      "tz": -3,
+      "file": "x0_z-3.prbm"
+    },
+    {
+      "tx": -3,
+      "tz": -3,
+      "file": "x-3_z-3.prbm"
+    },
+    {
+      "tx": 1,
+      "tz": -3,
+      "file": "x1_z-3.prbm"
+    },
+    {
+      "tx": -5,
+      "tz": -2,
+      "file": "x-5_z-2.prbm"
+    },
+    {
+      "tx": -4,
+      "tz": -3,
+      "file": "x-4_z-3.prbm"
+    },
+    {
+      "tx": -1,
+      "tz": -4,
+      "file": "x-1_z-4.prbm"
+    },
+    {
+      "tx": -2,
+      "tz": -4,
+      "file": "x-2_z-4.prbm"
+    },
+    {
+      "tx": 0,
+      "tz": -4,
+      "file": "x0_z-4.prbm"
+    },
+    {
+      "tx": -3,
+      "tz": -4,
+      "file": "x-3_z-4.prbm"
+    },
+    {
+      "tx": 1,
+      "tz": -4,
+      "file": "x1_z-4.prbm"
+    },
+    {
+      "tx": -5,
+      "tz": -3,
+      "file": "x-5_z-3.prbm"
+    },
+    {
+      "tx": -4,
+      "tz": -4,
+      "file": "x-4_z-4.prbm"
+    },
+    {
+      "tx": -1,
+      "tz": -5,
+      "file": "x-1_z-5.prbm"
+    },
+    {
+      "tx": -2,
+      "tz": -5,
+      "file": "x-2_z-5.prbm"
+    },
+    {
+      "tx": 0,
+      "tz": -5,
+      "file": "x0_z-5.prbm"
+    },
+    {
+      "tx": -5,
+      "tz": -4,
+      "file": "x-5_z-4.prbm"
+    },
+    {
+      "tx": -3,
+      "tz": -5,
+      "file": "x-3_z-5.prbm"
+    },
+    {
+      "tx": 1,
+      "tz": -5,
+      "file": "x1_z-5.prbm"
+    },
+    {
+      "tx": -4,
+      "tz": -5,
+      "file": "x-4_z-5.prbm"
+    },
+    {
+      "tx": -1,
+      "tz": -6,
+      "file": "x-1_z-6.prbm"
+    },
+    {
+      "tx": -5,
+      "tz": -5,
+      "file": "x-5_z-5.prbm"
+    },
+    {
+      "tx": -2,
+      "tz": -6,
+      "file": "x-2_z-6.prbm"
+    },
+    {
+      "tx": 0,
+      "tz": -6,
+      "file": "x0_z-6.prbm"
+    },
+    {
+      "tx": -3,
+      "tz": -6,
+      "file": "x-3_z-6.prbm"
+    },
+    {
+      "tx": 1,
+      "tz": -6,
+      "file": "x1_z-6.prbm"
+    },
+    {
+      "tx": -4,
+      "tz": -6,
+      "file": "x-4_z-6.prbm"
+    },
+    {
+      "tx": -5,
+      "tz": -6,
+      "file": "x-5_z-6.prbm"
+    }
+  ],
+  "lowres": [
+    {
+      "tx": -1,
+      "tz": -1,
+      "file": "lod1_x-1_z-1.png"
+    },
+    {
+      "tx": -1,
+      "tz": 0,
+      "file": "lod1_x-1_z0.png"
+    },
+    {
+      "tx": 0,
+      "tz": -1,
+      "file": "lod1_x0_z-1.png"
+    },
+    {
+      "tx": 0,
+      "tz": 0,
+      "file": "lod1_x0_z0.png"
+    }
+  ]
+}

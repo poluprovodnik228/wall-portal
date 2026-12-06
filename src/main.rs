@@ -1,0 +1,2114 @@
+mod bluemap;
+mod mapper;
+mod math;
+mod renderer;
+mod scenes;
+mod tracker_server;
+
+use bluemap::load_bluemap_assets;
+use egui::{Color32, FontId, Pos2, Rect, Stroke, Vec2 as EguiVec2};
+use glam::{Vec2, Vec3};
+use mapper::{point_in_polygon, Point2, Surface, SurfaceType};
+use renderer::{
+    PortalRenderer, RenderState, WeatherKind, WindowRenderOpts, WindowSurface, WorldKind,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
+use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
+use tracker_server::{spawn_tracker_server, TrackerEvent, TrackerServerInfo};
+use winit::application::ApplicationHandler;
+use winit::dpi::{LogicalPosition, LogicalSize};
+use winit::event::{ElementState, MouseButton, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::window::{Fullscreen, WindowAttributes, WindowId, WindowLevel};
+
+fn log_diag(msg: &str) {
+    let _ = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open("/Users/pidop/wall-portal-rs/runtime.log")
+        .and_then(|mut f| std::io::Write::write_all(&mut f, format!("{msg}\n").as_bytes()));
+}
+
+#[cfg(target_os = "macos")]
+fn elevate_projector_above_menubar(win: &winit::window::Window) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    if let Ok(handle) = win.window_handle() {
+        if let RawWindowHandle::AppKit(appkit) = handle.as_raw() {
+            unsafe {
+                let ns_view = appkit.ns_view.as_ptr() as *mut objc2::runtime::AnyObject;
+                let ns_window: *mut objc2::runtime::AnyObject = objc2::msg_send![ns_view, window];
+                if !ns_window.is_null() {
+                    // NSMainMenuWindowLevel = 24; 26 puts borderless HDMI window above the macOS menu bar
+                    let _: () = objc2::msg_send![ns_window, setLevel: 26_isize];
+                    // CanJoinAllSpaces (1) | Stationary (16) | FullScreenAuxiliary (256)
+                    let _: () = objc2::msg_send![ns_window, setCollectionBehavior: 273_usize];
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn elevate_projector_above_menubar(_win: &winit::window::Window) {}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct Bookmark {
+    name: String,
+    origin: [f32; 3],
+    yaw_deg: f32,
+    pitch_deg: f32,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SavedLayout {
+    surfaces: Vec<Surface>,
+    portal_w: f32,
+    portal_h: f32,
+    show_virtual_frame: bool,
+    tracker_gain: f32,
+    smoothing: f32,
+    bookmarks: Vec<Bookmark>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QualityMode {
+    Auto,
+    Sharp,
+    Fast,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HandleKind {
+    Point,
+    Warp,
+    Move,
+    Midpoint,
+    InputCorner,
+    InputMove,
+}
+
+#[derive(Clone, Copy)]
+struct DragState {
+    surface_idx: usize,
+    kind: HandleKind,
+    index: usize,
+    start_mouse: Vec2,
+    orig_points: [Point2; 16], // up to 16 points fast stack copy
+    orig_len: usize,
+    orig_warp: [Point2; 4],
+    orig_input: mapper::InputRect,
+}
+
+struct Flight {
+    start: Instant,
+    duration_sec: f32,
+    from_origin: Vec3,
+    from_yaw: f32,
+    from_pitch: f32,
+    to_origin: Vec3,
+    to_yaw: f32,
+    to_pitch: f32,
+}
+
+struct WallPortalApp {
+    assets_dir: PathBuf,
+    layout_path: PathBuf,
+
+    renderer: Option<PortalRenderer>,
+    control_win: Option<WindowSurface>,
+    projector_win: Option<WindowSurface>,
+    hdmi_monitor_name: Option<String>,
+    user_closed_projector: bool,
+    last_hdmi_check: Instant,
+    show_laptop_preview: bool,
+    input_output_split: bool,
+    projector_grid: bool,
+
+    egui_ctx: egui::Context,
+    egui_state: Option<egui_winit::State>,
+
+    surfaces: Vec<Surface>,
+    next_id: usize,
+    render_state: RenderState,
+    edit_warp_corners: bool,
+    panel_visible: bool,
+    mouse_sim: bool,
+    idle_sway: bool,
+    auto_day_cycle: bool,
+    day_cycle_phase: f32,
+    quality_mode: QualityMode,
+    render_scale: f32,
+
+    default_eye: Vec3,
+    target_eye: Vec3,
+    smoothed_eye: Vec3,
+    tracker_gain: f32,
+    smoothing: f32,
+    phone_count: usize,
+    last_phone_pose: Option<Instant>,
+    last_mouse_eye: Option<Instant>,
+
+    tracker_info: TrackerServerInfo,
+    tracker_rx: UnboundedReceiver<TrackerEvent>,
+
+    held_keys: HashSet<KeyCode>,
+    drag: Option<DragState>,
+    selected_point: Option<(usize, HandleKind, usize)>,
+    look_drag_last: Option<Pos2>,
+    last_cursor: Pos2,
+    alt_held: bool,
+    shift_held: bool,
+
+    bookmarks: Vec<Bookmark>,
+    flight: Option<Flight>,
+
+    start_time: Instant,
+    last_frame: Instant,
+    fps_accum: f32,
+    fps_frames: u32,
+    fps_display: u32,
+    fps_avg: f32,
+    last_adapt: f32,
+    bluemap_available: bool,
+}
+
+impl WallPortalApp {
+    fn new(assets_dir: PathBuf) -> Self {
+        let (tx, rx) = unbounded_channel();
+        let tracker_info = spawn_tracker_server(assets_dir.join("web"), tx);
+
+        let default_bookmarks = vec![
+            Bookmark {
+                name: "База у улья".into(),
+                origin: [-23.0, 122.0, 92.0],
+                yaw_deg: 16.0,
+                pitch_deg: -14.0,
+            },
+            Bookmark {
+                name: "Край каньона".into(),
+                origin: [-28.0, 122.0, 74.0],
+                yaw_deg: 14.0,
+                pitch_deg: -18.0,
+            },
+            Bookmark {
+                name: "Над долиной".into(),
+                origin: [-38.0, 134.0, 42.0],
+                yaw_deg: 22.0,
+                pitch_deg: -22.0,
+            },
+        ];
+
+        let layout_path = assets_dir.join("layout.json");
+        let mut surfaces = vec![Surface::new_quad("surface-1".into(), "Портал 1".into())];
+        let mut portal_w = 1.6;
+        let mut portal_h = 1.1;
+        let show_virtual_frame = false;
+        let mut tracker_gain = 1.4;
+        let mut smoothing = 0.28;
+        let mut bookmarks = default_bookmarks;
+
+        if let Ok(raw) = std::fs::read_to_string(&layout_path) {
+            if let Ok(saved) = serde_json::from_str::<SavedLayout>(&raw) {
+                if !saved.surfaces.is_empty() {
+                    surfaces = saved.surfaces;
+                }
+                portal_w = saved.portal_w;
+                portal_h = saved.portal_h;
+                let _ = saved.show_virtual_frame;
+                tracker_gain = saved.tracker_gain;
+                smoothing = saved.smoothing;
+                if !saved.bookmarks.is_empty() {
+                    bookmarks = saved.bookmarks;
+                }
+            }
+        }
+
+        let egui_ctx = egui::Context::default();
+        configure_graphite_theme(&egui_ctx);
+
+        let bluemap_available = assets_dir.join("bluemap/manifest.json").exists();
+
+        Self {
+            assets_dir,
+            layout_path,
+            renderer: None,
+            control_win: None,
+            projector_win: None,
+            hdmi_monitor_name: None,
+            user_closed_projector: false,
+            last_hdmi_check: Instant::now(),
+            show_laptop_preview: true,
+            input_output_split: false,
+            projector_grid: false,
+            egui_ctx,
+            egui_state: None,
+            next_id: surfaces.len() + 1,
+            surfaces,
+            render_state: RenderState {
+                world: if bluemap_available {
+                    WorldKind::BlueMap
+                } else {
+                    WorldKind::Voxel
+                },
+                weather: WeatherKind::Off,
+                eye: Vec3::new(0.0, 0.0, 2.0),
+                portal_w,
+                portal_h,
+                show_virtual_frame,
+                edit_mode: true,
+                show_grid: true,
+                align_mask: false,
+                show_markers: false,
+                selected_idx: 0,
+                time_sec: 0.0,
+                sun_strength: 1.0,
+                shader_enabled: true,
+                bm_origin: Vec3::new(-23.0, 122.0, 92.0),
+                bm_yaw_deg: 16.0,
+                bm_pitch_deg: -14.0,
+                bm_height_offset: 0.0,
+                bm_scale: 0.25,
+                fly_offset: Vec3::ZERO,
+                view_yaw_deg: 0.0,
+                view_pitch_deg: 0.0,
+            },
+            edit_warp_corners: false,
+            panel_visible: true,
+            mouse_sim: true,
+            idle_sway: false,
+            auto_day_cycle: false,
+            day_cycle_phase: 0.0,
+            quality_mode: QualityMode::Auto,
+            render_scale: 1.0,
+            default_eye: Vec3::new(0.0, 0.0, 2.0),
+            target_eye: Vec3::new(0.0, 0.0, 2.0),
+            smoothed_eye: Vec3::new(0.0, 0.0, 2.0),
+            tracker_gain,
+            smoothing,
+            phone_count: 0,
+            last_phone_pose: None,
+            last_mouse_eye: None,
+            tracker_info,
+            tracker_rx: rx,
+            held_keys: HashSet::new(),
+            drag: None,
+            selected_point: None,
+            look_drag_last: None,
+            last_cursor: Pos2::ZERO,
+            alt_held: false,
+            shift_held: false,
+            bookmarks,
+            flight: None,
+            start_time: Instant::now(),
+            last_frame: Instant::now(),
+            fps_accum: 0.0,
+            fps_frames: 0,
+            fps_display: 60,
+            fps_avg: 60.0,
+            last_adapt: 0.0,
+            bluemap_available,
+        }
+    }
+
+    fn save_layout(&self) {
+        let saved = SavedLayout {
+            surfaces: self.surfaces.clone(),
+            portal_w: self.render_state.portal_w,
+            portal_h: self.render_state.portal_h,
+            show_virtual_frame: self.render_state.show_virtual_frame,
+            tracker_gain: self.tracker_gain,
+            smoothing: self.smoothing,
+            bookmarks: self.bookmarks.clone(),
+        };
+        if let Ok(json) = serde_json::to_string_pretty(&saved) {
+            let _ = std::fs::write(&self.layout_path, json);
+        }
+    }
+
+    fn drain_tracker_events(&mut self) {
+        while let Ok(ev) = self.tracker_rx.try_recv() {
+            match ev {
+                TrackerEvent::TrackerCount(c) => {
+                    self.phone_count = c;
+                }
+                TrackerEvent::Pose { x, y, z } => {
+                    self.last_phone_pose = Some(Instant::now());
+                    self.target_eye = Vec3::new(
+                        x * self.tracker_gain,
+                        y * self.tracker_gain,
+                        z.max(0.35),
+                    );
+                }
+                TrackerEvent::Command(cmd) => match cmd.as_str() {
+                    "zero" => {
+                        self.target_eye = self.default_eye;
+                    }
+                    "next-world" => {
+                        self.render_state.world = match self.render_state.world {
+                            WorldKind::Voxel => WorldKind::Neon,
+                            WorldKind::Neon => {
+                                if self.bluemap_available {
+                                    WorldKind::BlueMap
+                                } else {
+                                    WorldKind::Voxel
+                                }
+                            }
+                            WorldKind::BlueMap => WorldKind::Voxel,
+                        };
+                    }
+                    "next-weather" => {
+                        self.render_state.weather = match self.render_state.weather {
+                            WeatherKind::Off => WeatherKind::Dust,
+                            WeatherKind::Dust => WeatherKind::Rain,
+                            WeatherKind::Rain => WeatherKind::Snow,
+                            WeatherKind::Snow => WeatherKind::Off,
+                        };
+                    }
+                    "toggle-grid" => {
+                        self.render_state.show_grid = !self.render_state.show_grid;
+                    }
+                    "toggle-align" => {
+                        self.render_state.align_mask = !self.render_state.align_mask;
+                    }
+                    "toggle-markers" => {
+                        self.render_state.show_markers = !self.render_state.show_markers;
+                    }
+                    _ => {}
+                },
+            }
+        }
+    }
+
+    fn tick_simulation(&mut self) {
+        let now = Instant::now();
+        let raw_dt = (now - self.last_frame).as_secs_f32();
+        self.last_frame = now;
+        let dt = raw_dt.min(0.05);
+        let elapsed = (now - self.start_time).as_secs_f32();
+        self.render_state.time_sec = elapsed;
+
+        // FPS + Adaptive RenderTarget scaling
+        self.fps_frames += 1;
+        self.fps_accum += raw_dt;
+        if self.fps_accum >= 0.5 {
+            let cur_fps = self.fps_frames as f32 / self.fps_accum;
+            self.fps_avg = self.fps_avg * 0.5 + cur_fps * 0.5;
+            self.fps_display = cur_fps.round() as u32;
+            self.fps_frames = 0;
+            self.fps_accum = 0.0;
+
+            if self.quality_mode == QualityMode::Auto && elapsed - self.last_adapt > 2.5 {
+                if self.fps_avg < 46.0 && self.render_scale > 0.66 {
+                    self.render_scale = (self.render_scale - 0.15).max(0.65);
+                    self.apply_render_scale();
+                    self.last_adapt = elapsed;
+                } else if self.fps_avg > 57.0 && self.render_scale < 0.99 {
+                    self.render_scale = (self.render_scale + 0.15).min(1.0);
+                    self.apply_render_scale();
+                    self.last_adapt = elapsed;
+                }
+            }
+        }
+
+        // Smooth bookmark flight
+        if let Some(ref f) = self.flight {
+            let t_raw = ((now - f.start).as_secs_f32() / f.duration_sec).min(1.0);
+            let t = 1.0 - (1.0 - t_raw).powi(3);
+            self.render_state.bm_origin = f.from_origin.lerp(f.to_origin, t);
+            self.render_state.bm_yaw_deg = f.from_yaw + (f.to_yaw - f.from_yaw) * t;
+            self.render_state.bm_pitch_deg = f.from_pitch + (f.to_pitch - f.from_pitch) * t;
+            if t_raw >= 1.0 {
+                self.flight = None;
+            }
+        }
+
+        // Auto day-night cycle
+        if self.auto_day_cycle && self.render_state.world == WorldKind::BlueMap {
+            self.day_cycle_phase += dt * 0.16;
+            self.render_state.sun_strength = 0.5 + 0.5 * self.day_cycle_phase.cos();
+        }
+
+        // Smooth WASD camera flight
+        let fwd = (self.held_keys.contains(&KeyCode::KeyW) as i32
+            - self.held_keys.contains(&KeyCode::KeyS) as i32) as f32;
+        let right = (self.held_keys.contains(&KeyCode::KeyD) as i32
+            - self.held_keys.contains(&KeyCode::KeyA) as i32) as f32;
+        let up = ((self.held_keys.contains(&KeyCode::Space)
+            || self.held_keys.contains(&KeyCode::KeyE)) as i32
+            - (self.held_keys.contains(&KeyCode::ShiftLeft)
+                || self.held_keys.contains(&KeyCode::ShiftRight)
+                || self.held_keys.contains(&KeyCode::KeyQ)) as i32) as f32;
+
+        if fwd != 0.0 || right != 0.0 || up != 0.0 {
+            self.flight = None;
+            let speed = 14.0 * dt;
+            if self.render_state.world == WorldKind::BlueMap {
+                let yaw = self.render_state.bm_yaw_deg.to_radians();
+                let fx = -yaw.sin();
+                let fz = -yaw.cos();
+                let rx = yaw.cos();
+                let rz = -yaw.sin();
+                self.render_state.bm_origin.x += (fx * fwd + rx * right) * speed;
+                self.render_state.bm_origin.z += (fz * fwd + rz * right) * speed;
+                self.render_state.bm_origin.y += up * speed;
+            } else {
+                let yaw = self.render_state.view_yaw_deg.to_radians();
+                let fx = -yaw.sin();
+                let fz = -yaw.cos();
+                let rx = yaw.cos();
+                let rz = -yaw.sin();
+                self.render_state.fly_offset.x -= (fx * fwd + rx * right) * speed * 0.25;
+                self.render_state.fly_offset.z -= (fz * fwd + rz * right) * speed * 0.25;
+                self.render_state.fly_offset.y -= up * speed * 0.25;
+            }
+        }
+
+        // Idle sway
+        if self.idle_sway {
+            let idle_phone = self.phone_count == 0
+                || self
+                    .last_phone_pose
+                    .map(|t| now.duration_since(t).as_secs_f32() > 4.0)
+                    .unwrap_or(true);
+            let idle_mouse = self
+                .last_mouse_eye
+                .map(|t| now.duration_since(t).as_secs_f32() > 4.0)
+                .unwrap_or(true);
+            if idle_phone && idle_mouse {
+                self.target_eye.x = (elapsed * 0.45).sin() * 0.14;
+                self.target_eye.y = (elapsed * 0.72).sin() * 0.04;
+                self.target_eye.z = self.default_eye.z + (elapsed * 0.35).cos() * 0.08;
+            }
+        }
+
+        // dt-independent damping
+        let alpha = 1.0 - (-self.smoothing * 42.0 * dt).exp();
+        self.smoothed_eye = self.smoothed_eye.lerp(self.target_eye, alpha);
+        self.render_state.eye = self.smoothed_eye;
+    }
+
+    fn apply_render_scale(&mut self) {
+        let Some(ref mut r) = self.renderer else {
+            return;
+        };
+        let (base_w, base_h) = if let Some(ref pw) = self.projector_win {
+            (pw.config.width, pw.config.height)
+        } else if let Some(ref cw) = self.control_win {
+            (cw.config.width, cw.config.height)
+        } else {
+            return;
+        };
+        let w = ((base_w as f32) * self.render_scale).round() as u32;
+        let h = ((base_h as f32) * self.render_scale).round() as u32;
+        r.resize_render_target(w.max(480), h.max(270));
+    }
+
+    fn compute_stage_rects(&self, win_logical: EguiVec2) -> (Option<Rect>, Rect) {
+        let left_w = if self.panel_visible { 288.0 } else { 0.0 };
+        let right_w = if self.panel_visible { 264.0 } else { 0.0 };
+        let pad = 16.0;
+        let top_h = 62.0;
+        let avail_x = left_w + pad;
+        let avail_y = top_h;
+        let avail_w = (win_logical.x - avail_x - right_w - pad).max(160.0);
+        let avail_h = (win_logical.y - avail_y - pad).max(90.0);
+
+        let proj_aspect = if let Some(ref pw) = self.projector_win {
+            if pw.config.height > 0 {
+                (pw.config.width as f32 / pw.config.height as f32).clamp(0.8, 3.0)
+            } else {
+                16.0 / 9.0
+            }
+        } else {
+            16.0 / 9.0
+        };
+
+        let fit_box = |bx: f32, by: f32, bw: f32, bh: f32, asp: f32| -> Rect {
+            let (w, h) = if bw / bh > asp {
+                let h = bh;
+                (h * asp, h)
+            } else {
+                let w = bw;
+                (w, w / asp)
+            };
+            let x = bx + (bw - w) * 0.5;
+            let y = by + (bh - h) * 0.5;
+            Rect::from_min_size(Pos2::new(x, y), EguiVec2::new(w, h))
+        };
+
+        if self.input_output_split {
+            let gap = 14.0;
+            let half_w = ((avail_w - gap) * 0.5).max(80.0);
+            let in_rect = fit_box(avail_x, avail_y, half_w, avail_h, 16.0 / 9.0);
+            let out_rect = fit_box(avail_x + half_w + gap, avail_y, half_w, avail_h, proj_aspect);
+            (Some(in_rect), out_rect)
+        } else {
+            let out_rect = fit_box(avail_x, avail_y, avail_w, avail_h, proj_aspect);
+            (None, out_rect)
+        }
+    }
+
+    fn hit_test(&self, pos: Pos2, input_rect_stage: Option<Rect>, preview_rect: Rect) -> Option<(usize, HandleKind, usize)> {
+        if !self.show_laptop_preview {
+            return None;
+        }
+        let radius = 12.0;
+        let sel = self.render_state.selected_idx;
+
+        if let (Some(in_stage), Some(s)) = (input_rect_stage, self.surfaces.get(sel)) {
+            if s.surface_type != SurfaceType::Mask && in_stage.contains(pos) {
+                let iw = in_stage.width().max(1.0);
+                let ih = in_stage.height().max(1.0);
+                let ix = in_stage.min.x;
+                let iy = in_stage.min.y;
+                let r = s.input_rect;
+                let ic = [
+                    Pos2::new(ix + r.x * iw, iy + r.y * ih),
+                    Pos2::new(ix + (r.x + r.w) * iw, iy + r.y * ih),
+                    Pos2::new(ix + (r.x + r.w) * iw, iy + (r.y + r.h) * ih),
+                    Pos2::new(ix + r.x * iw, iy + (r.y + r.h) * ih),
+                ];
+                for (k, p) in ic.iter().enumerate() {
+                    if p.distance(pos) <= radius {
+                        return Some((sel, HandleKind::InputCorner, k));
+                    }
+                }
+                let crop_box = Rect::from_two_pos(ic[0], ic[2]);
+                if crop_box.contains(pos) {
+                    return Some((sel, HandleKind::InputMove, 0));
+                }
+            }
+        }
+
+        let pw = preview_rect.width().max(1.0);
+        let ph = preview_rect.height().max(1.0);
+        let ox = preview_rect.min.x;
+        let oy = preview_rect.min.y;
+
+        let mut order: Vec<usize> = Vec::with_capacity(self.surfaces.len());
+        if sel < self.surfaces.len() {
+            order.push(sel);
+        }
+        for i in 0..self.surfaces.len() {
+            if i != sel {
+                order.push(i);
+            }
+        }
+
+        for idx in &order {
+            let s = &self.surfaces[*idx];
+            if !s.enabled {
+                continue;
+            }
+            if s.surface_type == SurfaceType::Polygon
+                && self.edit_warp_corners
+                && *idx == sel
+            {
+                for (k, wp) in s.warp_corners.iter().enumerate() {
+                    let p = Pos2::new(ox + wp.x * pw, oy + wp.y * ph);
+                    if p.distance(pos) <= radius {
+                        return Some((*idx, HandleKind::Warp, k));
+                    }
+                }
+            }
+            for (k, pt) in s.points.iter().enumerate() {
+                let p = Pos2::new(ox + pt.x * pw, oy + pt.y * ph);
+                if p.distance(pos) <= radius {
+                    return Some((*idx, HandleKind::Point, k));
+                }
+            }
+            if s.surface_type == SurfaceType::Polygon && *idx == sel && s.points.len() < 16 {
+                let n = s.points.len();
+                for k in 0..n {
+                    let a = s.points[k];
+                    let b = s.points[(k + 1) % n];
+                    let mp = Pos2::new(ox + (a.x + b.x) * 0.5 * pw, oy + (a.y + b.y) * 0.5 * ph);
+                    if mp.distance(pos) <= 10.0 {
+                        return Some((*idx, HandleKind::Midpoint, k));
+                    }
+                }
+            }
+        }
+
+        let nx = (pos.x - ox) / pw;
+        let ny = (pos.y - oy) / ph;
+        if (0.0..=1.0).contains(&nx) && (0.0..=1.0).contains(&ny) {
+            for idx in order {
+                let s = &self.surfaces[idx];
+                if s.enabled && point_in_polygon(nx, ny, &s.points) {
+                    return Some((idx, HandleKind::Move, 0));
+                }
+            }
+        }
+        None
+    }
+
+    fn build_egui_ui(&mut self, event_loop: &ActiveEventLoop) -> egui::FullOutput {
+        let Some(ref cw) = self.control_win else {
+            return Default::default();
+        };
+        let win = cw.window.clone();
+        let size = win.inner_size();
+        let ppp = win.scale_factor() as f32;
+        let win_logical = EguiVec2::new(size.width as f32 / ppp, size.height as f32 / ppp);
+
+        let raw_input = self
+            .egui_state
+            .as_mut()
+            .expect("egui state")
+            .take_egui_input(&win);
+
+        let mut open_projector_requested = false;
+        let mut toggle_fullscreen_requested = false;
+        let mut layout_changed = false;
+
+        let (input_stage_rect, preview_rect) = self.compute_stage_rects(win_logical);
+
+        let egui_ctx = self.egui_ctx.clone();
+        let full_output = egui_ctx.run(raw_input, |ctx| {
+            // 1. Background Stage Frames & MadMapper Handles
+            if self.show_laptop_preview {
+                let painter = ctx.layer_painter(egui::LayerId::background());
+
+                if let Some(in_rect) = input_stage_rect {
+                    painter.text(
+                        Pos2::new(in_rect.min.x, (in_rect.min.y - 16.0).max(4.0)),
+                        egui::Align2::LEFT_TOP,
+                        "Вход 3D (Input Crop)",
+                        FontId::proportional(11.0),
+                        Color32::from_rgb(100, 195, 225),
+                    );
+                    painter.rect_stroke(
+                        in_rect,
+                        3.0,
+                        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(100, 195, 225, 70)),
+                    );
+                    if let Some(s) = self.surfaces.get(self.render_state.selected_idx) {
+                        if s.surface_type != SurfaceType::Mask {
+                            let iw = in_rect.width();
+                            let ih = in_rect.height();
+                            let ix = in_rect.min.x;
+                            let iy = in_rect.min.y;
+                            let r = s.input_rect;
+                            let crop_rect = Rect::from_min_size(
+                                Pos2::new(ix + r.x * iw, iy + r.y * ih),
+                                EguiVec2::new(r.w * iw, r.h * ih),
+                            );
+                            painter.rect_stroke(
+                                crop_rect,
+                                0.0,
+                                Stroke::new(1.75_f32, Color32::from_rgb(86, 204, 242)),
+                            );
+                            for corner in [
+                                crop_rect.left_top(),
+                                crop_rect.right_top(),
+                                crop_rect.right_bottom(),
+                                crop_rect.left_bottom(),
+                            ] {
+                                painter.rect_filled(
+                                    Rect::from_center_size(corner, EguiVec2::splat(9.0)),
+                                    2.0,
+                                    Color32::from_rgb(86, 204, 242),
+                                );
+                            }
+                        }
+                    }
+                }
+
+                let frame_label = if let Some(ref name) = self.hdmi_monitor_name {
+                    if self.projector_win.is_some() {
+                        format!("Выход проектора -> HDMI ({name})")
+                    } else {
+                        format!("Выход проектора (найден {name})")
+                    }
+                } else {
+                    "Выход проектора (Output)".to_string()
+                };
+                painter.text(
+                    Pos2::new(preview_rect.min.x, (preview_rect.min.y - 16.0).max(4.0)),
+                    egui::Align2::LEFT_TOP,
+                    frame_label,
+                    FontId::proportional(11.0),
+                    Color32::from_rgb(229, 160, 64),
+                );
+                painter.rect_stroke(
+                    preview_rect,
+                    3.0,
+                    Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(237, 237, 237, 45)),
+                );
+
+                if self.render_state.edit_mode {
+                    let ox = preview_rect.min.x;
+                    let oy = preview_rect.min.y;
+                    let pw = preview_rect.width();
+                    let ph = preview_rect.height();
+
+                    for (si, s) in self.surfaces.iter().enumerate() {
+                        if !s.enabled {
+                            continue;
+                        }
+                        let is_sel = si == self.render_state.selected_idx;
+                        let is_mask = s.surface_type == SurfaceType::Mask;
+                        let stroke_col = if is_mask {
+                            if is_sel {
+                                Color32::from_rgb(235, 87, 87)
+                            } else {
+                                Color32::from_rgba_unmultiplied(235, 87, 87, 120)
+                            }
+                        } else if is_sel {
+                            Color32::from_rgb(229, 160, 64)
+                        } else {
+                            Color32::from_rgba_unmultiplied(237, 237, 237, 90)
+                        };
+                        let pts: Vec<Pos2> = s
+                            .points
+                            .iter()
+                            .map(|p| Pos2::new(ox + p.x * pw, oy + p.y * ph))
+                            .collect();
+                        if pts.len() >= 2 {
+                            painter.add(egui::Shape::closed_line(
+                                pts.clone(),
+                                Stroke::new(if is_sel { 2.0_f32 } else { 1.0_f32 }, stroke_col),
+                            ));
+                        }
+
+                        if is_sel && s.surface_type == SurfaceType::Polygon && self.edit_warp_corners {
+                            let wpts: Vec<Pos2> = s
+                                .warp_corners
+                                .iter()
+                                .map(|p| Pos2::new(ox + p.x * pw, oy + p.y * ph))
+                                .collect();
+                            painter.add(egui::Shape::closed_line(
+                                wpts.clone(),
+                                Stroke::new(1.25_f32, Color32::from_rgba_unmultiplied(237, 237, 237, 170)),
+                            ));
+                            for wp in wpts {
+                                painter.rect_filled(
+                                    Rect::from_center_size(wp, EguiVec2::splat(10.0)),
+                                    2.0,
+                                    Color32::from_rgb(237, 237, 237),
+                                );
+                            }
+                        }
+
+                        if is_sel && s.surface_type == SurfaceType::Polygon && s.points.len() < 16 {
+                            for k in 0..pts.len() {
+                                let a = pts[k];
+                                let b = pts[(k + 1) % pts.len()];
+                                let mp = Pos2::new((a.x + b.x) * 0.5, (a.y + b.y) * 0.5);
+                                painter.circle_filled(mp, 6.0, Color32::from_rgb(35, 35, 37));
+                                painter.circle_stroke(
+                                    mp,
+                                    6.0,
+                                    Stroke::new(1.25_f32, Color32::from_rgba_unmultiplied(237, 237, 237, 120)),
+                                );
+                                painter.text(
+                                    mp,
+                                    egui::Align2::CENTER_CENTER,
+                                    "+",
+                                    FontId::proportional(11.0),
+                                    Color32::from_rgb(237, 237, 237),
+                                );
+                            }
+                        }
+
+                        for (vi, p) in pts.iter().enumerate() {
+                            let is_node_sel =
+                                self.selected_point == Some((si, HandleKind::Point, vi));
+                            let fill = if is_node_sel {
+                                Color32::from_rgb(229, 160, 64)
+                            } else if is_mask {
+                                Color32::from_rgb(235, 87, 87)
+                            } else if is_sel {
+                                Color32::from_rgb(245, 245, 245)
+                            } else {
+                                Color32::from_rgba_unmultiplied(161, 161, 166, 180)
+                            };
+                            painter.circle_filled(*p, if is_node_sel { 7.5 } else { 6.0 }, fill);
+                            painter.circle_stroke(*p, 6.0, Stroke::new(1.5_f32, Color32::from_rgb(15, 15, 16)));
+                        }
+                    }
+                }
+            }
+
+            // 2. MadMapper Top Toolbar
+            egui::TopBottomPanel::top("mad_toolbar")
+                .exact_height(38.0)
+                .frame(
+                    egui::Frame::none()
+                        .fill(Color32::from_rgb(18, 18, 20))
+                        .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(237, 237, 237, 20)))
+                        .inner_margin(egui::Margin::symmetric(12.0, 6.0)),
+                )
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.label(
+                            egui::RichText::new("WALL PORTAL · MAPPER")
+                                .strong()
+                                .size(13.0)
+                                .color(Color32::from_rgb(229, 160, 64)),
+                        );
+
+                        let hdmi_col = if self.hdmi_monitor_name.is_some() && self.projector_win.is_some() {
+                            Color32::from_rgb(76, 195, 138)
+                        } else if self.hdmi_monitor_name.is_some() {
+                            Color32::from_rgb(229, 160, 64)
+                        } else {
+                            Color32::from_rgb(133, 133, 139)
+                        };
+                        let (r_dot, _) = ui.allocate_exact_size(EguiVec2::splat(8.0), egui::Sense::hover());
+                        ui.painter().circle_filled(r_dot.center(), 4.0, hdmi_col);
+                        let hdmi_txt = match (&self.hdmi_monitor_name, self.projector_win.is_some()) {
+                            (Some(n), true) => format!("HDMI: {n}"),
+                            (Some(n), false) => format!("Найден HDMI: {n}"),
+                            (None, true) => "Окно проектора".to_string(),
+                            (None, false) => "HDMI не подключён".to_string(),
+                        };
+                        ui.label(egui::RichText::new(hdmi_txt).size(12.0));
+
+                        if ui
+                            .button(if self.projector_win.is_some() {
+                                "Откл. проектор"
+                            } else {
+                                "На проектор (HDMI)"
+                            })
+                            .clicked()
+                        {
+                            open_projector_requested = true;
+                        }
+
+                        ui.separator();
+
+                        if ui.selectable_label(!self.input_output_split, "Выход").clicked() {
+                            self.input_output_split = false;
+                        }
+                        if ui.selectable_label(self.input_output_split, "Input + Output").clicked() {
+                            self.input_output_split = true;
+                        }
+
+                        ui.separator();
+
+                        if ui
+                            .selectable_label(self.render_state.edit_mode, "Маппинг [Tab]")
+                            .clicked()
+                        {
+                            self.render_state.edit_mode = !self.render_state.edit_mode;
+                        }
+                        if ui
+                            .selectable_label(self.projector_grid, "Сетка на стене [G]")
+                            .clicked()
+                        {
+                            self.projector_grid = !self.projector_grid;
+                        }
+                        if ui
+                            .selectable_label(self.render_state.align_mask, "Контур [M]")
+                            .clicked()
+                        {
+                            self.render_state.align_mask = !self.render_state.align_mask;
+                        }
+                        if ui
+                            .selectable_label(self.render_state.show_markers, "Метки [K]")
+                            .clicked()
+                        {
+                            self.render_state.show_markers = !self.render_state.show_markers;
+                        }
+
+                        ui.separator();
+
+                        if ui.button(if self.show_laptop_preview { "Превью: ВКЛ" } else { "Превью: ВЫКЛ" }).clicked() {
+                            self.show_laptop_preview = !self.show_laptop_preview;
+                        }
+                        if ui.button("Панели [H]").clicked() {
+                            self.panel_visible = !self.panel_visible;
+                        }
+                        if ui.button("Экран [F]").clicked() {
+                            toggle_fullscreen_requested = true;
+                        }
+
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let phone_col = if self.phone_count > 0 {
+                                Color32::from_rgb(76, 195, 138)
+                            } else {
+                                Color32::from_rgb(229, 72, 77)
+                            };
+                            ui.label(
+                                egui::RichText::new(if self.phone_count > 0 {
+                                    format!("Телефон ({})", self.phone_count)
+                                } else {
+                                    "Телефон оффлайн".into()
+                                })
+                                .size(11.0),
+                            );
+                            let (pd, _) = ui.allocate_exact_size(EguiVec2::splat(8.0), egui::Sense::hover());
+                            ui.painter().circle_filled(pd.center(), 4.0, phone_col);
+                            ui.label(
+                                egui::RichText::new(format!("{} fps", self.fps_display))
+                                    .monospace()
+                                    .size(12.0),
+                            );
+                        });
+                    });
+                });
+
+            // 3. Left MadMapper Surfaces & Calibration Sidebar
+            if self.panel_visible {
+                egui::SidePanel::left("mapping_panel")
+                    .exact_width(288.0)
+                    .frame(
+                        egui::Frame::none()
+                            .fill(Color32::from_rgb(15, 15, 16))
+                            .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(237, 237, 237, 20)))
+                            .inner_margin(10.0),
+                    )
+                    .show(ctx, |ui| {
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 7.0;
+
+                            ui.label(
+                                egui::RichText::new("Поверхности (Маппинг)")
+                                    .strong()
+                                    .size(14.0)
+                                    .color(Color32::from_rgb(237, 237, 237)),
+                            );
+
+                            ui.horizontal_wrapped(|ui| {
+                                if ui.button("+ Quad").clicked() {
+                                    let id = format!("surface-{}", self.next_id);
+                                    let name = format!("Quad {}", self.next_id);
+                                    self.next_id += 1;
+                                    self.surfaces.push(Surface::new_quad(id, name));
+                                    self.render_state.selected_idx = self.surfaces.len() - 1;
+                                    layout_changed = true;
+                                }
+                                if ui.button("+ Полигон").clicked() {
+                                    let id = format!("surface-{}", self.next_id);
+                                    let name = format!("Полигон {}", self.next_id);
+                                    self.next_id += 1;
+                                    self.surfaces.push(Surface::new_polygon(id, name));
+                                    self.render_state.selected_idx = self.surfaces.len() - 1;
+                                    layout_changed = true;
+                                }
+                                if ui.button("+ Маска").clicked() {
+                                    let id = format!("mask-{}", self.next_id);
+                                    let name = format!("Маска {}", self.next_id);
+                                    self.next_id += 1;
+                                    self.surfaces.push(Surface::new_mask(id, name));
+                                    self.render_state.selected_idx = self.surfaces.len() - 1;
+                                    layout_changed = true;
+                                }
+                                if ui.button("2 створки").clicked() {
+                                    let mut l = Surface::new_quad("surface-l".into(), "Левая".into());
+                                    l.points = vec![
+                                        Point2 { x: 0.03, y: 0.06 },
+                                        Point2 { x: 0.48, y: 0.06 },
+                                        Point2 { x: 0.48, y: 0.94 },
+                                        Point2 { x: 0.03, y: 0.94 },
+                                    ];
+                                    l.sync_quad_warp();
+                                    l.input_rect = mapper::InputRect { x: 0.0, y: 0.0, w: 0.46, h: 1.0 };
+
+                                    let mut r = Surface::new_quad("surface-r".into(), "Правая".into());
+                                    r.points = vec![
+                                        Point2 { x: 0.52, y: 0.06 },
+                                        Point2 { x: 0.97, y: 0.06 },
+                                        Point2 { x: 0.97, y: 0.94 },
+                                        Point2 { x: 0.52, y: 0.94 },
+                                    ];
+                                    r.sync_quad_warp();
+                                    r.input_rect = mapper::InputRect { x: 0.54, y: 0.0, w: 0.46, h: 1.0 };
+
+                                    self.surfaces = vec![l, r];
+                                    self.render_state.selected_idx = 0;
+                                    layout_changed = true;
+                                }
+                            });
+
+                            ui.separator();
+
+                            let surf_len = self.surfaces.len();
+                            let mut swap_req: Option<(usize, usize)> = None;
+                            for i in 0..surf_len {
+                                let sel = i == self.render_state.selected_idx;
+                                let tag = match self.surfaces[i].surface_type {
+                                    SurfaceType::Quad => "[Q]",
+                                    SurfaceType::Polygon => "[P]",
+                                    SurfaceType::Mask => "[M]",
+                                };
+                                ui.horizontal(|ui| {
+                                    if ui.checkbox(&mut self.surfaces[i].enabled, "").changed() {
+                                        layout_changed = true;
+                                    }
+                                    if ui
+                                        .selectable_label(sel, format!("{tag} {}", self.surfaces[i].name))
+                                        .clicked()
+                                    {
+                                        self.render_state.selected_idx = i;
+                                    }
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        if i + 1 < surf_len && ui.small_button("v").clicked() {
+                                            swap_req = Some((i, i + 1));
+                                        }
+                                        if i > 0 && ui.small_button("^").clicked() {
+                                            swap_req = Some((i, i - 1));
+                                        }
+                                    });
+                                });
+                            }
+                            if let Some((a, b)) = swap_req {
+                                self.surfaces.swap(a, b);
+                                if self.render_state.selected_idx == a {
+                                    self.render_state.selected_idx = b;
+                                } else if self.render_state.selected_idx == b {
+                                    self.render_state.selected_idx = a;
+                                }
+                                layout_changed = true;
+                            }
+
+                            ui.separator();
+
+                            let sel_idx = self.render_state.selected_idx;
+                            let mut dup_idx: Option<usize> = None;
+                            let mut del_idx: Option<usize> = None;
+                            if let Some(s) = self.surfaces.get_mut(sel_idx) {
+                                ui.label(
+                                    egui::RichText::new(format!("Слой: {}", s.name))
+                                        .size(12.0)
+                                        .color(Color32::from_rgb(229, 160, 64)),
+                                );
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui.button("На весь экран").clicked() {
+                                        s.reset_fullscreen();
+                                        layout_changed = true;
+                                    }
+                                    if ui.button("Копия").clicked() {
+                                        dup_idx = Some(sel_idx);
+                                    }
+                                    if s.surface_type != SurfaceType::Mask {
+                                        if ui.button("Флип Г").clicked() {
+                                            s.flip_x = !s.flip_x;
+                                            layout_changed = true;
+                                        }
+                                        if ui.button("Флип В").clicked() {
+                                            s.flip_y = !s.flip_y;
+                                            layout_changed = true;
+                                        }
+                                        if ui.button(format!("Поворот {}°", (s.uv_rot & 3) as u16 * 90)).clicked() {
+                                            s.uv_rot = (s.uv_rot + 1) & 3;
+                                            layout_changed = true;
+                                        }
+                                    }
+                                    if surf_len > 1 && ui.button("Удалить").clicked() {
+                                        del_idx = Some(sel_idx);
+                                    }
+                                });
+
+                                if s.surface_type == SurfaceType::Polygon {
+                                    ui.horizontal(|ui| {
+                                        ui.checkbox(&mut self.edit_warp_corners, "Перспектива (4 угла)");
+                                        if ui.button("По границам").clicked() {
+                                            s.fit_warp_to_bounds();
+                                            layout_changed = true;
+                                        }
+                                    });
+                                }
+
+                                if ui.add(egui::Slider::new(&mut s.opacity, 0.0..=1.0).text("Прозрачн.")).changed() {
+                                    layout_changed = true;
+                                }
+                                if s.surface_type != SurfaceType::Mask {
+                                    if ui.add(egui::Slider::new(&mut s.brightness, 0.2..=1.6).text("Яркость")).changed() {
+                                        layout_changed = true;
+                                    }
+                                    if ui.add(egui::Slider::new(&mut s.vignette, 0.0..=0.6).text("Виньетка")).changed() {
+                                        layout_changed = true;
+                                    }
+                                    if ui.add(egui::Slider::new(&mut s.warmth, -0.3..=0.3).text("Теплота")).changed() {
+                                        layout_changed = true;
+                                    }
+                                }
+                                if ui.add(egui::Slider::new(&mut s.feather, 0.0..=0.15).text("Мягкий край")).changed() {
+                                    layout_changed = true;
+                                }
+
+                                if s.surface_type != SurfaceType::Mask {
+                                    ui.separator();
+                                    ui.horizontal(|ui| {
+                                        ui.label(egui::RichText::new("Обрезка входа (Input)").size(11.0));
+                                        if ui.small_button("1:1").clicked() {
+                                            s.input_rect = mapper::InputRect::default();
+                                            layout_changed = true;
+                                        }
+                                    });
+                                    ui.horizontal(|ui| {
+                                        if ui.add(egui::DragValue::new(&mut s.input_rect.x).speed(0.01).range(0.0..=0.95).prefix("X:")).changed() {
+                                            layout_changed = true;
+                                        }
+                                        if ui.add(egui::DragValue::new(&mut s.input_rect.y).speed(0.01).range(0.0..=0.95).prefix("Y:")).changed() {
+                                            layout_changed = true;
+                                        }
+                                        if ui.add(egui::DragValue::new(&mut s.input_rect.w).speed(0.01).range(0.05..=1.0).prefix("W:")).changed() {
+                                            layout_changed = true;
+                                        }
+                                        if ui.add(egui::DragValue::new(&mut s.input_rect.h).speed(0.01).range(0.05..=1.0).prefix("H:")).changed() {
+                                            layout_changed = true;
+                                        }
+                                    });
+                                }
+                            }
+                            if let Some(di) = dup_idx {
+                                if let Some(mut copy) = self.surfaces.get(di).cloned() {
+                                    copy.id = format!("surface-{}", self.next_id);
+                                    copy.name = format!("{} *", copy.name);
+                                    self.next_id += 1;
+                                    for p in &mut copy.points {
+                                        p.x = (p.x + 0.03).min(0.98);
+                                        p.y = (p.y + 0.03).min(0.98);
+                                    }
+                                    copy.sync_quad_warp();
+                                    self.surfaces.push(copy);
+                                    self.render_state.selected_idx = self.surfaces.len() - 1;
+                                    layout_changed = true;
+                                }
+                            }
+                            if let Some(di) = del_idx {
+                                self.surfaces.remove(di);
+                                self.render_state.selected_idx = 0;
+                                self.selected_point = None;
+                                layout_changed = true;
+                            }
+
+                            ui.separator();
+                            ui.label(egui::RichText::new("Калибровка").size(12.0));
+                            ui.checkbox(&mut self.render_state.show_grid, "Сетка в превью");
+                            ui.checkbox(&mut self.projector_grid, "Сетка на проекторе [G]");
+                            ui.checkbox(&mut self.render_state.align_mask, "Контур стен [M]");
+                            ui.checkbox(&mut self.render_state.show_markers, "Метки камеры на стене [K]");
+                            ui.label(
+                                egui::RichText::new("Тяни узлы в превью · Стрелки 1px · ПКМ убрать точку")
+                                    .size(10.5)
+                                    .color(Color32::from_rgb(133, 133, 139)),
+                            );
+                        });
+                    });
+
+                // 4. Right Inspector: 3D Scene & Phone Tracking
+                egui::SidePanel::right("scene_panel")
+                    .exact_width(264.0)
+                    .frame(
+                        egui::Frame::none()
+                            .fill(Color32::from_rgb(15, 15, 16))
+                            .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(237, 237, 237, 20)))
+                            .inner_margin(10.0),
+                    )
+                    .show(ctx, |ui| {
+                        egui::ScrollArea::vertical().show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 7.0;
+
+                            // Section 2: World
+                            egui::CollapsingHeader::new("Источник: Мир 3D")
+                                .default_open(true)
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.selectable_value(&mut self.render_state.world, WorldKind::Voxel, "Руины");
+                                        ui.selectable_value(&mut self.render_state.world, WorldKind::Neon, "Тоннель");
+                                        if self.bluemap_available {
+                                            ui.selectable_value(&mut self.render_state.world, WorldKind::BlueMap, "Мой мир");
+                                        }
+                                    });
+
+                                    if self.render_state.world == WorldKind::BlueMap {
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "Поз: {:.0}, {:.0}, {:.0}",
+                                                self.render_state.bm_origin.x,
+                                                self.render_state.bm_origin.y,
+                                                self.render_state.bm_origin.z
+                                            ))
+                                            .monospace()
+                                            .size(11.0)
+                                            .color(Color32::from_rgb(161, 161, 166)),
+                                        );
+                                        ui.add(egui::Slider::new(&mut self.render_state.bm_yaw_deg, -180.0..=180.0).text("Поворот"));
+                                        ui.add(egui::Slider::new(&mut self.render_state.bm_pitch_deg, -75.0..=65.0).text("Наклон"));
+                                        ui.add(egui::Slider::new(&mut self.render_state.bm_height_offset, -30.0..=30.0).text("Высота Y"));
+                                        ui.add(egui::Slider::new(&mut self.render_state.bm_scale, 0.08..=1.0).text("Масштаб"));
+                                        ui.add(egui::Slider::new(&mut self.render_state.sun_strength, 0.0..=1.0).text("День/Ночь"));
+                                        ui.checkbox(&mut self.render_state.shader_enabled, "Шейдеры и туман");
+                                        ui.checkbox(&mut self.auto_day_cycle, "Суточный цикл");
+
+                                        ui.horizontal(|ui| {
+                                            ui.label("Точки:");
+                                            if ui.small_button("+ Точка").clicked() {
+                                                let n = self.bookmarks.len() + 1;
+                                                self.bookmarks.push(Bookmark {
+                                                    name: format!("Точка {n}"),
+                                                    origin: self.render_state.bm_origin.to_array(),
+                                                    yaw_deg: self.render_state.bm_yaw_deg,
+                                                    pitch_deg: self.render_state.bm_pitch_deg,
+                                                });
+                                                layout_changed = true;
+                                            }
+                                        });
+                                        ui.horizontal_wrapped(|ui| {
+                                            for bm in &self.bookmarks {
+                                                if ui.button(&bm.name).clicked() {
+                                                    self.flight = Some(Flight {
+                                                        start: Instant::now(),
+                                                        duration_sec: 0.9,
+                                                        from_origin: self.render_state.bm_origin,
+                                                        from_yaw: self.render_state.bm_yaw_deg,
+                                                        from_pitch: self.render_state.bm_pitch_deg,
+                                                        to_origin: Vec3::from_array(bm.origin),
+                                                        to_yaw: bm.yaw_deg,
+                                                        to_pitch: bm.pitch_deg,
+                                                    });
+                                                }
+                                            }
+                                        });
+                                    }
+
+                                    ui.horizontal(|ui| {
+                                        ui.selectable_value(&mut self.render_state.weather, WeatherKind::Off, "Ясно");
+                                        ui.selectable_value(&mut self.render_state.weather, WeatherKind::Dust, "Пыль");
+                                        ui.selectable_value(&mut self.render_state.weather, WeatherKind::Rain, "Дождь");
+                                        ui.selectable_value(&mut self.render_state.weather, WeatherKind::Snow, "Снег");
+                                    });
+
+                                    ui.horizontal(|ui| {
+                                        if ui.selectable_label(self.quality_mode == QualityMode::Auto, "Авто 60").clicked() {
+                                            self.quality_mode = QualityMode::Auto;
+                                        }
+                                        if ui.selectable_label(self.quality_mode == QualityMode::Sharp, "Четко").clicked() {
+                                            self.quality_mode = QualityMode::Sharp;
+                                            self.render_scale = 1.0;
+                                            self.apply_render_scale();
+                                        }
+                                        if ui.selectable_label(self.quality_mode == QualityMode::Fast, "Быстро").clicked() {
+                                            self.quality_mode = QualityMode::Fast;
+                                            self.render_scale = 0.65;
+                                            self.apply_render_scale();
+                                        }
+                                    });
+
+                                    ui.horizontal(|ui| {
+                                        if ui.add(egui::DragValue::new(&mut self.render_state.portal_w).speed(0.05).range(0.3..=5.0).prefix("Ш: ")).changed() {
+                                            layout_changed = true;
+                                        }
+                                        if ui.add(egui::DragValue::new(&mut self.render_state.portal_h).speed(0.05).range(0.3..=4.0).prefix("В: ")).changed() {
+                                            layout_changed = true;
+                                        }
+                                    });
+                                });
+
+                            // Section 3: Phone Tracking
+                            egui::CollapsingHeader::new("Трекинг с телефона")
+                                .default_open(true)
+                                .show(ui, |ui| {
+                                    let mods = &self.tracker_info.qr_modules;
+                                    if !mods.is_empty() {
+                                        let qr_px = 88.0;
+                                        let (rect, _) = ui.allocate_exact_size(
+                                            EguiVec2::splat(qr_px),
+                                            egui::Sense::hover(),
+                                        );
+                                        ui.painter().rect_filled(rect, 4.0, Color32::from_rgb(25, 25, 27));
+                                        let n = mods.len() as f32;
+                                        let cell = (qr_px - 8.0) / n;
+                                        for (ry, row) in mods.iter().enumerate() {
+                                            for (rx, &dark) in row.iter().enumerate() {
+                                                if dark {
+                                                    let p = Pos2::new(
+                                                        rect.min.x + 4.0 + rx as f32 * cell,
+                                                        rect.min.y + 4.0 + ry as f32 * cell,
+                                                    );
+                                                    ui.painter().rect_filled(
+                                                        Rect::from_min_size(p, EguiVec2::splat(cell.ceil())),
+                                                        0.0,
+                                                        Color32::from_rgb(237, 237, 237),
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                    ui.label(
+                                        egui::RichText::new(&self.tracker_info.url)
+                                            .monospace()
+                                            .size(10.5)
+                                            .color(Color32::from_rgb(161, 161, 166)),
+                                    );
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "X {:.2}  Y {:.2}  Z {:.2}",
+                                            self.smoothed_eye.x, self.smoothed_eye.y, self.smoothed_eye.z
+                                        ))
+                                        .monospace()
+                                        .size(11.0),
+                                    );
+                                    ui.checkbox(&mut self.mouse_sim, "Мышь на превью");
+                                    ui.checkbox(&mut self.idle_sway, "Дыхание в покое");
+                                    if ui.add(egui::Slider::new(&mut self.tracker_gain, 0.3..=4.0).text("Чувствит.")).changed() {
+                                        layout_changed = true;
+                                    }
+                                    if ui.add(egui::Slider::new(&mut self.smoothing, 0.05..=1.0).text("Плавность")).changed() {
+                                        layout_changed = true;
+                                    }
+                                    if ui.button("Сбросить взгляд").clicked() {
+                                        self.target_eye = self.default_eye;
+                                        self.smoothed_eye = self.default_eye;
+                                    }
+                                });
+
+                            ui.label(
+                                egui::RichText::new("WASD полет · ПКМ обзор · R сброс")
+                                    .size(10.5)
+                                    .color(Color32::from_rgb(133, 133, 139)),
+                            );
+                        });
+                    });
+            }
+        });
+
+        if layout_changed {
+            self.save_layout();
+        }
+        if open_projector_requested {
+            self.toggle_projector_window(event_loop);
+        }
+        if toggle_fullscreen_requested {
+            if let Some(ref cw) = self.control_win {
+                let fs = cw.window.fullscreen().is_some();
+                cw.window.set_fullscreen(if fs {
+                    None
+                } else {
+                    Some(Fullscreen::Borderless(None))
+                });
+            }
+        }
+
+        full_output
+    }
+
+    fn find_external_monitor(
+        &self,
+        event_loop: &ActiveEventLoop,
+    ) -> Option<winit::monitor::MonitorHandle> {
+        let primary = event_loop.primary_monitor();
+        for mon in event_loop.available_monitors() {
+            if let Some(ref pm) = primary {
+                if mon.position() != pm.position()
+                    || mon.size() != pm.size()
+                    || mon.name() != pm.name()
+                {
+                    return Some(mon);
+                }
+            }
+        }
+        let ctrl_mon = self
+            .control_win
+            .as_ref()
+            .and_then(|c| c.window.current_monitor());
+        for mon in event_loop.available_monitors() {
+            if let Some(ref cm) = ctrl_mon {
+                if mon.position() != cm.position()
+                    || mon.size() != cm.size()
+                    || mon.name() != cm.name()
+                {
+                    return Some(mon);
+                }
+            }
+        }
+        None
+    }
+
+    fn open_projector_window(&mut self, event_loop: &ActiveEventLoop, focus_control_back: bool) {
+        let ext_mon = self.find_external_monitor(event_loop);
+        self.hdmi_monitor_name = ext_mon
+            .as_ref()
+            .map(|m| m.name().unwrap_or_else(|| "HDMI".to_string()));
+
+        let mut attrs = WindowAttributes::default()
+            .with_title("Wall Portal — Проектор (HDMI)");
+        if let Some(ref mon) = ext_mon {
+            let sf = mon.scale_factor();
+            let pos = LogicalPosition::<f64>::from_physical(mon.position(), sf);
+            let sz = LogicalSize::<f64>::from_physical(mon.size(), sf);
+            log_diag(&format!(
+                "[open_projector_window] ext={:?} phys_pos={:?} phys_size={:?} sf={} -> log_pos={:?} log_size={:?}",
+                mon.name(),
+                mon.position(),
+                mon.size(),
+                sf,
+                pos,
+                sz
+            ));
+            // Place borderless window directly on the external HDMI monitor without macOS Space toggleFullScreen
+            attrs = attrs
+                .with_position(pos)
+                .with_inner_size(sz)
+                .with_decorations(false)
+                .with_resizable(false)
+                .with_window_level(WindowLevel::AlwaysOnTop);
+        } else {
+            attrs = attrs.with_inner_size(LogicalSize::new(1280.0, 720.0));
+        }
+
+        match event_loop.create_window(attrs) {
+            Ok(win) => {
+                if let Some(ref mon) = ext_mon {
+                    win.set_outer_position(mon.position());
+                    let _ = win.request_inner_size(mon.size());
+                    elevate_projector_above_menubar(&win);
+                }
+                log_diag(&format!(
+                    "[projector created] outer_pos={:?} inner_size={:?} current_mon={:?}",
+                    win.outer_position(),
+                    win.inner_size(),
+                    win.current_monitor().and_then(|m| m.name())
+                ));
+                let win = Arc::new(win);
+                if let Some(ref r) = self.renderer {
+                    let surf = r.create_window_surface(win, false);
+                    self.projector_win = Some(surf);
+                    self.apply_render_scale();
+                }
+                if focus_control_back {
+                    if let Some(ref cw) = self.control_win {
+                        cw.window.focus_window();
+                    }
+                }
+            }
+            Err(e) => {
+                log_diag(&format!("[open_projector_window error] {e:?}"));
+            }
+        }
+    }
+
+    fn toggle_projector_window(&mut self, event_loop: &ActiveEventLoop) {
+        if self.projector_win.is_some() {
+            self.projector_win = None;
+            self.user_closed_projector = true;
+            self.apply_render_scale();
+            return;
+        }
+        self.user_closed_projector = false;
+        self.open_projector_window(event_loop, true);
+    }
+
+    fn handle_key_input(&mut self, code: KeyCode, state: ElementState) {
+        if state == ElementState::Released {
+            self.held_keys.remove(&code);
+            return;
+        }
+        if self.egui_ctx.wants_keyboard_input() {
+            return;
+        }
+        match code {
+            KeyCode::Tab => {
+                self.render_state.edit_mode = !self.render_state.edit_mode;
+            }
+            KeyCode::KeyH => {
+                self.panel_visible = !self.panel_visible;
+            }
+            KeyCode::KeyM => {
+                self.render_state.align_mask = !self.render_state.align_mask;
+            }
+            KeyCode::KeyG => {
+                self.projector_grid = !self.projector_grid;
+            }
+            KeyCode::KeyK => {
+                self.render_state.show_markers = !self.render_state.show_markers;
+            }
+            KeyCode::KeyF => {
+                if let Some(ref cw) = self.control_win {
+                    let fs = cw.window.fullscreen().is_some();
+                    cw.window.set_fullscreen(if fs {
+                        None
+                    } else {
+                        Some(Fullscreen::Borderless(None))
+                    });
+                }
+            }
+            KeyCode::KeyR => {
+                self.render_state.bm_origin = Vec3::new(-23.0, 122.0, 92.0);
+                self.render_state.bm_yaw_deg = 16.0;
+                self.render_state.bm_pitch_deg = -14.0;
+                self.render_state.bm_height_offset = 0.0;
+                self.render_state.fly_offset = Vec3::ZERO;
+                self.render_state.view_yaw_deg = 0.0;
+                self.render_state.view_pitch_deg = 0.0;
+            }
+            KeyCode::ArrowUp
+            | KeyCode::ArrowDown
+            | KeyCode::ArrowLeft
+            | KeyCode::ArrowRight => {
+                if self.render_state.edit_mode {
+                    if let Some((si, kind, idx)) = self.selected_point {
+                        if let Some(ref cw) = self.control_win {
+                            let sz = cw.window.inner_size();
+                            let ppp = cw.window.scale_factor() as f32;
+                            let (_, preview) = self.compute_stage_rects(EguiVec2::new(
+                                sz.width as f32 / ppp,
+                                sz.height as f32 / ppp,
+                            ));
+                            let step = if self.shift_held { 10.0 } else { 1.0 };
+                            let dx = match code {
+                                KeyCode::ArrowRight => step / preview.width().max(1.0),
+                                KeyCode::ArrowLeft => -step / preview.width().max(1.0),
+                                _ => 0.0,
+                            };
+                            let dy = match code {
+                                KeyCode::ArrowDown => step / preview.height().max(1.0),
+                                KeyCode::ArrowUp => -step / preview.height().max(1.0),
+                                _ => 0.0,
+                            };
+                            if let Some(s) = self.surfaces.get_mut(si) {
+                                if kind == HandleKind::Warp && idx < 4 {
+                                    s.warp_corners[idx].x = (s.warp_corners[idx].x + dx).clamp(0.0, 1.0);
+                                    s.warp_corners[idx].y = (s.warp_corners[idx].y + dy).clamp(0.0, 1.0);
+                                } else if idx < s.points.len() {
+                                    s.points[idx].x = (s.points[idx].x + dx).clamp(0.0, 1.0);
+                                    s.points[idx].y = (s.points[idx].y + dy).clamp(0.0, 1.0);
+                                    s.sync_quad_warp();
+                                }
+                                self.save_layout();
+                            }
+                        }
+                    }
+                }
+            }
+            KeyCode::KeyW
+            | KeyCode::KeyA
+            | KeyCode::KeyS
+            | KeyCode::KeyD
+            | KeyCode::Space
+            | KeyCode::ShiftLeft
+            | KeyCode::ShiftRight
+            | KeyCode::KeyE
+            | KeyCode::KeyQ => {
+                self.held_keys.insert(code);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn configure_graphite_theme(ctx: &egui::Context) {
+    let mut visuals = egui::Visuals::dark();
+    visuals.window_fill = Color32::from_rgb(15, 15, 16);
+    visuals.panel_fill = Color32::from_rgb(15, 15, 16);
+    visuals.widgets.noninteractive.bg_fill = Color32::from_rgb(25, 25, 27);
+    visuals.widgets.inactive.bg_fill = Color32::from_rgb(35, 35, 37);
+    visuals.widgets.hovered.bg_fill = Color32::from_rgb(46, 46, 49);
+    visuals.widgets.active.bg_fill = Color32::from_rgb(229, 160, 64);
+    visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(229, 160, 64, 64);
+    visuals.selection.stroke = Stroke::new(1.0_f32, Color32::from_rgb(229, 160, 64));
+    ctx.set_visuals(visuals);
+}
+
+impl ApplicationHandler for WallPortalApp {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.control_win.is_some() {
+            return;
+        }
+        let _ = std::fs::write("/Users/pidop/wall-portal-rs/runtime.log", "");
+        let primary = event_loop.primary_monitor();
+        log_diag(&format!(
+            "[resumed] primary={:?}",
+            primary.as_ref().map(|m| (m.name(), m.position(), m.size(), m.scale_factor()))
+        ));
+        for (i, m) in event_loop.available_monitors().enumerate() {
+            log_diag(&format!(
+                "[monitor {i}] name={:?} pos={:?} size={:?} sf={}",
+                m.name(),
+                m.position(),
+                m.size(),
+                m.scale_factor()
+            ));
+        }
+
+        let mut attrs = WindowAttributes::default()
+            .with_title("Wall Portal — Настройки")
+            .with_inner_size(LogicalSize::new(1360.0, 840.0));
+        if let Some(ref pm) = primary {
+            let sf = pm.scale_factor();
+            let ppos = LogicalPosition::<f64>::from_physical(pm.position(), sf);
+            let psz = LogicalSize::<f64>::from_physical(pm.size(), sf);
+            let w = 1520.0_f64.min((psz.width - 40.0).max(800.0));
+            let h = 900.0_f64.min((psz.height - 60.0).max(540.0));
+            attrs = attrs
+                .with_position(LogicalPosition::new(ppos.x + 20.0, ppos.y + 30.0))
+                .with_inner_size(LogicalSize::new(w, h));
+        }
+        let win = Arc::new(event_loop.create_window(attrs).expect("create main window"));
+        log_diag(&format!(
+            "[control_win created] outer_pos={:?} inner_size={:?} current_mon={:?}",
+            win.outer_position(),
+            win.inner_size(),
+            win.current_monitor().and_then(|m| m.name())
+        ));
+
+        let bluemap = if self.bluemap_available {
+            load_bluemap_assets(&self.assets_dir.join("bluemap")).ok()
+        } else {
+            None
+        };
+
+        let renderer = PortalRenderer::new(win.clone(), bluemap.as_ref());
+        let cw = renderer.create_window_surface(win.clone(), true);
+        let egui_state = egui_winit::State::new(
+            self.egui_ctx.clone(),
+            egui::ViewportId::ROOT,
+            &win,
+            Some(win.scale_factor() as f32),
+            None,
+            None,
+        );
+
+        self.renderer = Some(renderer);
+        self.control_win = Some(cw);
+        self.egui_state = Some(egui_state);
+
+        // Automatically open clean fullscreen portal on external HDMI monitor if connected
+        if self.find_external_monitor(event_loop).is_some() {
+            self.open_projector_window(event_loop, true);
+        }
+        self.apply_render_scale();
+    }
+
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        window_id: WindowId,
+        event: WindowEvent,
+    ) {
+        let is_control = self
+            .control_win
+            .as_ref()
+            .map(|w| w.window.id() == window_id)
+            .unwrap_or(false);
+        let is_projector = self
+            .projector_win
+            .as_ref()
+            .map(|w| w.window.id() == window_id)
+            .unwrap_or(false);
+
+        if is_projector {
+            match event {
+                WindowEvent::CloseRequested => {
+                    self.projector_win = None;
+                    self.user_closed_projector = true;
+                    self.apply_render_scale();
+                }
+                WindowEvent::Resized(sz) => {
+                    if let (Some(ref r), Some(ref mut pw)) = (&self.renderer, &mut self.projector_win) {
+                        pw.resize(&r.device, sz.width, sz.height);
+                    }
+                    self.apply_render_scale();
+                }
+                WindowEvent::KeyboardInput { event, .. } => {
+                    if let PhysicalKey::Code(code) = event.physical_key {
+                        self.handle_key_input(code, event.state);
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        if !is_control {
+            return;
+        }
+
+        let mut consumed_by_egui = false;
+        if let (Some(ref mut es), Some(ref cw)) = (&mut self.egui_state, &self.control_win) {
+            let resp = es.on_window_event(&cw.window, &event);
+            consumed_by_egui = resp.consumed;
+        }
+
+        match event {
+            WindowEvent::CloseRequested => {
+                log_diag("[control_win] CloseRequested -> exiting");
+                event_loop.exit();
+            }
+            WindowEvent::Resized(sz) => {
+                if let (Some(ref r), Some(ref mut cw)) = (&self.renderer, &mut self.control_win) {
+                    cw.resize(&r.device, sz.width, sz.height);
+                }
+                self.apply_render_scale();
+            }
+            WindowEvent::ModifiersChanged(m) => {
+                self.alt_held = m.state().alt_key();
+                self.shift_held = m.state().shift_key();
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                let (win_logical, ppp) = if let Some(ref cw) = self.control_win {
+                    let s = cw.window.inner_size();
+                    let ppp = cw.window.scale_factor() as f32;
+                    (
+                        EguiVec2::new(s.width as f32 / ppp, s.height as f32 / ppp),
+                        ppp,
+                    )
+                } else {
+                    (EguiVec2::new(1280.0, 720.0), 1.0)
+                };
+                let (input_stage_rect, preview_rect) = self.compute_stage_rects(win_logical);
+                let pos = Pos2::new(position.x as f32 / ppp, position.y as f32 / ppp);
+                self.last_cursor = pos;
+
+                if let Some(last) = self.look_drag_last {
+                    let dx = pos.x - last.x;
+                    let dy = pos.y - last.y;
+                    self.look_drag_last = Some(pos);
+                    if self.render_state.world == WorldKind::BlueMap {
+                        self.render_state.bm_yaw_deg =
+                            ((self.render_state.bm_yaw_deg - dx * 0.25 + 180.0).rem_euclid(360.0))
+                                - 180.0;
+                        self.render_state.bm_pitch_deg =
+                            (self.render_state.bm_pitch_deg - dy * 0.22).clamp(-75.0, 65.0);
+                    } else {
+                        self.render_state.view_yaw_deg =
+                            ((self.render_state.view_yaw_deg - dx * 0.25 + 180.0).rem_euclid(360.0))
+                                - 180.0;
+                        self.render_state.view_pitch_deg =
+                            (self.render_state.view_pitch_deg - dy * 0.22).clamp(-60.0, 60.0);
+                    }
+                    return;
+                }
+
+                if let Some(ref d) = self.drag {
+                    if let Some(s) = self.surfaces.get_mut(d.surface_idx) {
+                        match d.kind {
+                            HandleKind::InputCorner => {
+                                if let Some(in_stage) = input_stage_rect {
+                                    let iw = in_stage.width().max(1.0);
+                                    let ih = in_stage.height().max(1.0);
+                                    let nx = ((pos.x - in_stage.min.x) / iw).clamp(0.0, 1.0);
+                                    let ny = ((pos.y - in_stage.min.y) / ih).clamp(0.0, 1.0);
+                                    let mut left = d.orig_input.x;
+                                    let mut top = d.orig_input.y;
+                                    let mut right = d.orig_input.x + d.orig_input.w;
+                                    let mut bottom = d.orig_input.y + d.orig_input.h;
+                                    match d.index {
+                                        0 => {
+                                            left = nx.min(right - 0.05);
+                                            top = ny.min(bottom - 0.05);
+                                        }
+                                        1 => {
+                                            right = nx.max(left + 0.05);
+                                            top = ny.min(bottom - 0.05);
+                                        }
+                                        2 => {
+                                            right = nx.max(left + 0.05);
+                                            bottom = ny.max(top + 0.05);
+                                        }
+                                        _ => {
+                                            left = nx.min(right - 0.05);
+                                            bottom = ny.max(top + 0.05);
+                                        }
+                                    }
+                                    s.input_rect = mapper::InputRect {
+                                        x: left,
+                                        y: top,
+                                        w: right - left,
+                                        h: bottom - top,
+                                    };
+                                }
+                            }
+                            HandleKind::InputMove => {
+                                if let Some(in_stage) = input_stage_rect {
+                                    let iw = in_stage.width().max(1.0);
+                                    let ih = in_stage.height().max(1.0);
+                                    let dx = (pos.x - d.start_mouse.x) / iw;
+                                    let dy = (pos.y - d.start_mouse.y) / ih;
+                                    s.input_rect.x = (d.orig_input.x + dx).clamp(0.0, 1.0 - d.orig_input.w);
+                                    s.input_rect.y = (d.orig_input.y + dy).clamp(0.0, 1.0 - d.orig_input.h);
+                                }
+                            }
+                            HandleKind::Point | HandleKind::Midpoint => {
+                                let pw = preview_rect.width().max(1.0);
+                                let ph = preview_rect.height().max(1.0);
+                                let nx = ((pos.x - preview_rect.min.x) / pw).clamp(0.0, 1.0);
+                                let ny = ((pos.y - preview_rect.min.y) / ph).clamp(0.0, 1.0);
+                                if d.index < s.points.len() {
+                                    s.points[d.index] = Point2 { x: nx, y: ny };
+                                    s.sync_quad_warp();
+                                }
+                            }
+                            HandleKind::Warp => {
+                                let pw = preview_rect.width().max(1.0);
+                                let ph = preview_rect.height().max(1.0);
+                                let nx = ((pos.x - preview_rect.min.x) / pw).clamp(0.0, 1.0);
+                                let ny = ((pos.y - preview_rect.min.y) / ph).clamp(0.0, 1.0);
+                                if d.index < 4 {
+                                    s.warp_corners[d.index] = Point2 { x: nx, y: ny };
+                                }
+                            }
+                            HandleKind::Move => {
+                                let pw = preview_rect.width().max(1.0);
+                                let ph = preview_rect.height().max(1.0);
+                                let dx = (pos.x - d.start_mouse.x) / pw;
+                                let dy = (pos.y - d.start_mouse.y) / ph;
+                                for i in 0..d.orig_len.min(s.points.len()) {
+                                    s.points[i].x = d.orig_points[i].x + dx;
+                                    s.points[i].y = d.orig_points[i].y + dy;
+                                }
+                                for i in 0..4 {
+                                    s.warp_corners[i].x = d.orig_warp[i].x + dx;
+                                    s.warp_corners[i].y = d.orig_warp[i].y + dy;
+                                }
+                            }
+                        }
+                    }
+                    return;
+                }
+
+                if self.mouse_sim
+                    && (!self.render_state.edit_mode || self.alt_held)
+                    && !consumed_by_egui
+                    && preview_rect.contains(pos)
+                {
+                    let fresh_phone = self.phone_count > 0
+                        && self
+                            .last_phone_pose
+                            .map(|t| t.elapsed().as_secs_f32() < 1.5)
+                            .unwrap_or(false);
+                    if !fresh_phone {
+                        let nx = (pos.x - preview_rect.min.x) / preview_rect.width().max(1.0) - 0.5;
+                        let ny = -((pos.y - preview_rect.min.y) / preview_rect.height().max(1.0) - 0.5);
+                        self.last_mouse_eye = Some(Instant::now());
+                        self.target_eye = Vec3::new(
+                            nx * 1.4 * self.tracker_gain,
+                            ny * 0.9 * self.tracker_gain,
+                            2.0,
+                        );
+                    }
+                }
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                if consumed_by_egui {
+                    if state == ElementState::Released {
+                        self.drag = None;
+                        self.look_drag_last = None;
+                    }
+                    return;
+                }
+                let win_logical = if let Some(ref cw) = self.control_win {
+                    let s = cw.window.inner_size();
+                    let ppp = cw.window.scale_factor() as f32;
+                    EguiVec2::new(s.width as f32 / ppp, s.height as f32 / ppp)
+                } else {
+                    EguiVec2::new(1280.0, 720.0)
+                };
+                let (input_stage_rect, preview_rect) = self.compute_stage_rects(win_logical);
+
+                if state == ElementState::Released {
+                    if self.drag.is_some() {
+                        self.drag = None;
+                        self.save_layout();
+                    }
+                    self.look_drag_last = None;
+                    return;
+                }
+
+                if button == MouseButton::Right {
+                    if self.render_state.edit_mode {
+                        if let Some((si, HandleKind::Point, vi)) = self.hit_test(self.last_cursor, input_stage_rect, preview_rect) {
+                            if let Some(s) = self.surfaces.get_mut(si) {
+                                if s.surface_type == SurfaceType::Polygon && s.points.len() > 3 {
+                                    s.points.remove(vi);
+                                    self.selected_point = None;
+                                    self.save_layout();
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                    if preview_rect.contains(self.last_cursor) {
+                        self.look_drag_last = Some(self.last_cursor);
+                    }
+                    return;
+                }
+
+                if button == MouseButton::Left {
+                    if !self.render_state.edit_mode {
+                        if preview_rect.contains(self.last_cursor) {
+                            self.look_drag_last = Some(self.last_cursor);
+                        }
+                        return;
+                    }
+                    if let Some((si, kind, idx)) = self.hit_test(self.last_cursor, input_stage_rect, preview_rect) {
+                        self.render_state.selected_idx = si;
+                        let mut drag_idx = idx;
+                        if kind == HandleKind::Midpoint {
+                            let s = &mut self.surfaces[si];
+                            let a = s.points[idx];
+                            let b = s.points[(idx + 1) % s.points.len()];
+                            s.points.insert(
+                                idx + 1,
+                                Point2 {
+                                    x: (a.x + b.x) * 0.5,
+                                    y: (a.y + b.y) * 0.5,
+                                },
+                            );
+                            drag_idx = idx + 1;
+                            self.selected_point = Some((si, HandleKind::Point, drag_idx));
+                        } else if kind == HandleKind::Point || kind == HandleKind::Warp {
+                            self.selected_point = Some((si, kind, idx));
+                        }
+
+                        let s = &self.surfaces[si];
+                        let mut orig_pts = [Point2 { x: 0.0, y: 0.0 }; 16];
+                        let orig_len = s.points.len().min(16);
+                        orig_pts[..orig_len].copy_from_slice(&s.points[..orig_len]);
+                        self.drag = Some(DragState {
+                            surface_idx: si,
+                            kind,
+                            index: drag_idx,
+                            start_mouse: Vec2::new(self.last_cursor.x, self.last_cursor.y),
+                            orig_points: orig_pts,
+                            orig_len,
+                            orig_warp: s.warp_corners,
+                            orig_input: s.input_rect,
+                        });
+                    }
+                }
+            }
+            WindowEvent::KeyboardInput { event, .. } => {
+                if let PhysicalKey::Code(code) = event.physical_key {
+                    self.handle_key_input(code, event.state);
+                }
+            }
+            WindowEvent::RedrawRequested => {
+                self.drain_tracker_events();
+                self.tick_simulation();
+
+                let egui_out = self.build_egui_ui(event_loop);
+                let (input_vp, preview_vp) = if let Some(ref cw) = self.control_win {
+                    let s = cw.window.inner_size();
+                    let ppp = cw.window.scale_factor() as f32;
+                    let (in_rect, out_rect) = self.compute_stage_rects(EguiVec2::new(
+                        s.width as f32 / ppp,
+                        s.height as f32 / ppp,
+                    ));
+                    (
+                        in_rect.map(|r| [r.min.x * ppp, r.min.y * ppp, r.width() * ppp, r.height() * ppp]),
+                        Some([
+                            out_rect.min.x * ppp,
+                            out_rect.min.y * ppp,
+                            out_rect.width() * ppp,
+                            out_rect.height() * ppp,
+                        ]),
+                    )
+                } else {
+                    (None, None)
+                };
+
+                if let Some(ref mut r) = self.renderer {
+                    r.render_scene(&self.render_state);
+
+                    if let Some(ref mut cw) = self.control_win {
+                        let csz = cw.window.inner_size();
+                        if csz.width > 0 && csz.height > 0 {
+                            if self.show_laptop_preview {
+                                r.sync_surfaces(&self.surfaces, &self.render_state, cw.is_srgb);
+                            }
+                            r.render_to_window(
+                                cw,
+                                &self.surfaces,
+                                WindowRenderOpts {
+                                    clear_color: wgpu::Color {
+                                        r: 0.058,
+                                        g: 0.058,
+                                        b: 0.063,
+                                        a: 1.0,
+                                    },
+                                    mapper_viewport_px: preview_vp,
+                                    input_viewport_px: if self.show_laptop_preview { input_vp } else { None },
+                                    draw_mapper: self.show_laptop_preview,
+                                },
+                                Some((egui_out, &self.egui_ctx)),
+                            );
+                        }
+                    }
+                    if let Some(ref mut pw) = self.projector_win {
+                        let psz = pw.window.inner_size();
+                        if psz.width > 0 && psz.height > 0 {
+                            let proj_state = RenderState {
+                                edit_mode: self.projector_grid,
+                                show_grid: self.projector_grid,
+                                align_mask: self.render_state.align_mask,
+                                ..self.render_state
+                            };
+                            r.sync_surfaces(&self.surfaces, &proj_state, pw.is_srgb);
+                            r.render_to_window(
+                                pw,
+                                &self.surfaces,
+                                WindowRenderOpts {
+                                    clear_color: wgpu::Color::BLACK,
+                                    mapper_viewport_px: None,
+                                    input_viewport_px: None,
+                                    draw_mapper: true,
+                                },
+                                None,
+                            );
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.last_hdmi_check.elapsed().as_secs_f32() > 1.5 {
+            self.last_hdmi_check = Instant::now();
+            let ext = self.find_external_monitor(event_loop);
+            self.hdmi_monitor_name = ext
+                .as_ref()
+                .map(|m| m.name().unwrap_or_else(|| "HDMI".to_string()));
+            if ext.is_some() && self.projector_win.is_none() && !self.user_closed_projector {
+                self.open_projector_window(event_loop, true);
+            }
+        }
+        if let Some(ref cw) = self.control_win {
+            cw.window.request_redraw();
+        } else if let Some(ref pw) = self.projector_win {
+            pw.window.request_redraw();
+        }
+    }
+}
+
+fn main() {
+    std::panic::set_hook(Box::new(|info| {
+        let bt = std::backtrace::Backtrace::force_capture();
+        let msg = format!("[PANIC] {info}\n{bt}\n");
+        eprintln!("{msg}");
+        let _ = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open("/Users/pidop/wall-portal-rs/crash.log")
+            .and_then(|mut f| std::io::Write::write_all(&mut f, msg.as_bytes()));
+    }));
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+    let assets_dir = [
+        PathBuf::from("assets"),
+        PathBuf::from("/Users/pidop/wall-portal-rs/assets"),
+        exe_dir.unwrap_or_else(|| PathBuf::from(".")).join("assets"),
+    ]
+    .into_iter()
+    .find(|p| p.exists())
+    .unwrap_or_else(|| PathBuf::from("assets"));
+
+    let event_loop = EventLoop::new().expect("create event loop");
+    event_loop.set_control_flow(ControlFlow::Poll);
+    let mut app = WallPortalApp::new(assets_dir);
+    let _ = event_loop.run_app(&mut app);
+}

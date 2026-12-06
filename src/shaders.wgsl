@@ -1,0 +1,521 @@
+// ==================== Shared Scene Uniforms ====================
+struct SceneUniforms {
+    view_proj: mat4x4<f32>,
+    model: mat4x4<f32>,
+    eye_pos: vec4<f32>,       // xyz = eye_pos, w = time_sec
+    sun_dir: vec4<f32>,       // xyz = sun_dir, w = sun_strength
+    zenith_color: vec4<f32>,  // rgb = zenith, w = sunset_factor
+    horizon_color: vec4<f32>, // rgb = horizon (also fogColor), w = ambient_light
+    bluemap_meta: vec4<f32>,  // xy = camera_mc_xz, z = block_scale, w = shader_enabled
+};
+
+@group(0) @binding(0) var<uniform> scene: SceneUniforms;
+
+// ==================== 1. BlueMap Hires Blocks ====================
+@group(1) @binding(0) var atlas_tex: texture_2d_array<f32>;
+@group(1) @binding(1) var atlas_samp: sampler;
+
+struct BlockIn {
+    @location(0) pos: vec3<f32>,
+    @location(1) norm: vec3<f32>,
+    @location(2) col: vec3<f32>,
+    @location(3) uv: vec2<f32>,
+    @location(4) ao: f32,
+    @location(5) sunlight: f32,
+    @location(6) blocklight: f32,
+    @location(7) tex_layer: f32,
+    @location(8) anim_frames: f32,
+};
+
+struct BlockOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) col: vec3<f32>,
+    @location(2) norm: vec3<f32>,
+    @location(3) ao: f32,
+    @location(4) sunlight: f32,
+    @location(5) blocklight: f32,
+    @location(6) fog_factor: f32,
+    @location(7) layer: f32,
+};
+
+fn tone_map_soft(x: vec3<f32>) -> vec3<f32> {
+    return (x * (2.51 * x + 0.03)) / (x * (2.43 * x + 0.59) + 0.14);
+}
+
+@vertex
+fn vs_block(v: BlockIn) -> BlockOut {
+    var out: BlockOut;
+    let world_pos = scene.model * vec4<f32>(v.pos, 1.0);
+    out.clip_pos = scene.view_proj * world_pos;
+
+    let dist_blocks = length(world_pos.xyz - scene.eye_pos.xyz) / max(0.04, scene.bluemap_meta.z);
+    let f_arg = max(0.0, dist_blocks - 35.0) * 0.0036;
+    out.fog_factor = clamp(1.0 - exp(-pow(f_arg, 1.45)), 0.0, 0.96);
+
+    let frames = max(1.0, v.anim_frames);
+    let frame_idx = floor(scene.eye_pos.w * 8.0) % frames;
+
+    out.uv = v.uv;
+    out.col = v.col;
+    out.norm = v.norm;
+    out.ao = v.ao;
+    out.sunlight = v.sunlight;
+    out.blocklight = v.blocklight;
+    out.layer = v.tex_layer + frame_idx;
+    return out;
+}
+
+@fragment
+fn fs_block(in: BlockOut) -> @location(0) vec4<f32> {
+    let layer_i = i32(round(in.layer));
+    let tex = textureSample(atlas_tex, atlas_samp, in.uv, layer_i);
+    if (tex.a <= 0.05) {
+        discard;
+    }
+
+    let albedo = tex.rgb * in.col;
+    let sun_strength = scene.sun_dir.w;
+
+    if (scene.bluemap_meta.w > 0.5) {
+        let sun_norm = in.sunlight / 15.0;
+        let ndl = max(0.0, dot(in.norm, scene.sun_dir.xyz));
+        let sky_bounce = 0.5 + 0.5 * in.norm.y;
+
+        let sun_col = mix(vec3<f32>(1.18, 0.72, 0.42), vec3<f32>(1.12, 1.04, 0.92), smoothstep(0.15, 0.75, sun_strength));
+        let sky_col = mix(vec3<f32>(0.24, 0.30, 0.48), vec3<f32>(0.56, 0.68, 0.88), sun_strength);
+
+        let direct_light = (0.38 + 0.68 * ndl) * sun_norm * sun_strength;
+        let sky_lit = sky_col * (0.28 + 0.28 * sky_bounce) * mix(0.35, 1.0, sun_norm) * mix(0.25, 1.0, sun_strength);
+        let night_ambient = vec3<f32>(0.09, 0.12, 0.20) * (1.0 - sun_strength * 0.8);
+
+        var torch_col = vec3<f32>(0.0);
+        if (in.blocklight > 0.0) {
+            let block_norm = in.blocklight / 15.0;
+            let flicker = 0.96 + 0.04 * sin(scene.eye_pos.w * 7.0 + in.uv.x * 12.0);
+            torch_col = vec3<f32>(1.35, 0.78, 0.32) * pow(block_norm, 1.35) * flicker;
+        }
+
+        var col = albedo * mix(1.0, in.ao, 0.85) * (sun_col * direct_light + sky_lit + night_ambient + torch_col);
+        col = mix(col, tone_map_soft(col * 1.15), 0.55);
+        col = mix(col, scene.horizon_color.rgb, in.fog_factor);
+        return vec4<f32>(col, tex.a);
+    } else {
+        let light = mix(in.blocklight, max(in.sunlight, in.blocklight), sun_strength);
+        let col = albedo * in.ao * mix(scene.horizon_color.w, 1.0, light / 15.0);
+        return vec4<f32>(col, tex.a);
+    }
+}
+
+// ==================== 2. BlueMap Lowres LOD1 ====================
+@group(2) @binding(0) var hires_mask_tex: texture_2d<f32>;
+@group(2) @binding(1) var hires_mask_samp: sampler;
+
+struct LowresIn {
+    @location(0) pos: vec3<f32>,
+    @location(1) col: vec3<f32>,
+    @location(2) shade: f32,
+    @location(3) blocklight: f32,
+    @location(4) mc_xz: vec2<f32>,
+};
+
+struct LowresOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) col: vec3<f32>,
+    @location(1) shade: f32,
+    @location(2) blocklight: f32,
+    @location(3) mc_xz: vec2<f32>,
+    @location(4) fog_factor: f32,
+};
+
+@vertex
+fn vs_lowres(v: LowresIn) -> LowresOut {
+    var out: LowresOut;
+    let world_pos = scene.model * vec4<f32>(v.pos, 1.0);
+    out.clip_pos = scene.view_proj * world_pos;
+
+    let dist_blocks = length(world_pos.xyz - scene.eye_pos.xyz) / max(0.04, scene.bluemap_meta.z);
+    let f_arg = max(0.0, dist_blocks - 35.0) * 0.0036;
+    out.fog_factor = clamp(1.0 - exp(-pow(f_arg, 1.45)), 0.0, 0.97);
+
+    out.col = v.col;
+    out.shade = v.shade;
+    out.blocklight = v.blocklight;
+    out.mc_xz = v.mc_xz;
+    return out;
+}
+
+@fragment
+fn fs_lowres(in: LowresOut) -> @location(0) vec4<f32> {
+    if (distance(in.mc_xz, scene.bluemap_meta.xy) < 14.0) {
+        discard;
+    }
+
+    let tile_coord = floor((in.mc_xz - vec2<f32>(2.0, 2.0)) / 32.0);
+    let mask_uv = (tile_coord + vec2<f32>(16.0, 16.0) + 0.5) / 32.0;
+    let mask_val = textureSampleLevel(hires_mask_tex, hires_mask_samp, clamp(mask_uv, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).r;
+    if (mask_uv.x >= 0.0 && mask_uv.x <= 1.0 && mask_uv.y >= 0.0 && mask_uv.y <= 1.0 && mask_val > 0.5) {
+        discard;
+    }
+
+    var color = in.col + in.shade;
+    let sun_strength = scene.sun_dir.w;
+
+    if (scene.bluemap_meta.w > 0.5) {
+        let sun_tint = mix(vec3<f32>(0.20, 0.25, 0.42), vec3<f32>(1.02, 0.99, 0.94), sun_strength);
+        var warm_block = vec3<f32>(0.0);
+        if (in.blocklight > 0.0) {
+            warm_block = vec3<f32>(1.25, 0.72, 0.30) * pow(in.blocklight / 15.0, 1.3);
+        }
+        color = color * sun_tint + color * warm_block;
+        color = mix(color, scene.horizon_color.rgb, in.fog_factor);
+    } else {
+        let light = mix(in.blocklight, 15.0, sun_strength);
+        color *= mix(scene.horizon_color.w, 1.0, light / 15.0);
+    }
+
+    return vec4<f32>(color, 1.0);
+}
+
+// ==================== 3. Simple Colored Geometry (Ruins / Neon / Frame) ====================
+struct SimpleIn {
+    @location(0) pos: vec3<f32>,
+    @location(1) norm: vec3<f32>,
+    @location(2) col: vec3<f32>,
+};
+
+struct SimpleOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) col: vec3<f32>,
+    @location(1) norm: vec3<f32>,
+};
+
+@vertex
+fn vs_simple(v: SimpleIn) -> SimpleOut {
+    var out: SimpleOut;
+    let world_pos = scene.model * vec4<f32>(v.pos, 1.0);
+    out.clip_pos = scene.view_proj * world_pos;
+    out.col = v.col;
+    out.norm = normalize((scene.model * vec4<f32>(v.norm, 0.0)).xyz);
+    return out;
+}
+
+@fragment
+fn fs_simple(in: SimpleOut) -> @location(0) vec4<f32> {
+    let ndl = max(0.0, dot(in.norm, normalize(vec3<f32>(0.45, 0.8, 0.38))));
+    let lit = in.col * (0.42 + 0.65 * ndl);
+    return vec4<f32>(lit, 1.0);
+}
+
+@fragment
+fn fs_unlit(in: SimpleOut) -> @location(0) vec4<f32> {
+    return vec4<f32>(in.col, 1.0);
+}
+
+// ==================== 4. Procedural Atmospheric SkyDome (Early-Z) ====================
+struct SkyOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) dir: vec3<f32>,
+};
+
+fn hash21(p_in: vec2<f32>) -> f32 {
+    var p = fract(p_in * vec2<f32>(123.34, 456.21));
+    p += dot(p, p + 45.32);
+    return fract(p.x * p.y);
+}
+
+fn value_noise(p: vec2<f32>) -> f32 {
+    let i = floor(p);
+    let f = fract(p);
+    let u = f * f * (3.0 - 2.0 * f);
+    let a = hash21(i);
+    let b = hash21(i + vec2<f32>(1.0, 0.0));
+    let c = hash21(i + vec2<f32>(0.0, 1.0));
+    let d = hash21(i + vec2<f32>(1.0, 1.0));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+fn fbm_clouds(p: vec2<f32>) -> f32 {
+    let q = mix(p, floor(p * 3.5) / 3.5, 0.35);
+    return 0.55 * value_noise(q) + 0.30 * value_noise(q * 2.1 + 3.1) + 0.15 * value_noise(q * 4.3 + 7.7);
+}
+
+@vertex
+fn vs_sky(@location(0) pos: vec3<f32>) -> SkyOut {
+    var out: SkyOut;
+    out.dir = normalize(pos);
+    let world_pos = vec4<f32>(pos * 80.0 + scene.eye_pos.xyz, 1.0);
+    let clip = scene.view_proj * world_pos;
+    // Place on far depth plane (z/w = 1.0) so hardware Early-Z skips occluded sky pixels
+    out.clip_pos = vec4<f32>(clip.xy, clip.w, clip.w);
+    return out;
+}
+
+@fragment
+fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
+    let dir = normalize(in.dir);
+    let up = clamp(dir.y, 0.0, 1.0);
+    let sun_strength = scene.sun_dir.w;
+    let sunset = scene.zenith_color.w;
+
+    var col = mix(scene.horizon_color.rgb, scene.zenith_color.rgb, pow(up, 0.52));
+
+    let sun_dot = max(0.0, dot(dir, scene.sun_dir.xyz));
+    let halo_col = mix(vec3<f32>(1.0, 0.52, 0.24), vec3<f32>(1.0, 0.92, 0.78), smoothstep(0.2, 0.8, sun_strength));
+    let horizon_band = pow(1.0 - up, 3.0);
+    col += halo_col * pow(sun_dot, 5.0) * (0.28 + 0.55 * sunset) * (0.4 + 0.6 * horizon_band);
+
+    let sun_vis = smoothstep(-0.08, 0.12, scene.sun_dir.y);
+    let sun_disc = smoothstep(0.9986, 0.9994, sun_dot);
+    let sun_corona = pow(sun_dot, 64.0) * 0.6;
+    col += halo_col * (sun_disc * 2.4 + sun_corona) * sun_vis;
+
+    let star_vis = smoothstep(0.40, 0.05, sun_strength) * smoothstep(0.04, 0.35, dir.y);
+    if (star_vis > 0.001) {
+        let star_grid = floor(dir.xz / (dir.y + 0.35) * 95.0);
+        let star_rand = hash21(star_grid);
+        if (star_rand > 0.985) {
+            let twinkle = 0.65 + 0.35 * sin(scene.eye_pos.w * 2.2 + star_rand * 80.0);
+            col += vec3<f32>(0.88, 0.93, 1.0) * star_vis * twinkle * (star_rand - 0.985) * 60.0;
+        }
+    }
+
+    if (dir.y > 0.015) {
+        let cloud_uv = dir.xz / (dir.y + 0.18) * 1.45 + vec2<f32>(scene.eye_pos.w * 0.018, scene.eye_pos.w * 0.006);
+        let c = fbm_clouds(cloud_uv);
+        let cloud_mask = smoothstep(0.50, 0.74, c) * smoothstep(0.015, 0.14, dir.y);
+        let cloud_base = mix(vec3<f32>(0.14, 0.19, 0.32), vec3<f32>(0.96, 0.97, 0.99), smoothstep(0.08, 0.75, sun_strength));
+        let cloud_sun = mix(cloud_base, vec3<f32>(1.0, 0.68, 0.44), sunset * 0.75);
+        let cloud_lit = mix(cloud_sun * 0.78, cloud_sun, smoothstep(0.50, 0.78, c));
+        col = mix(col, cloud_lit, cloud_mask * 0.85);
+    }
+
+    return vec4<f32>(col, 1.0);
+}
+
+// ==================== 5. Weather Billboard Particles ====================
+struct WeatherUniforms {
+    velocity: vec4<f32>, // xyz = vel, w = size
+    color: vec4<f32>,    // rgb = col, a = opacity
+    sway: vec4<f32>,     // x = sway, y = time
+};
+
+@group(3) @binding(0) var<uniform> weather: WeatherUniforms;
+
+struct WeatherOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) quad_uv: vec2<f32>,
+};
+
+@vertex
+fn vs_weather(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -> WeatherOut {
+    var out: WeatherOut;
+    let fi = f32(iid);
+    let rx = fract(sin(fi * 12.9898) * 43758.5453) * 3.2 - 1.6;
+    let ry = fract(sin(fi * 78.233) * 24634.6345) * 2.2 - 1.1;
+    let rz = -0.08 - fract(sin(fi * 37.719) * 18341.231) * 3.2;
+
+    let t = weather.sway.y;
+    var p = vec3<f32>(rx, ry, rz) + weather.velocity.xyz * t;
+    p.x += sin(t * 1.4 + fi) * weather.sway.x;
+    p.x = ((p.x + 1.6) % 3.2 + 3.2) % 3.2 - 1.6;
+    p.y = ((p.y + 1.1) % 2.2 + 2.2) % 2.2 - 1.1;
+
+    var corners = array<vec2<f32>, 6>(
+        vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(1.0, 1.0),
+        vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, 1.0), vec2<f32>(-1.0, 1.0)
+    );
+    let corner = corners[vid % 6u];
+    let sz = weather.velocity.w;
+    let world = vec4<f32>(p + vec3<f32>(corner.x * sz, corner.y * sz, 0.0), 1.0);
+    out.clip_pos = scene.view_proj * world;
+    out.quad_uv = corner * 0.5 + 0.5;
+    return out;
+}
+
+@fragment
+fn fs_weather(in: WeatherOut) -> @location(0) vec4<f32> {
+    let d = in.quad_uv - 0.5;
+    let r = dot(d, d);
+    if (r > 0.25) {
+        discard;
+    }
+    let alpha = smoothstep(0.25, 0.04, r) * weather.color.a;
+    return vec4<f32>(weather.color.rgb, alpha);
+}
+
+// ==================== 6. Projection Mapper Pass ====================
+struct MapperUniforms {
+    homography: mat3x3<f32>,
+    input_rect: vec4<f32>,
+    params: vec4<f32>,  // x=feather, y=brightness, z=vignette, w=warmth
+    flags: vec4<f32>,   // x=show_grid, y=align_mask, z=is_selected, w=surface_is_srgb
+    extra: vec4<f32>,   // x=is_mask, y=opacity, z=flip_mask (bit0=X, bit1=Y), w=rot_quadrants (0..3)
+    markers: vec4<f32>, // x=show_markers, y=mw_uv, z=mh_uv, w=pad_v
+};
+
+fn eval_fiducial_4x4(lu: f32, lv: f32, code: u32) -> f32 {
+    let cx = clamp(i32(floor(lu * 8.0)), 0, 7);
+    let cy = clamp(i32(floor(lv * 8.0)), 0, 7);
+    if (cx == 0 || cx == 7 || cy == 0 || cy == 7) {
+        return 1.0; // white quiet zone
+    }
+    if (cx == 1 || cx == 6 || cy == 1 || cy == 6) {
+        return 0.0; // black border
+    }
+    let c = cx - 2;
+    let r = cy - 2;
+    let shift = 15u - u32(r * 4 + c);
+    return f32((code >> shift) & 1u);
+}
+
+@group(0) @binding(0) var scene_tex: texture_2d<f32>;
+@group(0) @binding(1) var scene_samp: sampler;
+@group(0) @binding(2) var<uniform> mp: MapperUniforms;
+
+struct MapperOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) screen_pos: vec2<f32>,
+};
+
+@vertex
+fn vs_mapper(@location(0) pos: vec2<f32>, @location(1) uv: vec2<f32>) -> MapperOut {
+    var out: MapperOut;
+    out.clip_pos = vec4<f32>(pos, 0.0, 1.0);
+    out.screen_pos = uv;
+    return out;
+}
+
+@fragment
+fn fs_mapper(in: MapperOut) -> @location(0) vec4<f32> {
+    let proj = mp.homography * vec3<f32>(in.screen_pos, 1.0);
+    if (abs(proj.z) < 1e-5) {
+        discard;
+    }
+    let quad_uv = proj.xy / proj.z;
+    if (quad_uv.x < -0.002 || quad_uv.x > 1.002 || quad_uv.y < -0.002 || quad_uv.y > 1.002) {
+        discard;
+    }
+    let clamped_uv = clamp(quad_uv, vec2<f32>(0.0), vec2<f32>(1.0));
+
+    if (mp.flags.y > 0.5) {
+        let fw = max(fwidth(clamped_uv), vec2<f32>(0.0005));
+        let edge_px = min(clamped_uv, 1.0 - clamped_uv) / fw;
+        let border = 1.0 - smoothstep(1.2, 2.4, min(edge_px.x, edge_px.y));
+        var line_col = mix(vec3<f32>(0.93), vec3<f32>(0.90, 0.63, 0.25), mp.flags.z);
+        var out_col = line_col * border;
+        if (mp.flags.w > 0.5) {
+            out_col = pow(max(out_col, vec3<f32>(0.0)), vec3<f32>(2.2));
+        }
+        return vec4<f32>(out_col, 1.0);
+    }
+
+    var color = vec3<f32>(0.0);
+    var alpha = mp.extra.y;
+    let feather = mp.params.x;
+    if (feather > 0.001) {
+        let fx = smoothstep(0.0, feather, clamped_uv.x) * smoothstep(0.0, feather, 1.0 - clamped_uv.x);
+        let fy = smoothstep(0.0, feather, clamped_uv.y) * smoothstep(0.0, feather, 1.0 - clamped_uv.y);
+        alpha *= fx * fy;
+    }
+
+    if (mp.extra.x > 0.5) {
+        // Black occlusion mask surface
+        if (mp.flags.x > 0.5) {
+            let stripe = step(0.88, fract((clamped_uv.x + clamped_uv.y) * 14.0));
+            color = mix(vec3<f32>(0.03, 0.01, 0.01), vec3<f32>(0.85, 0.25, 0.25), stripe * 0.55);
+        }
+    } else {
+        var sample_uv = clamped_uv;
+        let flip = u32(round(mp.extra.z));
+        if ((flip & 1u) != 0u) {
+            sample_uv.x = 1.0 - sample_uv.x;
+        }
+        if ((flip & 2u) != 0u) {
+            sample_uv.y = 1.0 - sample_uv.y;
+        }
+        let rot = u32(round(mp.extra.w)) & 3u;
+        if (rot == 1u) {
+            sample_uv = vec2<f32>(1.0 - sample_uv.y, sample_uv.x);
+        } else if (rot == 2u) {
+            sample_uv = vec2<f32>(1.0 - sample_uv.x, 1.0 - sample_uv.y);
+        } else if (rot == 3u) {
+            sample_uv = vec2<f32>(sample_uv.y, 1.0 - sample_uv.x);
+        }
+
+        let scene_uv = mp.input_rect.xy + sample_uv * mp.input_rect.zw;
+        let tex_col = textureSample(scene_tex, scene_samp, scene_uv);
+        color = tex_col.rgb * mp.params.y;
+
+        let warmth = mp.params.w;
+        if (abs(warmth) > 0.001) {
+            color.r *= 1.0 + warmth * 0.35;
+            color.b *= 1.0 - warmth * 0.35;
+        }
+
+        let vignette = mp.params.z;
+        if (vignette > 0.001) {
+            let edge_dist = min(clamped_uv, 1.0 - clamped_uv);
+            let edge_mask = smoothstep(0.0, 0.14, min(edge_dist.x, edge_dist.y));
+            color *= mix(1.0 - vignette, 1.0, edge_mask);
+        }
+
+        if (mp.flags.x > 0.5) {
+            // MadMapper-style calibration grid + diagonal X + center crosshair + border
+            let grid_coord = clamped_uv * vec2<f32>(8.0, 6.0);
+            let grid = abs(fract(grid_coord - 0.5) - 0.5) / max(fwidth(grid_coord), vec2<f32>(0.0001));
+            let line = 1.0 - min(min(grid.x, grid.y), 1.0);
+
+            let fw = max(fwidth(clamped_uv), vec2<f32>(0.0005));
+            let edge_px = min(clamped_uv, 1.0 - clamped_uv) / fw;
+            let border = 1.0 - smoothstep(1.0, 2.2, min(edge_px.x, edge_px.y));
+
+            let d1 = abs(clamped_uv.x - clamped_uv.y) / max(length(fw), 0.0005);
+            let d2 = abs(clamped_uv.x + clamped_uv.y - 1.0) / max(length(fw), 0.0005);
+            let diag = 1.0 - smoothstep(0.8, 1.8, min(d1, d2));
+
+            let grid_col = mix(vec3<f32>(0.78, 0.78, 0.82), vec3<f32>(0.90, 0.63, 0.25), mp.flags.z);
+            color = mix(color * 0.70, grid_col, max(line * 0.55, diag * 0.38));
+            color = mix(color, grid_col, border * 0.95);
+
+            let center_dist = abs(clamped_uv - 0.5) / max(fwidth(clamped_uv), vec2<f32>(0.0001));
+            let arm_x = step(center_dist.y, 0.85) * step(abs(clamped_uv.x - 0.5), 0.05);
+            let arm_y = step(center_dist.x, 0.85) * step(abs(clamped_uv.y - 0.5), 0.065);
+            let cross_mask = max(arm_x, arm_y);
+            color = mix(color, vec3<f32>(0.96, 0.96, 0.96), cross_mask * 0.92);
+        }
+
+        if (mp.markers.x > 0.5) {
+            let pu = 0.015;
+            let pv = mp.markers.w;
+            let mw = mp.markers.y;
+            let mh = mp.markers.z;
+            let u = clamped_uv.x;
+            let v = clamped_uv.y;
+
+            if (u >= pu && u <= pu + mw && v >= pv && v <= pv + mh) {
+                let m = eval_fiducial_4x4((u - pu) / mw, (v - pv) / mh, 0x103fu);
+                color = vec3<f32>(m);
+                alpha = 1.0;
+            } else if (u >= 1.0 - pu - mw && u <= 1.0 - pu && v >= pv && v <= pv + mh) {
+                let m = eval_fiducial_4x4((u - (1.0 - pu - mw)) / mw, (v - pv) / mh, 0x11c7u);
+                color = vec3<f32>(m);
+                alpha = 1.0;
+            } else if (u >= 1.0 - pu - mw && u <= 1.0 - pu && v >= 1.0 - pv - mh && v <= 1.0 - pv) {
+                let m = eval_fiducial_4x4((u - (1.0 - pu - mw)) / mw, (v - (1.0 - pv - mh)) / mh, 0x11f8u);
+                color = vec3<f32>(m);
+                alpha = 1.0;
+            } else if (u >= pu && u <= pu + mw && v >= 1.0 - pv - mh && v <= 1.0 - pv) {
+                let m = eval_fiducial_4x4((u - pu) / mw, (v - (1.0 - pv - mh)) / mh, 0x164bu);
+                color = vec3<f32>(m);
+                alpha = 1.0;
+            }
+        }
+    }
+
+    if (mp.flags.w > 0.5) {
+        color = pow(max(color, vec3<f32>(0.0)), vec3<f32>(2.2));
+    }
+
+    return vec4<f32>(color, alpha);
+}

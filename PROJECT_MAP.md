@@ -1,0 +1,107 @@
+# Карта проекта Wall Portal (Rust + Metal / wgpu)
+
+Нативное macOS-приложение для проекционного маппинга «портала в стене» (off-axis перспектива + MadMapper-подобный вывод на второй HDMI-экран + встроенный HTTPS/WSS-трекер для телефона).
+
+---
+
+## 1. Структура файлов
+
+```text
+wall-portal-rs/
+├── Cargo.toml                  # Зависимости, thin LTO в release, macOS AppKit FFI (objc2 + raw-window-handle)
+├── Cargo.lock
+├── README.md                   # Быстрый старт, горячие клавиши, сборка
+├── PROJECT_MAP.md              # Архитектурная карта проекта (этот файл)
+├── src/
+│   ├── main.rs                 # winit ApplicationHandler, 2 окна, 3-колоночный UI (egui), ввод, цикл симуляции
+│   ├── renderer.rs             # wgpu/Metal-рендерер, offscreen render target, frustum culling, dual-window present
+│   ├── shaders.wgsl            # Все WGSL-шейдеры (блоки BlueMap, LOD1, руины/тоннель, небо, погода, маппер и метки)
+│   ├── bluemap.rs              # Парсер бинарных .prbm тайлов BlueMap, Texture2DArray атлас, запечка LOD1 мешей
+│   ├── mapper.rs               # Модель поверхностей (Quad / Polygon / Mask), триангуляция earcutr, inputRect
+│   ├── math.rs                 # Off-axis проекция, 2D проективная гомография (8x8), расчёт атмосферы день/ночь
+│   ├── scenes.rs               # Процедурная геометрия: Руины, Неоновый тоннель, небесная сфера
+│   └── tracker_server.rs       # Встроенный TLS (rustls+rcgen) + axum сервер (/tracker, /markers, /ws) + QR
+└── assets/
+    ├── layout.json             # Сохранённая раскладка поверхностей, размеры портала, чувствительность и точки
+    ├── web/
+    │   ├── tracker.html        # Мобильный клиент: камера по 4 меткам (PnP), WebXR (AR), тачпад, пульт
+    │   └── shared.css          # Graphite-тема для мобильной страницы
+    └── bluemap/
+        ├── manifest.json       # Индекс 63 hires-тайлов и 4 LOD1-тайлов мира Minecraft
+        ├── settings.json       # Размеры тайлов, смещения и ambientLight
+        ├── textures.json       # Base64-текстуры блоков (упаковываются в 32x32 Texture2DArray)
+        ├── tiles/              # 63 бинарных .prbm тайла высокой детализации
+        └── lowres/             # 4 PNG-тайла карты высот/цвета/света (LOD1)
+```
+
+---
+
+## 2. Поток рендера и архитектура окон
+
+```text
+ [Телефон: HTTPS + WSS :3443] ──▶ tracker_rx ──▶ WallPortalApp (target_eye -> smoothed_eye)
+                                                        │
+ [Клавиатура/Мышь + egui UI] ───────────────────────────▼
+                                           PortalRenderer::render_scene(&render_state)
+                                             │  (1 проход в offscreen Rgba8Unorm + Depth32Float)
+                                             ├─ 1. Hires .prbm тайлы (AABB frustum culling, 1 draw/тайл)
+                                             ├─ 2. LOD1 террейн (4 индексных меша)
+                                             ├─ 3. Процедурные миры (Руины / Тоннель)
+                                             ├─ 4. Небо (Early-Z сфера z/w = 1.0, облака и звёзды)
+                                             └─ 5. Частицы погоды (260 instanced billboard-квадов)
+                                                        │
+                          ┌─────────────────────────────┴─────────────────────────────┐
+                          ▼                                                           ▼
+      Окно 1: control_win (Ноутбук)                               Окно 2: projector_win (HDMI)
+      • Панели MadMapper + Input/Output превью                    • Без рамки, ровно по ext_mon
+      • PresentMode::AutoNoVsync (не тормозит HDMI)               • macOS NSWindow setLevel(26) > MenuBar (24)
+      • Сетка/узлы редактирования в preview_rect                  • Чистый чёрный фон + вывод поверхностей
+```
+
+### Ключевые модули и символы
+
+* **[src/main.rs](file:///Users/pidop/wall-portal-rs/src/main.rs)**
+  * `WallPortalApp` — состояние приложения, два окна (`control_win`, `projector_win`), таймер поиска внешнего монитора (`find_external_monitor`), закладки перелётов (`Flight`), адаптивное масштабирование offscreen-текстуры (`QualityMode::Auto` / `Sharp` / `Fast`).
+  * `elevate_projector_above_menubar` — через `raw-window-handle` + `objc2` поднимает уровень `NSWindow` проектора до `26` (выше `NSMainMenuWindowLevel = 24`) и включает `NSWindowCollectionBehavior` (`273`), убирая верхнюю полосу macOS на HDMI.
+  * `compute_stage_rects` — раскладка центрального холста в режиме `Output` или `Input + Output`.
+  * `build_egui_ui` — 3-колоночный интерфейс в стиле MadMapper: верхняя панель инструментов, левая панель слоёв/маппинга, правая панель 3D-мира и QR-трекинга.
+  * Обработка паник (`std::panic::set_hook` -> `crash.log`) и событий окон/мониторов (`runtime.log`).
+
+* **[src/renderer.rs](file:///Users/pidop/wall-portal-rs/src/renderer.rs)**
+  * `PortalRenderer` — инициализация `wgpu` (Metal backend), загрузка WGSL-пайплайнов (`block_pipeline`, `lowres_pipeline`, `simple_pipeline`, `lines_pipeline`, `sky_pipeline`, `weather_pipeline`, `mapper_pipeline`).
+  * `sync_surfaces` — пересобирает вершинные буферы только при изменении `points` (`cached_points`), считает матрицу гомографии через `compute_homography_to_unit_square` и обновляет `MapperUniforms` (`homography`, `input_rect`, `params`, `flags`, `extra`, `markers`).
+  * `render_to_window` — использует фактический размер `frame.texture` (`tex_w × tex_h`) для `set_viewport` / `set_scissor_rect` и `egui_wgpu::ScreenDescriptor`, поддерживает одновременную отрисовку Input-превью и Output-поверхностей в заданные viewport-прямоугольники.
+
+* **[src/shaders.wgsl](file:///Users/pidop/wall-portal-rs/src/shaders.wgsl)**
+  * `vs_block` / `fs_block` — рендер чанков BlueMap с `Texture2DArray`, AO, sunlight/blocklight, туманом и освещением.
+  * `vs_lowres` / `fs_lowres` — дальний LOD1-ландшафт с отсечением области `hires_mask`.
+  * `vs_sky` / `fs_sky` — процедурный купол неба с солнцем, облаками fbm и ночными звёздами.
+  * `vs_mapper` / `fs_mapper` — проективная коррекция, сглаживание краёв (`feather`), виньетка, теплота стены, чёрные маски (`SurfaceType::Mask`), флип/поворот UV, калибровочная сетка с диагоналями и отрисовка 4 угловых fiducial-меток (`eval_fiducial_4x4`).
+
+* **[src/bluemap.rs](file:///Users/pidop/wall-portal-rs/src/bluemap.rs)**
+  * `load_bluemap_assets` — читает `manifest.json`, `settings.json`, декодирует PNG из `textures.json` в `32×32` `Texture2DArray`, парсит 63 `.prbm` файла (`parse_prbm_vertices`, по 1 вершинному буферу на тайл с готовым AABB) и запекает 4 `LOD1` PNG в `128×128` террейн-меши.
+
+* **[src/mapper.rs](file:///Users/pidop/wall-portal-rs/src/mapper.rs)**
+  * `Surface` (`SurfaceType::Quad`, `Polygon`, `Mask`), поля `points`, `warp_corners`, `input_rect`, `feather`, `brightness`, `vignette`, `warmth`, `opacity`, `flip_x`, `flip_y`, `uv_rot`.
+  * `triangulate_clip_space` (через `earcutr`), `point_in_polygon`, обратная совместимость со старым `layout.json`.
+
+* **[src/math.rs](file:///Users/pidop/wall-portal-rs/src/math.rs)**
+  * `off_axis_view_proj` — асимметричная right-handed матрица усечённой пирамиды под `[0, 1]` глубину `wgpu`.
+  * `compute_homography_to_unit_square` — решение `8×8` системы Гауссом с выбором главного элемента.
+  * `compute_atmosphere` — расчёт направления солнца и цветов зенита/горизонта по `sun_strength`.
+
+* **[src/tracker_server.rs](file:///Users/pidop/wall-portal-rs/src/tracker_server.rs) & [assets/web/tracker.html](file:///Users/pidop/wall-portal-rs/assets/web/tracker.html)**
+  * Встроенный HTTPS+WSS сервер на порту `3443` (резервный `3444`) с самоподписанным сертификатом `rcgen`.
+  * Маршруты: `/tracker`, `/markers` (страница печати 4 SVG-меток `0x103f, 0x11c7, 0x11f8, 0x164b`), `/shared.css`, `/ws`.
+  * В `tracker.html`: три режима ввода позы — **Камера по меткам** (адаптивный порог + поиск 4 углов + планарный PnP `solvePoseFromMarkers`), **AR без меток (WebXR)** с компенсацией рычага кисти, и **Тачпад**.
+
+---
+
+## 3. Известные слабые места и что стоит доработать
+
+1. **Детектор меток камеры (`detectMarkers` в `tracker.html`)**:
+   * На яркой проекции или при смазывании камеры в темноте углы проецируемых 4 меток могут теряться или плавать. Практичнее распечатать `/markers` на матовой бумаге и подсветить, либо заменить самодельный 4×4-детектор на полноценный WebAssembly OpenCV ArUco/AprilTag + субпиксельное уточнение углов (`cornerSubPix`) и фильтр Калмана.
+2. **Офсет/центр WebXR при повороте телефона**:
+   * Мобильный WebXR `local` reference space привязан к точке старта сессии, а на ровных стенах VIO ARCore дрейфует от движения самой проекции.
+3. **Задержка и нагрузка двух `CAMetalLayer` на Intel UHD 620**:
+   * На ноутбуке с двумя дисплеями разной частоты (60 Гц + 50 Гц HDMI) рекомендуется отключать превью на ноутбуке (`Превью: ВЫКЛ`) во время живого показа для максимальной плавности на проекторе.

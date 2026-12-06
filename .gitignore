@@ -1,0 +1,5 @@
+/target/
+*.log
+crash.log
+runtime.log
+.DS_Store

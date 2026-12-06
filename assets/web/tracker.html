@@ -1,0 +1,1119 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>Wall Portal — Трекер</title>
+  <link rel="stylesheet" href="/shared.css" />
+  <style>
+    html, body {
+      background: var(--bg-page);
+      font-size: 14px;
+      line-height: 20px;
+      touch-action: manipulation;
+    }
+
+    .wrap {
+      min-height: 100%;
+      display: flex;
+      flex-direction: column;
+      padding: 14px;
+      gap: 10px;
+      max-width: 460px;
+      margin: 0 auto;
+    }
+
+    .header {
+      height: 32px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+
+    h1 {
+      font-size: 16px;
+      line-height: 20px;
+      font-weight: 500;
+      color: var(--text-primary);
+    }
+
+    .status-chip {
+      height: 28px;
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 0 12px;
+      border-radius: 8px;
+      background: var(--bg-card);
+      border: 1px solid var(--hairline);
+      font-size: 12px;
+      color: var(--text-secondary);
+    }
+
+    .status-chip.is-on {
+      color: var(--text-primary);
+    }
+
+    .card {
+      padding: 14px;
+      gap: 10px;
+    }
+
+    .coords {
+      font-size: 15px;
+      line-height: 22px;
+      font-weight: 500;
+      color: var(--text-primary);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+
+    .field {
+      gap: 6px;
+      font-size: 13px;
+    }
+
+    .btn {
+      height: 42px;
+      padding: 0 14px;
+      font-size: 13px;
+    }
+
+    .btn.accent {
+      background: var(--accent);
+      color: var(--bg-sidebar);
+      border-color: transparent;
+      font-weight: 600;
+    }
+
+    .btn:disabled {
+      opacity: 0.4;
+      cursor: not-allowed;
+    }
+
+    .cam-box {
+      position: relative;
+      width: 100%;
+      aspect-ratio: 4 / 3;
+      background: #0b0b0c;
+      border-radius: 10px;
+      overflow: hidden;
+      border: 1px solid var(--hairline);
+      display: none;
+    }
+
+    .cam-box.active {
+      display: block;
+    }
+
+    #cam-preview {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      display: block;
+    }
+
+    .cam-badge {
+      position: absolute;
+      left: 8px;
+      top: 8px;
+      padding: 3px 8px;
+      border-radius: 6px;
+      background: rgba(15, 15, 16, 0.78);
+      color: #ededed;
+      font-size: 11px;
+      font-family: ui-monospace, monospace;
+    }
+
+    .pad {
+      min-height: 140px;
+      border-radius: 12px;
+      border: 1px solid var(--hairline);
+      background: var(--bg-sidebar);
+      position: relative;
+      overflow: hidden;
+      touch-action: none;
+    }
+
+    .pad::before,
+    .pad::after {
+      content: "";
+      position: absolute;
+      background: var(--hairline);
+      pointer-events: none;
+    }
+
+    .pad::before { left: 50%; top: 0; bottom: 0; width: 1px; }
+    .pad::after { top: 50%; left: 0; right: 0; height: 1px; }
+
+    .pad-label {
+      position: absolute;
+      top: 10px;
+      left: 12px;
+      font-size: 12px;
+      color: var(--text-muted);
+      pointer-events: none;
+    }
+
+    .dot {
+      position: absolute;
+      width: 16px;
+      height: 16px;
+      border-radius: 50%;
+      background: var(--accent);
+      border: 2px solid var(--bg-sidebar);
+      transform: translate(-50%, -50%);
+      left: 50%;
+      top: 50%;
+      pointer-events: none;
+    }
+
+    #ar-overlay {
+      position: fixed;
+      inset: 0;
+      display: none;
+      flex-direction: column;
+      justify-content: space-between;
+      padding: 16px;
+      background: rgba(15, 15, 16, 0.28);
+      z-index: 50;
+    }
+
+    #ar-overlay.active {
+      display: flex;
+    }
+
+    .row {
+      display: flex;
+      gap: 8px;
+    }
+    .row > .btn {
+      flex: 1;
+    }
+
+    .stack-actions {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    a.link-btn {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      text-decoration: none;
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap" id="main-ui">
+    <header class="header">
+      <h1>Трекер окна</h1>
+      <div id="ws-pill" class="status-chip">
+        <span class="status-dot"></span>
+        <span id="ws-pill-text">Подключение</span>
+      </div>
+    </header>
+
+    <!-- Primary Marker Camera Tracker -->
+    <section class="card">
+      <div class="coords" id="pose-readout">X 0.00  Y 0.00  Z 2.00</div>
+      <div class="cam-box" id="cam-box">
+        <canvas id="cam-preview"></canvas>
+        <div class="cam-badge" id="marker-badge">Меток: 0/4</div>
+      </div>
+      <div class="row">
+        <button id="btn-cam" class="btn accent">Камера по меткам</button>
+        <button id="btn-markers-proj" class="btn">Метки на стене</button>
+      </div>
+      <div class="row">
+        <button id="btn-cam-zero" class="btn">Я в центре</button>
+        <a href="/markers" target="_blank" class="btn link-btn">Печать меток</a>
+      </div>
+      <label class="field">
+        <span class="field-row">
+          <span>Угол камеры (FOV)</span>
+          <span class="mono-val"><span id="fov-val">62</span>°</span>
+        </span>
+        <input type="range" id="rng-fov" min="45" max="85" step="1" value="62" />
+      </label>
+      <label class="field">
+        <span class="field-row">
+          <span>Ширина портала</span>
+          <span class="mono-val"><span id="wall-w-val">1.6</span> м</span>
+        </span>
+        <input type="range" id="rng-wall-w" min="0.5" max="4.0" step="0.1" value="1.6" />
+      </label>
+      <p id="cam-status" class="hint">
+        Включите «Метки на стене» (или [K] на компе) и наведите камеру — вращение телефона больше не ломает перспективу
+      </p>
+    </section>
+
+    <!-- Fallback WebXR + Touchpad -->
+    <section class="card">
+      <label class="field">
+        <span class="field-row">
+          <span>Дистанция (для тачпада / AR)</span>
+          <span class="mono-val"><span id="base-z-val">2.0</span> м</span>
+        </span>
+        <input type="range" id="rng-base-z" min="0.8" max="4.0" step="0.1" value="2.0" />
+      </label>
+      <button id="btn-ar" class="btn primary">AR без меток (WebXR)</button>
+      <p id="ar-status" class="hint">Альтернатива без меток на Android Chrome</p>
+    </section>
+
+    <div class="pad" id="touchpad">
+      <span class="pad-label">Сенсорная панель для теста</span>
+      <div class="dot" id="touch-dot"></div>
+    </div>
+
+    <div class="stack-actions">
+      <div class="row">
+        <button id="btn-remote-world" class="btn">Сменить мир</button>
+        <button id="btn-remote-weather" class="btn">Погода</button>
+      </div>
+      <div class="row">
+        <button id="btn-remote-grid" class="btn">Сетка</button>
+        <button id="btn-remote-align" class="btn">Контур</button>
+      </div>
+      <button id="btn-zero" class="btn">Сбросить центр</button>
+    </div>
+  </div>
+
+  <!-- Hidden video capture element -->
+  <video id="cam-video" playsinline muted style="display:none;"></video>
+
+  <!-- WebXR DOM Overlay -->
+  <div id="ar-overlay">
+    <div class="card">
+      <div class="header">
+        <h1>AR-трекинг</h1>
+        <div id="ar-ws-pill" class="status-chip is-on">
+          <span class="status-dot"></span>
+          <span id="ar-ws-text">В сети</span>
+        </div>
+      </div>
+      <div class="coords" id="ar-coords">X 0.00  Y 0.00  Z 2.00</div>
+      <p class="hint">Направьте телефон перпендикулярно стене и нажмите калибровку</p>
+    </div>
+
+    <div class="stack-actions">
+      <div class="row">
+        <button id="btn-ar-world" class="btn">Сменить мир</button>
+        <button id="btn-ar-weather" class="btn">Погода</button>
+      </div>
+      <div class="row">
+        <button id="btn-ar-grid" class="btn">Сетка</button>
+        <button id="btn-ar-align" class="btn">Контур</button>
+      </div>
+      <button id="btn-ar-zero" class="btn accent">Смотрю на стену (сброс осей)</button>
+      <button id="btn-ar-stop" class="btn">Остановить AR</button>
+    </div>
+  </div>
+
+  <script>
+    const wsPill = document.getElementById('ws-pill');
+    const wsPillText = document.getElementById('ws-pill-text');
+    const arWsPill = document.getElementById('ar-ws-pill');
+    const arWsText = document.getElementById('ar-ws-text');
+    const poseReadout = document.getElementById('pose-readout');
+    const arCoords = document.getElementById('ar-coords');
+    const arStatus = document.getElementById('ar-status');
+    const camStatus = document.getElementById('cam-status');
+    const camBox = document.getElementById('cam-box');
+    const camVideo = document.getElementById('cam-video');
+    const camPreview = document.getElementById('cam-preview');
+    const markerBadge = document.getElementById('marker-badge');
+    const btnCam = document.getElementById('btn-cam');
+    const btnMarkersProj = document.getElementById('btn-markers-proj');
+    const btnCamZero = document.getElementById('btn-cam-zero');
+    const btnAr = document.getElementById('btn-ar');
+    const arOverlay = document.getElementById('ar-overlay');
+    const rngBaseZ = document.getElementById('rng-base-z');
+    const baseZVal = document.getElementById('base-z-val');
+    const rngFov = document.getElementById('rng-fov');
+    const fovVal = document.getElementById('fov-val');
+    const rngWallW = document.getElementById('rng-wall-w');
+    const wallWVal = document.getElementById('wall-w-val');
+    const touchpad = document.getElementById('touchpad');
+    const touchDot = document.getElementById('touch-dot');
+
+    let ws = null;
+    let baseZ = 2.0;
+    let fovDeg = 62;
+    let wallW = 1.6;
+    let lastSentMs = 0;
+
+    rngBaseZ.addEventListener('input', () => {
+      baseZ = Number(rngBaseZ.value);
+      baseZVal.textContent = baseZ.toFixed(1);
+    });
+    rngFov.addEventListener('input', () => {
+      fovDeg = Number(rngFov.value);
+      fovVal.textContent = String(fovDeg);
+    });
+    rngWallW.addEventListener('input', () => {
+      wallW = Number(rngWallW.value);
+      wallWVal.textContent = wallW.toFixed(1);
+    });
+
+    function setWsStatus(online) {
+      wsPill.className = 'status-chip' + (online ? ' is-on' : '');
+      wsPillText.textContent = online ? 'В сети' : 'Нет связи';
+      arWsPill.className = 'status-chip' + (online ? ' is-on' : '');
+      arWsText.textContent = online ? 'В сети' : 'Нет связи';
+    }
+
+    function connectWS() {
+      const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
+      ws = new WebSocket(`${proto}//${location.host}/ws`);
+      ws.addEventListener('open', () => {
+        ws.send(JSON.stringify({ type: 'hello', role: 'tracker' }));
+        setWsStatus(true);
+      });
+      ws.addEventListener('close', () => {
+        setWsStatus(false);
+        setTimeout(connectWS, 1200);
+      });
+    }
+    connectWS();
+
+    function sendPose(x, y, z, source) {
+      const now = performance.now();
+      if (now - lastSentMs < 15) return;
+      lastSentMs = now;
+
+      const text = `X ${x.toFixed(2)}  Y ${y.toFixed(2)}  Z ${z.toFixed(2)}`;
+      poseReadout.textContent = text;
+      arCoords.textContent = text;
+
+      if (ws && ws.readyState === 1) {
+        ws.send(JSON.stringify({ type: 'pose', x, y, z, source, ts: now }));
+      }
+    }
+
+    function sendCommand(cmd) {
+      if (ws && ws.readyState === 1) {
+        ws.send(JSON.stringify({ type: 'command', command: cmd }));
+      }
+    }
+
+    // ---------- Touchpad ----------
+    let touching = false;
+    function handleTouchPad(clientX, clientY) {
+      const rect = touchpad.getBoundingClientRect();
+      const nx = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
+      const ny = Math.max(0, Math.min(1, (clientY - rect.top) / rect.height));
+      touchDot.style.left = `${nx * 100}%`;
+      touchDot.style.top = `${ny * 100}%`;
+      sendPose((nx - 0.5) * 2.0, -(ny - 0.5) * 1.4, baseZ, 'touch');
+    }
+    touchpad.addEventListener('pointerdown', (e) => {
+      touching = true;
+      touchpad.setPointerCapture(e.pointerId);
+      handleTouchPad(e.clientX, e.clientY);
+    });
+    touchpad.addEventListener('pointermove', (e) => { if (touching) handleTouchPad(e.clientX, e.clientY); });
+    touchpad.addEventListener('pointerup', () => { touching = false; });
+
+    document.getElementById('btn-zero').addEventListener('click', () => {
+      touchDot.style.left = '50%';
+      touchDot.style.top = '50%';
+      camOriginOffset = { x: 0, y: 0 };
+      sendPose(0, 0, baseZ, 'zero');
+      sendCommand('zero');
+      navigator.vibrate?.(15);
+    });
+
+    btnMarkersProj.addEventListener('click', () => {
+      sendCommand('toggle-markers');
+      navigator.vibrate?.(12);
+    });
+
+    ['btn-remote-world', 'btn-ar-world'].forEach((id) => {
+      document.getElementById(id).addEventListener('click', () => {
+        sendCommand('next-world');
+        navigator.vibrate?.(12);
+      });
+    });
+    ['btn-remote-weather', 'btn-ar-weather'].forEach((id) => {
+      document.getElementById(id).addEventListener('click', () => {
+        sendCommand('next-weather');
+        navigator.vibrate?.(12);
+      });
+    });
+    ['btn-remote-grid', 'btn-ar-grid'].forEach((id) => {
+      document.getElementById(id).addEventListener('click', () => {
+        sendCommand('toggle-grid');
+        navigator.vibrate?.(12);
+      });
+    });
+    ['btn-remote-align', 'btn-ar-align'].forEach((id) => {
+      document.getElementById(id).addEventListener('click', () => {
+        sendCommand('toggle-align');
+        navigator.vibrate?.(12);
+      });
+    });
+
+    // ---------- Camera Fiducial Marker 6DoF Tracker (Rotation-Invariant) ----------
+    // 4 rotationally-unique 4x4 codes (Hamming distance >= 6 across all 16 rotations)
+    const MARKER_CODES = [0x103f, 0x11c7, 0x11f8, 0x164b];
+
+    function rotPattern90(pat) {
+      let out = 0;
+      for (let r = 0; r < 4; r++) {
+        for (let c = 0; c < 4; c++) {
+          const bit = (pat >> (15 - ((3 - c) * 4 + r))) & 1;
+          out = (out << 1) | bit;
+        }
+      }
+      return out;
+    }
+
+    function popcount16(x) {
+      let n = 0;
+      while (x) { x &= x - 1; n++; }
+      return n;
+    }
+
+    // Build lookup of all 4 markers x 4 rotations -> { id, rot }
+    const CODE_TABLE = [];
+    for (let id = 0; id < 4; id++) {
+      let pat = MARKER_CODES[id];
+      for (let rot = 0; rot < 4; rot++) {
+        CODE_TABLE.push({ id, rot, pat });
+        pat = rotPattern90(pat);
+      }
+    }
+
+    // Solve 8x8 linear system A * x = b via Gaussian elimination
+    function solveLinear8(A, b) {
+      const M = A.map((row, i) => [...row, b[i]]);
+      for (let col = 0; col < 8; col++) {
+        let pivot = col;
+        let maxV = Math.abs(M[col][col]);
+        for (let r = col + 1; r < 8; r++) {
+          const v = Math.abs(M[r][col]);
+          if (v > maxV) { maxV = v; pivot = r; }
+        }
+        if (maxV < 1e-10) return null;
+        if (pivot !== col) { const tmp = M[col]; M[col] = M[pivot]; M[pivot] = tmp; }
+        const inv = 1 / M[col][col];
+        for (let c = col; c < 9; c++) M[col][c] *= inv;
+        for (let r = 0; r < 8; r++) {
+          if (r === col) continue;
+          const f = M[r][col];
+          for (let c = col; c < 9; c++) M[r][c] -= f * M[col][c];
+        }
+      }
+      return M.map((r) => r[8]);
+    }
+
+    // Planar homography mapping src (x, y) -> dst (u, v) using normal equations A^T A h = A^T b
+    function solveHomographyLS(srcPts, dstPts) {
+      const N = srcPts.length;
+      if (N < 4) return null;
+      const ATA = Array.from({ length: 8 }, () => new Array(8).fill(0));
+      const ATb = new Array(8).fill(0);
+
+      for (let i = 0; i < N; i++) {
+        const X = srcPts[i][0], Y = srcPts[i][1];
+        const u = dstPts[i][0], v = dstPts[i][1];
+        const r1 = [X, Y, 1, 0, 0, 0, -u * X, -u * Y];
+        const r2 = [0, 0, 0, X, Y, 1, -v * X, -v * Y];
+        for (let a = 0; a < 8; a++) {
+          ATb[a] += r1[a] * u + r2[a] * v;
+          for (let b = 0; b < 8; b++) {
+            ATA[a][b] += r1[a] * r1[b] + r2[a] * r2[b];
+          }
+        }
+      }
+      return solveLinear8(ATA, ATb);
+    }
+
+    function solve4PtHomography(src, dst) {
+      const A = [];
+      const b = [];
+      for (let i = 0; i < 4; i++) {
+        const x = src[i][0], y = src[i][1];
+        const u = dst[i][0], v = dst[i][1];
+        A.push([x, y, 1, 0, 0, 0, -u * x, -u * y]);
+        b.push(u);
+        A.push([0, 0, 0, x, y, 1, -v * x, -v * y]);
+        b.push(v);
+      }
+      return solveLinear8(A, b);
+    }
+
+    // Wall marker corner coordinates (black 6x6 frame inside portal W x H)
+    function getMarkerWallCorners(id, W, H) {
+      const aspect = Math.max(0.5, Math.min(2.5, W / Math.max(0.2, H)));
+      const pu = 0.015;
+      const pv = Math.min(0.015 * aspect, 0.045);
+      const mw = 0.088;
+      const mh = Math.min(0.088 * aspect, 0.28);
+      const bu = pu + mw * 0.125;
+      const bv = pv + mh * 0.125;
+      const bw = mw * 0.75;
+      const bh = mh * 0.75;
+
+      let u0, v0;
+      if (id === 0) { u0 = bu; v0 = bv; }
+      else if (id === 1) { u0 = 1 - bu - bw; v0 = bv; }
+      else if (id === 2) { u0 = 1 - bu - bw; v0 = 1 - bv - bh; }
+      else { u0 = bu; v0 = 1 - bv - bh; }
+
+      const toXY = (u, v) => [(u - 0.5) * W, (0.5 - v) * H];
+      return [
+        toXY(u0, v0),
+        toXY(u0 + bw, v0),
+        toXY(u0 + bw, v0 + bh),
+        toXY(u0, v0 + bh),
+      ];
+    }
+
+    let camStream = null;
+    let camRaf = 0;
+    let camSmoothed = { x: 0, y: 0, z: 2.0 };
+    let camOriginOffset = { x: 0, y: 0 };
+    let lastRawCam = null;
+
+    // Reusable typed buffers for ~2ms detector on 360x270
+    const DET_W = 360;
+    let detH = 270;
+    const offCanvas = document.createElement('canvas');
+    const offCtx = offCanvas.getContext('2d', { willReadFrequently: true });
+    let grayBuf = null;
+    let integBuf = null;
+    let binBuf = null;
+    let visBuf = null;
+    let queueBuf = null;
+
+    function ensureBuffers(w, h) {
+      if (grayBuf && detH === h) return;
+      detH = h;
+      offCanvas.width = w;
+      offCanvas.height = h;
+      grayBuf = new Uint8Array(w * h);
+      integBuf = new Int32Array((w + 1) * (h + 1));
+      binBuf = new Uint8Array(w * h);
+      visBuf = new Uint8Array(w * h);
+      queueBuf = new Int32Array(w * h);
+    }
+
+    function detectMarkers(rgba, w, h) {
+      ensureBuffers(w, h);
+      // 1. Grayscale + Integral Image
+      const iw = w + 1;
+      for (let y = 0; y < h; y++) {
+        let rowSum = 0;
+        const yOff = y * w;
+        const iyOff = (y + 1) * iw;
+        const iyPrev = y * iw;
+        for (let x = 0; x < w; x++) {
+          const i4 = (yOff + x) * 4;
+          const g = (rgba[i4] * 77 + rgba[i4 + 1] * 150 + rgba[i4 + 2] * 29) >> 8;
+          grayBuf[yOff + x] = g;
+          rowSum += g;
+          integBuf[iyOff + x + 1] = integBuf[iyPrev + x + 1] + rowSum;
+        }
+      }
+
+      // 2. Adaptive threshold (15x15 local mean)
+      const rad = 7;
+      for (let y = 0; y < h; y++) {
+        const y0 = Math.max(0, y - rad);
+        const y1 = Math.min(h - 1, y + rad);
+        const yOff = y * w;
+        for (let x = 0; x < w; x++) {
+          const x0 = Math.max(0, x - rad);
+          const x1 = Math.min(w - 1, x + rad);
+          const area = (x1 - x0 + 1) * (y1 - y0 + 1);
+          const sum = integBuf[(y1 + 1) * iw + (x1 + 1)]
+                    - integBuf[y0 * iw + (x1 + 1)]
+                    - integBuf[(y1 + 1) * iw + x0]
+                    + integBuf[y0 * iw + x0];
+          const mean = sum / area;
+          binBuf[yOff + x] = grayBuf[yOff + x] < mean - 10 ? 1 : 0;
+        }
+      }
+
+      // 3. Find dark connected components (representing black marker borders)
+      visBuf.fill(0);
+      const detected = [];
+      const minArea = 45;
+      const maxArea = (w * h) * 0.25;
+
+      for (let sy = 2; sy < h - 2; sy++) {
+        for (let sx = 2; sx < w - 2; sx++) {
+          const start = sy * w + sx;
+          if (binBuf[start] === 0 || visBuf[start]) continue;
+
+          let head = 0, tail = 0;
+          queueBuf[tail++] = start;
+          visBuf[start] = 1;
+          let minX = sx, maxX = sx, minY = sy, maxY = sy;
+          let sumX = 0, sumY = 0;
+          const borderPts = [];
+
+          while (head < tail) {
+            const p = queueBuf[head++];
+            const px = p % w;
+            const py = (p / w) | 0;
+            sumX += px;
+            sumY += py;
+            if (px < minX) minX = px;
+            if (px > maxX) maxX = px;
+            if (py < minY) minY = py;
+            if (py > maxY) maxY = py;
+
+            let isEdge = false;
+            const nb = [p - 1, p + 1, p - w, p + w];
+            for (let k = 0; k < 4; k++) {
+              const np = nb[k];
+              if (np < 0 || np >= w * h) { isEdge = true; continue; }
+              if (binBuf[np] === 0) {
+                isEdge = true;
+              } else if (!visBuf[np]) {
+                visBuf[np] = 1;
+                queueBuf[tail++] = np;
+              }
+            }
+            if (isEdge) borderPts.push([px, py]);
+          }
+
+          if (tail < minArea || tail > maxArea || borderPts.length < 14) continue;
+          const bw = maxX - minX + 1;
+          const bh = maxY - minY + 1;
+          if (bw < 9 || bh < 9 || bw > bh * 3.5 || bh > bw * 3.5) continue;
+
+          // 4. Extract 4 extreme quad corners in O(N)
+          const cx = sumX / tail;
+          const cy = sumY / tail;
+          let pA = borderPts[0], maxD2 = -1;
+          for (let i = 0; i < borderPts.length; i++) {
+            const dx = borderPts[i][0] - cx, dy = borderPts[i][1] - cy;
+            const d2 = dx * dx + dy * dy;
+            if (d2 > maxD2) { maxD2 = d2; pA = borderPts[i]; }
+          }
+          let pC = pA, maxAC2 = -1;
+          for (let i = 0; i < borderPts.length; i++) {
+            const dx = borderPts[i][0] - pA[0], dy = borderPts[i][1] - pA[1];
+            const d2 = dx * dx + dy * dy;
+            if (d2 > maxAC2) { maxAC2 = d2; pC = borderPts[i]; }
+          }
+          const vx = pC[0] - pA[0], vy = pC[1] - pA[1];
+          let pB = pA, maxPos = -1, pD = pA, maxNeg = 1;
+          for (let i = 0; i < borderPts.length; i++) {
+            const cross = vx * (borderPts[i][1] - pA[1]) - vy * (borderPts[i][0] - pA[0]);
+            if (cross > maxPos) { maxPos = cross; pB = borderPts[i]; }
+            if (cross < maxNeg) { maxNeg = cross; pD = borderPts[i]; }
+          }
+          if (maxPos < 16 || -maxNeg < 16) continue;
+
+          // Order clockwise: cross(B-A, C-A) > 0 in image coords (x right, y down)
+          let quad = [pA, pB, pC, pD];
+          const cr = (quad[1][0] - quad[0][0]) * (quad[2][1] - quad[0][1])
+                   - (quad[1][1] - quad[0][1]) * (quad[2][0] - quad[0][0]);
+          if (cr < 0) quad = [pA, pD, pC, pB];
+
+          // 5. Warp 6x6 marker grid -> image coords & sample
+          const Hq = solve4PtHomography(
+            [[0, 0], [6, 0], [6, 6], [0, 6]],
+            quad
+          );
+          if (!Hq) continue;
+
+          const sampleCell = (gx, gy) => {
+            const denom = Hq[6] * gx + Hq[7] * gy + 1;
+            const ix = Math.round((Hq[0] * gx + Hq[1] * gy + Hq[2]) / denom);
+            const iy = Math.round((Hq[3] * gx + Hq[4] * gy + Hq[5]) / denom);
+            if (ix < 0 || ix >= w || iy < 0 || iy >= h) return -1;
+            return grayBuf[iy * w + ix];
+          };
+
+          // Measure border & inner threshold
+          let borderSum = 0, borderCnt = 0;
+          let minCell = 255, maxCell = 0;
+          const cells = new Array(36).fill(0);
+          let oob = false;
+          for (let r = 0; r < 6 && !oob; r++) {
+            for (let c = 0; c < 6; c++) {
+              const v = sampleCell(c + 0.5, r + 0.5);
+              if (v < 0) { oob = true; break; }
+              cells[r * 6 + c] = v;
+              if (v < minCell) minCell = v;
+              if (v > maxCell) maxCell = v;
+              if (r === 0 || r === 5 || c === 0 || c === 5) {
+                borderSum += v;
+                borderCnt++;
+              }
+            }
+          }
+          if (oob || maxCell - minCell < 28) continue;
+
+          // Adaptive threshold separating black border from white code bits
+          const innerVals = [];
+          for (let r = 1; r <= 4; r++) {
+            for (let c = 1; c <= 4; c++) innerVals.push(cells[r * 6 + c]);
+          }
+          innerVals.sort((a, b) => b - a);
+          const brightMean = (innerVals[0] + innerVals[1] + innerVals[2] + innerVals[3]) * 0.25;
+          const bMean = borderSum / borderCnt;
+          if (brightMean - bMean < 22) continue;
+          const mid = (bMean + brightMean) * 0.5;
+
+          let borderDark = 0;
+          for (let r = 0; r < 6; r++) {
+            for (let c = 0; c < 6; c++) {
+              if (r === 0 || r === 5 || c === 0 || c === 5) {
+                if (cells[r * 6 + c] < mid) borderDark++;
+              }
+            }
+          }
+          if (borderDark < 16) continue;
+
+          // Verify quiet zone outside border is noticeably brighter than border
+          let quietBright = 0;
+          const qPts = [[3, -0.5], [6.5, 3], [3, 6.5], [-0.5, 3]];
+          for (const [qx, qy] of qPts) {
+            const qv = sampleCell(qx, qy);
+            if (qv > bMean + 12) quietBright++;
+          }
+          if (quietBright < 2) continue;
+
+          // Extract 16-bit pattern
+          let bits = 0;
+          for (let r = 0; r < 4; r++) {
+            for (let c = 0; c < 4; c++) {
+              const bit = cells[(r + 1) * 6 + (c + 1)] >= mid ? 1 : 0;
+              bits = (bits << 1) | bit;
+            }
+          }
+
+          let best = null, bestErr = 3;
+          for (const entry of CODE_TABLE) {
+            const err = popcount16(bits ^ entry.pat);
+            if (err < bestErr) {
+              bestErr = err;
+              best = entry;
+            }
+          }
+          if (!best) continue;
+
+          // Rotate quad corners so corner 0 is marker's true Top-Left
+          const ordered = [
+            quad[best.rot % 4],
+            quad[(best.rot + 1) % 4],
+            quad[(best.rot + 2) % 4],
+            quad[(best.rot + 3) % 4],
+          ];
+          detected.push({ id: best.id, corners: ordered });
+        }
+      }
+      return detected;
+    }
+
+    function solvePoseFromMarkers(markers, w, h) {
+      if (!markers.length) return null;
+      const wallH = wallW * (1.1 / 1.6);
+      const focal = (w * 0.5) / Math.tan((fovDeg * Math.PI) / 360);
+      const cx = w * 0.5;
+      const cy = h * 0.5;
+
+      const srcPts = [];
+      const dstPts = [];
+      for (const m of markers) {
+        const wc = getMarkerWallCorners(m.id, wallW, wallH);
+        for (let k = 0; k < 4; k++) {
+          srcPts.push(wc[k]);
+          dstPts.push([(m.corners[k][0] - cx) / focal, (m.corners[k][1] - cy) / focal]);
+        }
+      }
+
+      const H = solveHomographyLS(srcPts, dstPts);
+      if (!H) return null;
+
+      // K^-1 H columns = [h1, h2, h3]
+      let h1 = [H[0], H[3], H[6]];
+      let h2 = [H[1], H[4], H[7]];
+      let h3 = [H[2], H[5], 1.0];
+      if (h3[2] < 0) {
+        h1 = h1.map((v) => -v);
+        h2 = h2.map((v) => -v);
+        h3 = h3.map((v) => -v);
+      }
+
+      const norm = (v) => Math.hypot(v[0], v[1], v[2]);
+      const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+      const cross = (a, b) => [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+      ];
+
+      const n1 = norm(h1);
+      const n2 = norm(h2);
+      if (n1 < 1e-6 || n2 < 1e-6) return null;
+      const lam = 0.5 * (n1 + n2);
+
+      const r1 = [h1[0] / n1, h1[1] / n1, h1[2] / n1];
+      const d12 = dot(h2, r1);
+      let r2 = [h2[0] - d12 * r1[0], h2[1] - d12 * r1[1], h2[2] - d12 * r1[2]];
+      const nr2 = norm(r2);
+      if (nr2 < 1e-6) return null;
+      r2 = [r2[0] / nr2, r2[1] / nr2, r2[2] / nr2];
+      const r3 = cross(r1, r2);
+      const t = [h3[0] / lam, h3[1] / lam, h3[2] / lam];
+
+      // Camera 3D position in wall coordinates: P_cam = -R^T * t
+      const camX = -dot(r1, t);
+      const camY = -dot(r2, t);
+      const camZ = Math.max(0.35, Math.min(6.0, Math.abs(-dot(r3, t))));
+      return { x: camX, y: camY, z: camZ };
+    }
+
+    function stopCameraTracker() {
+      if (camRaf) { cancelAnimationFrame(camRaf); camRaf = 0; }
+      if (camStream) {
+        camStream.getTracks().forEach((t) => t.stop());
+        camStream = null;
+      }
+      camBox.classList.remove('active');
+      btnCam.textContent = 'Камера по меткам';
+    }
+
+    btnCamZero.addEventListener('click', () => {
+      if (lastRawCam) {
+        camOriginOffset = { x: lastRawCam.x, y: lastRawCam.y };
+      } else {
+        camOriginOffset = { x: 0, y: 0 };
+      }
+      navigator.vibrate?.(15);
+    });
+
+    btnCam.addEventListener('click', async () => {
+      if (camStream) {
+        stopCameraTracker();
+        return;
+      }
+      if (!navigator.mediaDevices?.getUserMedia) {
+        camStatus.textContent = 'Камера недоступна — откройте страницу по HTTPS';
+        return;
+      }
+      try {
+        camStream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: { ideal: 'environment' }, width: { ideal: 640 }, height: { ideal: 480 } },
+          audio: false,
+        });
+        camVideo.srcObject = camStream;
+        await camVideo.play();
+        camBox.classList.add('active');
+        btnCam.textContent = 'Остановить камеру';
+        camStatus.textContent = 'Наведите камеру на 4 угловые метки на стене';
+
+        const pCtx = camPreview.getContext('2d');
+        const step = () => {
+          if (!camStream) return;
+          camRaf = requestAnimationFrame(step);
+          const vw = camVideo.videoWidth || 640;
+          const vh = camVideo.videoHeight || 480;
+          const dh = Math.max(120, Math.round(DET_W * (vh / vw)));
+          if (camPreview.width !== DET_W || camPreview.height !== dh) {
+            camPreview.width = DET_W;
+            camPreview.height = dh;
+          }
+          pCtx.drawImage(camVideo, 0, 0, DET_W, dh);
+          const frame = pCtx.getImageData(0, 0, DET_W, dh);
+          const markers = detectMarkers(frame.data, DET_W, dh);
+
+          markerBadge.textContent = `Меток: ${markers.length}/4`;
+          for (const m of markers) {
+            pCtx.strokeStyle = '#4cc38a';
+            pCtx.lineWidth = 2;
+            pCtx.beginPath();
+            pCtx.moveTo(m.corners[0][0], m.corners[0][1]);
+            for (let k = 1; k < 4; k++) pCtx.lineTo(m.corners[k][0], m.corners[k][1]);
+            pCtx.closePath();
+            pCtx.stroke();
+            pCtx.fillStyle = '#e5a040';
+            pCtx.font = 'bold 12px monospace';
+            pCtx.fillText(`#${m.id}`, m.corners[0][0] + 4, m.corners[0][1] + 14);
+          }
+
+          const pose = solvePoseFromMarkers(markers, DET_W, dh);
+          if (pose) {
+            lastRawCam = pose;
+            const tx = pose.x - camOriginOffset.x;
+            const ty = pose.y - camOriginOffset.y;
+            const tz = pose.z;
+            // Reject single-frame wild outliers (>0.9m) unless close
+            const dist = Math.hypot(tx - camSmoothed.x, ty - camSmoothed.y, tz - camSmoothed.z);
+            const alpha = dist > 0.9 ? 0.12 : 0.35;
+            camSmoothed.x += (tx - camSmoothed.x) * alpha;
+            camSmoothed.y += (ty - camSmoothed.y) * alpha;
+            camSmoothed.z += (tz - camSmoothed.z) * alpha;
+            sendPose(camSmoothed.x, camSmoothed.y, camSmoothed.z, 'markers');
+          }
+        };
+        camRaf = requestAnimationFrame(step);
+      } catch (err) {
+        camStatus.textContent = 'Нет доступа к камере: ' + err.message;
+        stopCameraTracker();
+      }
+    });
+
+    // ---------- WebXR 6DoF Fallback (with wrist-pivot compensation) ----------
+    let xrSession = null;
+    let xrRefSpace = null;
+    let originPose = null;
+    let latestRawPose = null;
+    let lastValidPos = null;
+    let wakeLock = null;
+    let needZero = true;
+
+    function extractYaw(q) {
+      const siny = 2 * (q.w * q.y + q.x * q.z);
+      const cosy = 1 - 2 * (q.y * q.y + q.z * q.z);
+      return Math.atan2(siny, cosy);
+    }
+
+    // Rotate local vector v by quaternion q
+    function rotateVecByQuat(v, q) {
+      const ix = q.w * v[0] + q.y * v[2] - q.z * v[1];
+      const iy = q.w * v[1] + q.z * v[0] - q.x * v[2];
+      const iz = q.w * v[2] + q.x * v[1] - q.y * v[0];
+      const iw = -q.x * v[0] - q.y * v[1] - q.z * v[2];
+      return [
+        ix * q.w + iw * -q.x + iy * -q.z - iz * -q.y,
+        iy * q.w + iw * -q.y + iz * -q.x - ix * -q.z,
+        iz * q.w + iw * -q.z + ix * -q.y - iy * -q.x,
+      ];
+    }
+
+    function eyeCenterFromPhone(p, q) {
+      // Head/eyes are roughly 0.30m behind phone screen (+Z in WebXR camera space)
+      const off = rotateVecByQuat([0, 0, 0.30], q);
+      return { x: p.x + off[0], y: p.y + off[1], z: p.z + off[2] };
+    }
+
+    function setArOrigin(pos, ori) {
+      const e = eyeCenterFromPhone(pos, ori);
+      originPose = { x: e.x, y: e.y, z: e.z, yaw: extractYaw(ori) };
+      needZero = false;
+    }
+
+    async function checkXrSupport() {
+      if (!navigator.xr) {
+        arStatus.textContent = 'WebXR недоступен в этом браузере — используйте «Камера по меткам» выше';
+        btnAr.disabled = true;
+        return;
+      }
+      try {
+        const ok = await navigator.xr.isSessionSupported('immersive-ar');
+        if (!ok) {
+          arStatus.textContent = 'WebXR не поддерживается — используйте «Камера по меткам»';
+          btnAr.disabled = true;
+        }
+      } catch (err) {
+        arStatus.textContent = 'WebXR недоступен: ' + err.message;
+      }
+    }
+    checkXrSupport();
+
+    btnAr.addEventListener('click', async () => {
+      if (xrSession) return;
+      stopCameraTracker();
+      try {
+        const canvas = document.createElement('canvas');
+        const gl = canvas.getContext('webgl2', { xrCompatible: true }) ||
+                   canvas.getContext('webgl', { xrCompatible: true });
+
+        xrSession = await navigator.xr.requestSession('immersive-ar', {
+          requiredFeatures: ['local'],
+          optionalFeatures: ['dom-overlay'],
+          domOverlay: { root: arOverlay },
+        });
+        await xrSession.updateRenderState({ baseLayer: new XRWebGLLayer(xrSession, gl) });
+        xrRefSpace = await xrSession.requestReferenceSpace('local');
+        needZero = true;
+        originPose = null;
+        lastValidPos = null;
+        arOverlay.classList.add('active');
+        try { wakeLock = await navigator.wakeLock?.request('screen'); } catch {}
+
+        xrSession.addEventListener('end', () => {
+          xrSession = null;
+          xrRefSpace = null;
+          lastValidPos = null;
+          wakeLock?.release().catch(() => {});
+          wakeLock = null;
+          arOverlay.classList.remove('active');
+        });
+
+        const onFrame = (time, frame) => {
+          if (!xrSession) return;
+          xrSession.requestAnimationFrame(onFrame);
+
+          const layer = xrSession.renderState.baseLayer;
+          if (layer) {
+            gl.bindFramebuffer(gl.FRAMEBUFFER, layer.framebuffer);
+            gl.clearColor(0, 0, 0, 0);
+            gl.clear(gl.COLOR_BUFFER_BIT);
+          }
+
+          const pose = frame.getViewerPose(xrRefSpace);
+          if (!pose) return;
+
+          const p = pose.transform.position;
+          const q = pose.transform.orientation;
+          latestRawPose = { p, q };
+          const e = eyeCenterFromPhone(p, q);
+
+          if (needZero || !originPose) {
+            setArOrigin(p, q);
+            lastValidPos = { ...e };
+          }
+          if (lastValidPos) {
+            const jump = Math.hypot(e.x - lastValidPos.x, e.y - lastValidPos.y, e.z - lastValidPos.z);
+            if (jump > 0.45) {
+              originPose.x += e.x - lastValidPos.x;
+              originPose.y += e.y - lastValidPos.y;
+              originPose.z += e.z - lastValidPos.z;
+            }
+          }
+          lastValidPos = { ...e };
+
+          const dx = e.x - originPose.x;
+          const dy = e.y - originPose.y;
+          const dz = e.z - originPose.z;
+
+          const c = Math.cos(-originPose.yaw);
+          const s = Math.sin(-originPose.yaw);
+          const localX = dx * c - dz * s;
+          const localZ = dx * s + dz * c;
+
+          sendPose(localX, dy, Math.max(0.35, baseZ + localZ), 'webxr');
+        };
+        xrSession.requestAnimationFrame(onFrame);
+      } catch (err) {
+        arStatus.textContent = 'Не удалось запустить AR: ' + err.message;
+        if (xrSession) { xrSession.end().catch(() => {}); xrSession = null; }
+      }
+    });
+
+    document.getElementById('btn-ar-zero').addEventListener('click', () => {
+      navigator.vibrate?.(20);
+      if (latestRawPose) {
+        setArOrigin(latestRawPose.p, latestRawPose.q);
+        const e = eyeCenterFromPhone(latestRawPose.p, latestRawPose.q);
+        lastValidPos = { ...e };
+      } else {
+        needZero = true;
+      }
+    });
+    document.getElementById('btn-ar-stop').addEventListener('click', () => {
+      if (xrSession) xrSession.end().catch(() => {});
+    });
+  </script>
+</body>
+</html>
