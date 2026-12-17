@@ -1,4 +1,4 @@
-use crate::bluemap::{BlockVertex, BlueMapAssets, LowresVertex};
+use crate::bluemap::{BlockVertex, BlueMapAssets, LowresChunk, LowresVertex};
 use crate::mapper::{Point2, Surface, SurfaceType};
 use crate::math::{compute_atmosphere, compute_homography_to_unit_square, off_axis_view_proj};
 use crate::scenes::{
@@ -76,13 +76,17 @@ pub struct GpuHiresTile {
     pub aabb_min: Vec3,
     pub aabb_max: Vec3,
     pub vertex_buf: wgpu::Buffer,
-    pub vertex_count: u32,
+    pub index_buf: wgpu::Buffer,
+    pub index_count: u32,
+    pub index_format: wgpu::IndexFormat,
 }
 
 pub struct GpuLowresTile {
     pub vertex_buf: wgpu::Buffer,
     pub index_buf: wgpu::Buffer,
-    pub index_count: u32,
+    pub aabb_min: Vec3,
+    pub aabb_max: Vec3,
+    pub chunks: Vec<LowresChunk>,
 }
 
 pub struct GpuSurfaceMesh {
@@ -607,8 +611,8 @@ impl PortalRenderer {
                     array_stride: std::mem::size_of::<BlockVertex>() as u64,
                     step_mode: wgpu::VertexStepMode::Vertex,
                     attributes: &wgpu::vertex_attr_array![
-                        0 => Float32x3, 1 => Float32x3, 2 => Float32x3, 3 => Float32x2,
-                        4 => Float32, 5 => Float32, 6 => Float32, 7 => Float32, 8 => Float32
+                        0 => Float32x3, 1 => Float32x2, 2 => Snorm8x4, 3 => Unorm8x4,
+                        4 => Unorm8x4
                     ],
                 }],
                 compilation_options: Default::default(),
@@ -908,13 +912,27 @@ impl PortalRenderer {
                     contents: bytemuck::cast_slice(&t.vertices),
                     usage: wgpu::BufferUsages::VERTEX,
                 });
+                let (index_data, index_format): (Vec<u8>, wgpu::IndexFormat) =
+                    if t.vertices.len() <= u16::MAX as usize + 1 {
+                        let idx16: Vec<u16> = t.indices.iter().map(|&i| i as u16).collect();
+                        (bytemuck::cast_slice(&idx16).to_vec(), wgpu::IndexFormat::Uint16)
+                    } else {
+                        (bytemuck::cast_slice(&t.indices).to_vec(), wgpu::IndexFormat::Uint32)
+                    };
+                let ib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("HiresTileIB"),
+                    contents: &index_data,
+                    usage: wgpu::BufferUsages::INDEX,
+                });
                 hires_tiles.push(GpuHiresTile {
                     tile_min_xz: t.tile_min_xz,
                     tile_max_xz: t.tile_max_xz,
                     aabb_min: t.aabb_min,
                     aabb_max: t.aabb_max,
                     vertex_buf: vb,
-                    vertex_count: t.vertices.len() as u32,
+                    index_buf: ib,
+                    index_count: t.indices.len() as u32,
+                    index_format,
                 });
             }
             for lt in &bm.lowres_tiles {
@@ -928,10 +946,19 @@ impl PortalRenderer {
                     contents: bytemuck::cast_slice(&lt.indices),
                     usage: wgpu::BufferUsages::INDEX,
                 });
+                let mut aabb_min = Vec3::splat(f32::INFINITY);
+                let mut aabb_max = Vec3::splat(f32::NEG_INFINITY);
+                for v in &lt.vertices {
+                    let p = Vec3::from_array(v.position);
+                    aabb_min = aabb_min.min(p);
+                    aabb_max = aabb_max.max(p);
+                }
                 lowres_tiles.push(GpuLowresTile {
                     vertex_buf: vb,
                     index_buf: ib,
-                    index_count: lt.indices.len() as u32,
+                    aabb_min,
+                    aabb_max,
+                    chunks: lt.chunks.clone(),
                 });
             }
         }
@@ -1417,14 +1444,27 @@ impl PortalRenderer {
                             continue;
                         }
                         rpass.set_vertex_buffer(0, tile.vertex_buf.slice(..));
-                        rpass.draw(0..tile.vertex_count, 0..1);
+                        rpass.set_index_buffer(tile.index_buf.slice(..), tile.index_format);
+                        rpass.draw_indexed(0..tile.index_count, 0, 0..1);
                     }
                     // 2. Distant 60-chunk LOD1 terrain
                     rpass.set_pipeline(&self.lowres_pipeline);
                     for lt in &self.lowres_tiles {
+                        if aabb_outside_frustum(mvp, lt.aabb_min, lt.aabb_max) {
+                            continue;
+                        }
                         rpass.set_vertex_buffer(0, lt.vertex_buf.slice(..));
                         rpass.set_index_buffer(lt.index_buf.slice(..), wgpu::IndexFormat::Uint32);
-                        rpass.draw_indexed(0..lt.index_count, 0, 0..1);
+                        for ch in &lt.chunks {
+                            if aabb_outside_frustum(mvp, ch.aabb_min, ch.aabb_max) {
+                                continue;
+                            }
+                            rpass.draw_indexed(
+                                ch.index_start..ch.index_start + ch.index_count,
+                                0,
+                                0..1,
+                            );
+                        }
                     }
                 }
             }
