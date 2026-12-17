@@ -62,7 +62,7 @@ wall-portal-rs/
 ### Ключевые модули и символы
 
 * **[src/main.rs](file:///Users/pidop/wall-portal-rs/src/main.rs)**
-  * `WallPortalApp` — состояние приложения, два окна (`control_win`, `projector_win`), таймер поиска внешнего монитора (`find_external_monitor`), закладки перелётов (`Flight`), адаптивное масштабирование offscreen-текстуры (`QualityMode::Auto` / `Sharp` / `Fast`). Кадр рисуется из `RedrawRequested` любого из окон (`render_frame`), поэтому проектор продолжает работать при свёрнутом окне настроек.
+  * `WallPortalApp` — состояние приложения, два окна (`control_win`, `projector_win`), таймер поиска внешнего монитора (`find_external_monitor`), закладки перелётов (`Flight`), адаптивное масштабирование offscreen-текстуры (`QualityMode::Auto` / `Sharp` / `Fast`). Кадр рисуется из `RedrawRequested` любого из окон (`render_frame`), поэтому проектор продолжает работать при свёрнутом окне настроек. `TrackerEvent::Mapping` применяет 4 точки с телефона к выбранной поверхности (`points` у квада/маски или `warp_corners` у полигона); каждый кадр `tick_simulation` сравнивает выбранную поверхность с кэшем и при изменениях шлёт точки обратно на телефоны. Команды `prev-surface`/`next-surface` переключают выбранную поверхность.
   * `apply_render_scale` — размер offscreen RT берётся по разрешению проектора (если открыт) или по пиксельному размеру превью-сцены ноутбука и умножается на `render_scale`.
   * Авто-качество (`Авто 60`) — приоритет чёткости: старт с 1.0, таймеры FPS сбрасываются после загрузки BlueMap, шаги 1.0 → 0.85 → 0.8 (минимум 0.8), понижение при устойчивом avg < 46 с кулдауном 6 с, повышение не раньше 45 с стабильных ≥59 FPS; падение вскоре после повышения блокирует повышение до конца сессии (`auto_raise_locked`).
   * `elevate_projector_above_menubar` — через `raw-window-handle` + `objc2` поднимает уровень `NSWindow` проектора до `26` (выше `NSMainMenuWindowLevel = 24`) и включает `NSWindowCollectionBehavior` (`273`), убирая верхнюю полосу macOS на HDMI.
@@ -96,7 +96,8 @@ wall-portal-rs/
 
 * **[src/tracker_server.rs](file:///Users/pidop/wall-portal-rs/src/tracker_server.rs) & [assets/web/tracker.html](file:///Users/pidop/wall-portal-rs/assets/web/tracker.html)**
   * Встроенный HTTPS+WSS сервер на порту `3443` (резервный `3444`) с самоподписанным сертификатом `rcgen`; сертификат и ключ кэшируются в `~/.wall-portal` и переиспользуются, пока LAN IP не изменился.
-  * `TrackerServerInfo::set_portal_dims` — broadcast-сообщение `{type:"config", portalW, portalH}` всем подключённым трекерам при изменении размеров портала.
+  * `TrackerServerInfo::set_portal_dims` / `set_surface` — broadcast-сообщение `{type:"config", portalW, portalH, surfaceIndex, surfaceCount, surfacePoints}` всем подключённым трекерам; последнее значение хранится в `ConfigState` и отправляется новому клиенту сразу при подключении.
+  * Входящее `{type:"mapping", points:[[x,y]×4]}` → `TrackerEvent::Mapping` (точки клампятся в 0..1 на сервере).
   * Маршруты: `/tracker`, `/markers` (страница печати 4 SVG-меток `0x103f, 0x11c7, 0x11f8, 0x164b`), `/shared.css`, `/ws`.
   * В `tracker.html`: три режима ввода позы — **Камера по меткам** (детектор 640 px: адаптивный порог + поиск 4 углов с субпиксельным уточнением + планарный PnP `solvePoseFromMarkers` с отсечкой по ошибке репроекции; дедупликация по id, нужно ≥3 меток, One Euro-фильтр с усиленным сглаживанием Z и гейтингом скачков; размеры портала приходят по WebSocket), **AR без меток (WebXR)** с компенсацией рычага кисти, и **Тачпад**.
 
