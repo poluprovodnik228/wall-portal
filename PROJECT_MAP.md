@@ -64,6 +64,7 @@ wall-portal-rs/
 * **[src/main.rs](file:///Users/pidop/wall-portal-rs/src/main.rs)**
   * `WallPortalApp` — состояние приложения, два окна (`control_win`, `projector_win`), таймер поиска внешнего монитора (`find_external_monitor`), закладки перелётов (`Flight`), адаптивное масштабирование offscreen-текстуры (`QualityMode::Auto` / `Sharp` / `Fast`). Кадр рисуется из `RedrawRequested` любого из окон (`render_frame`), поэтому проектор продолжает работать при свёрнутом окне настроек.
   * `apply_render_scale` — размер offscreen RT берётся по разрешению проектора (если открыт) или по пиксельному размеру превью-сцены ноутбука и умножается на `render_scale`.
+  * Авто-качество (`Авто 60`) — приоритет чёткости: старт с 1.0, таймеры FPS сбрасываются после загрузки BlueMap, шаги 1.0 → 0.85 → 0.8 (минимум 0.8), понижение при устойчивом avg < 46 с кулдауном 6 с, повышение не раньше 45 с стабильных ≥59 FPS; падение вскоре после повышения блокирует повышение до конца сессии (`auto_raise_locked`).
   * `elevate_projector_above_menubar` — через `raw-window-handle` + `objc2` поднимает уровень `NSWindow` проектора до `26` (выше `NSMainMenuWindowLevel = 24`) и включает `NSWindowCollectionBehavior` (`273`), убирая верхнюю полосу macOS на HDMI.
   * `compute_stage_rects` — раскладка центрального холста в режиме `Output` или `Input + Output`.
   * `build_egui_ui` — 3-колоночный интерфейс в стиле MadMapper: верхняя панель инструментов, левая панель слоёв/маппинга, правая панель 3D-мира и QR-трекинга.
@@ -76,7 +77,7 @@ wall-portal-rs/
   * `render_to_window` — использует фактический размер `frame.texture` (`tex_w × tex_h`) для `set_viewport` / `set_scissor_rect` и `egui_wgpu::ScreenDescriptor`, поддерживает одновременную отрисовку Input-превью и Output-поверхностей в заданные viewport-прямоугольники.
 
 * **[src/shaders.wgsl](file:///Users/pidop/wall-portal-rs/src/shaders.wgsl)**
-  * `vs_block` / `fs_block` — рендер чанков BlueMap с `Texture2DArray`, AO, sunlight/blocklight, туманом и освещением.
+  * `vs_block` / `fs_block` — рендер чанков BlueMap с `Texture2DArray`, AO, sunlight/blocklight, туманом (smoothstep-аппроксимация в вершинном шейдере) и освещением.
   * `vs_lowres` / `fs_lowres` — дальний LOD1-ландшафт: `hires_mask` и расстояние до тайла определяют, где показывать LOD1 вместо hires (за пределами радиуса детализации).
   * `vs_sky` / `fs_sky` — процедурный купол неба с солнцем, облаками fbm и ночными звёздами.
   * `vs_mapper` / `fs_mapper` — проективная коррекция, сглаживание краёв (`feather`), виньетка, теплота стены, чёрные маски (`SurfaceType::Mask`), флип/поворот UV, калибровочная сетка с диагоналями и отрисовка 4 угловых fiducial-меток (`eval_fiducial_4x4`).
@@ -97,7 +98,7 @@ wall-portal-rs/
   * Встроенный HTTPS+WSS сервер на порту `3443` (резервный `3444`) с самоподписанным сертификатом `rcgen`; сертификат и ключ кэшируются в `~/.wall-portal` и переиспользуются, пока LAN IP не изменился.
   * `TrackerServerInfo::set_portal_dims` — broadcast-сообщение `{type:"config", portalW, portalH}` всем подключённым трекерам при изменении размеров портала.
   * Маршруты: `/tracker`, `/markers` (страница печати 4 SVG-меток `0x103f, 0x11c7, 0x11f8, 0x164b`), `/shared.css`, `/ws`.
-  * В `tracker.html`: три режима ввода позы — **Камера по меткам** (детектор 640 px: адаптивный порог + поиск 4 углов + планарный PnP `solvePoseFromMarkers`, размеры портала приходят по WebSocket), **AR без меток (WebXR)** с компенсацией рычага кисти, и **Тачпад**.
+  * В `tracker.html`: три режима ввода позы — **Камера по меткам** (детектор 640 px: адаптивный порог + поиск 4 углов с субпиксельным уточнением + планарный PnP `solvePoseFromMarkers` с отсечкой по ошибке репроекции; дедупликация по id, нужно ≥3 меток, One Euro-фильтр с усиленным сглаживанием Z и гейтингом скачков; размеры портала приходят по WebSocket), **AR без меток (WebXR)** с компенсацией рычага кисти, и **Тачпад**.
 
 ---
 
