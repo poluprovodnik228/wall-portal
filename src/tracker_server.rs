@@ -81,6 +81,38 @@ pub fn build_qr_modules(url: &str) -> Vec<Vec<bool>> {
     rows
 }
 
+/// Reuse a previously generated certificate (stored outside the repo) as long as
+/// the LAN IP has not changed, so the phone only has to trust it once.
+fn load_or_generate_cert(lan_ip: &str, san: Vec<String>) -> (Vec<u8>, Vec<u8>) {
+    let dir = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join(".wall-portal");
+    let _ = std::fs::create_dir_all(&dir);
+    let cert_path = dir.join("tracker-cert.pem");
+    let key_path = dir.join("tracker-key.pem");
+    let ip_path = dir.join("tracker-ip.txt");
+
+    let same_ip = std::fs::read_to_string(&ip_path)
+        .map(|s| s.trim() == lan_ip)
+        .unwrap_or(false);
+    if same_ip {
+        if let (Ok(cert), Ok(key)) = (std::fs::read(&cert_path), std::fs::read(&key_path)) {
+            if !cert.is_empty() && !key.is_empty() {
+                return (cert, key);
+            }
+        }
+    }
+
+    let cert = rcgen::generate_simple_self_signed(san).expect("generate self-signed cert");
+    let cert_pem = cert.cert.pem().into_bytes();
+    let key_pem = cert.key_pair.serialize_pem().into_bytes();
+    let _ = std::fs::write(&cert_path, &cert_pem);
+    let _ = std::fs::write(&key_path, &key_pem);
+    let _ = std::fs::write(&ip_path, lan_ip);
+    (cert_pem, key_pem)
+}
+
 pub fn spawn_tracker_server(
     web_dir: PathBuf,
     tx: UnboundedSender<TrackerEvent>,
@@ -106,9 +138,7 @@ pub fn spawn_tracker_server(
         "127.0.0.1".to_string(),
         lan_ip.clone(),
     ];
-    let cert = rcgen::generate_simple_self_signed(san).expect("generate self-signed cert");
-    let cert_pem = cert.cert.pem().into_bytes();
-    let key_pem = cert.key_pair.serialize_pem().into_bytes();
+    let (cert_pem, key_pem) = load_or_generate_cert(&lan_ip, san);
 
     let server_dims = portal_dims.clone();
     let server_config_tx = config_tx.clone();
