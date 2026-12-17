@@ -11,14 +11,17 @@ use std::path::Path;
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub struct BlockVertex {
     pub position: [f32; 3],
-    pub normal: [f32; 3],
-    pub color: [f32; 3],
     pub uv: [f32; 2],
-    pub ao: f32,
-    pub sunlight: f32,
-    pub blocklight: f32,
-    pub tex_layer: f32,
-    pub anim_frames: f32,
+    /// Normal, snorm8 (xyz), w unused.
+    pub normal: [i8; 4],
+    /// Albedo, unorm8 (rgb), a unused.
+    pub color: [u8; 4],
+    /// Ambient occlusion, unorm8.
+    pub ao: u8,
+    /// Low nibble = sunlight (0..15), high nibble = blocklight (0..15).
+    pub light: u8,
+    pub tex_layer: u8,
+    pub anim_frames: u8,
 }
 
 #[repr(C)]
@@ -319,16 +322,21 @@ pub fn parse_prbm_vertices(
         let u = uv.get(i * 2).copied().unwrap_or(0.0);
         let v = uv.get(i * 2 + 1).copied().unwrap_or(0.0);
 
+        let enc_normal = |n: f32| (n.clamp(-1.0, 1.0) * 127.0).round() as i8;
+        let enc_color = |c: f32| (c.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let ao_v = ao.get(i).copied().unwrap_or(1.0).clamp(0.0, 1.0);
+        let sun_v = sun.get(i).copied().unwrap_or(15.0).clamp(0.0, 15.0) as u8;
+        let block_v = block.get(i).copied().unwrap_or(0.0).clamp(0.0, 15.0) as u8;
+
         out.push(BlockVertex {
             position: [wx, wy, wz],
-            normal: [nx, ny, nz],
-            color: [cr, cg, cb],
             uv: [u, v],
-            ao: ao.get(i).copied().unwrap_or(1.0),
-            sunlight: sun.get(i).copied().unwrap_or(15.0),
-            blocklight: block.get(i).copied().unwrap_or(0.0),
-            tex_layer: vert_layer[i].0,
-            anim_frames: vert_layer[i].1,
+            normal: [enc_normal(nx), enc_normal(ny), enc_normal(nz), 0],
+            color: [enc_color(cr), enc_color(cg), enc_color(cb), 255],
+            ao: (ao_v * 255.0).round() as u8,
+            light: (sun_v & 0xF) | ((block_v & 0xF) << 4),
+            tex_layer: vert_layer[i].0.clamp(0.0, 255.0) as u8,
+            anim_frames: vert_layer[i].1.clamp(1.0, 255.0) as u8,
         });
     }
 

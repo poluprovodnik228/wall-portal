@@ -597,8 +597,8 @@ impl PortalRenderer {
                     array_stride: std::mem::size_of::<BlockVertex>() as u64,
                     step_mode: wgpu::VertexStepMode::Vertex,
                     attributes: &wgpu::vertex_attr_array![
-                        0 => Float32x3, 1 => Float32x3, 2 => Float32x3, 3 => Float32x2,
-                        4 => Float32, 5 => Float32, 6 => Float32, 7 => Float32, 8 => Float32
+                        0 => Float32x3, 1 => Float32x2, 2 => Snorm8x4, 3 => Unorm8x4,
+                        4 => Unorm8x4
                     ],
                 }],
                 compilation_options: Default::default(),

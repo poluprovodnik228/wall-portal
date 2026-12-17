@@ -18,14 +18,12 @@ struct SceneUniforms {
 
 struct BlockIn {
     @location(0) pos: vec3<f32>,
-    @location(1) norm: vec3<f32>,
-    @location(2) col: vec3<f32>,
-    @location(3) uv: vec2<f32>,
-    @location(4) ao: f32,
-    @location(5) sunlight: f32,
-    @location(6) blocklight: f32,
-    @location(7) tex_layer: f32,
-    @location(8) anim_frames: f32,
+    @location(1) uv: vec2<f32>,
+    @location(2) normal: vec4<f32>,   // snorm8 xyz
+    @location(3) color: vec4<f32>,    // unorm8 rgb
+    // unorm8: x = ao, y = light (low nibble sun, high nibble block),
+    //         z = tex_layer, w = anim_frames
+    @location(4) extra: vec4<f32>,
 };
 
 struct BlockOut {
@@ -54,16 +52,17 @@ fn vs_block(v: BlockIn) -> BlockOut {
     let fog_t = clamp((dist_blocks - 35.0) / 260.0, 0.0, 1.0);
     out.fog_factor = fog_t * fog_t * (3.0 - 2.0 * fog_t) * 0.96;
 
-    let frames = max(1.0, v.anim_frames);
+    let light = u32(round(v.extra.y * 255.0));
+    let frames = max(1.0, f32(u32(round(v.extra.w * 255.0))));
     let frame_idx = floor(scene.eye_pos.w * 8.0) % frames;
 
     out.uv = v.uv;
-    out.col = v.col;
-    out.norm = v.norm;
-    out.ao = v.ao;
-    out.sunlight = v.sunlight;
-    out.blocklight = v.blocklight;
-    out.layer = v.tex_layer + frame_idx;
+    out.col = v.color.rgb;
+    out.norm = v.normal.xyz;
+    out.ao = v.extra.x;
+    out.sunlight = f32(light & 0xFu);
+    out.blocklight = f32((light >> 4u) & 0xFu);
+    out.layer = f32(u32(round(v.extra.z * 255.0))) + frame_idx;
     return out;
 }
 
