@@ -224,16 +224,193 @@ pub fn build_neon_tunnel() -> Vec<SimpleVertex> {
     verts
 }
 
-pub fn build_virtual_frame(w: f32, h: f32) -> Vec<SimpleVertex> {
-    let mut verts = Vec::with_capacity(144);
-    let t = 0.055;
-    let d = 0.24;
-    let wood = [0.58, 0.43, 0.27];
-    push_box(&mut verts, 0.0, h / 2.0 - t / 2.0, -d / 2.0, w, t, d, wood, None);
-    push_box(&mut verts, 0.0, -h / 2.0 + t / 2.0, -d / 2.0, w, t, d, wood, None);
-    push_box(&mut verts, -w / 2.0 + t / 2.0, 0.0, -d / 2.0, t, h - t * 2.0, d, wood, None);
-    push_box(&mut verts, w / 2.0 - t / 2.0, 0.0, -d / 2.0, t, h - t * 2.0, d, wood, None);
-    verts
+/// Aperture is a fixed fraction of the projected frame. Keep these in sync
+/// with `window_meta` in `src/renderer.rs` / `src/shaders.wgsl`.
+pub const APERTURE_X_FRAC: f32 = 0.86;
+pub const APERTURE_Y_FRAC: f32 = 0.80;
+
+pub struct WindowGeometry {
+    /// Wall panel with the aperture hole + four inner reveal planes.
+    pub wall: Vec<SimpleVertex>,
+    /// Frame/lintel and sill, slightly in front of the wall.
+    pub trim: Vec<SimpleVertex>,
+    /// Glass quad inside the aperture.
+    pub glass: Vec<SimpleVertex>,
+}
+
+fn push_quad(
+    verts: &mut Vec<SimpleVertex>,
+    q: [[f32; 3]; 4],
+    normal: [f32; 3],
+    color: [f32; 3],
+) {
+    for idx in [0usize, 1, 2, 0, 2, 3] {
+        verts.push(SimpleVertex {
+            position: q[idx],
+            normal,
+            color,
+        });
+    }
+}
+
+/// Builds the "window in the wall" set: dark matte wall around the aperture,
+/// inner reveals with a real depth (parallax), a protruding frame and a sill,
+/// plus a glass quad inside the opening. All coordinates are meters with the
+/// wall at z = 0, the viewer at +z and the world behind (-z).
+pub fn build_window_geometry(portal_w: f32, portal_h: f32, depth: f32) -> WindowGeometry {
+    let w = portal_w.max(0.3);
+    let h = portal_h.max(0.3);
+    let d = depth.clamp(0.05, 0.40);
+    let ap_hw = w * APERTURE_X_FRAC * 0.5;
+    let ap_hh = h * APERTURE_Y_FRAC * 0.5;
+
+    let mut wall = Vec::with_capacity(6 * 4 * 2);
+    let wall_col = [0.07, 0.068, 0.064];
+
+    // Front wall panel: four bands around the aperture, facing the viewer (+z).
+    // Left band
+    push_quad(
+        &mut wall,
+        [
+            [-w * 0.5, -h * 0.5, 0.0],
+            [-ap_hw, -h * 0.5, 0.0],
+            [-ap_hw, h * 0.5, 0.0],
+            [-w * 0.5, h * 0.5, 0.0],
+        ],
+        [0.0, 0.0, 1.0],
+        wall_col,
+    );
+    // Right band
+    push_quad(
+        &mut wall,
+        [
+            [ap_hw, -h * 0.5, 0.0],
+            [w * 0.5, -h * 0.5, 0.0],
+            [w * 0.5, h * 0.5, 0.0],
+            [ap_hw, h * 0.5, 0.0],
+        ],
+        [0.0, 0.0, 1.0],
+        wall_col,
+    );
+    // Top band
+    push_quad(
+        &mut wall,
+        [
+            [-ap_hw, ap_hh, 0.0],
+            [ap_hw, ap_hh, 0.0],
+            [ap_hw, h * 0.5, 0.0],
+            [-ap_hw, h * 0.5, 0.0],
+        ],
+        [0.0, 0.0, 1.0],
+        wall_col,
+    );
+    // Bottom band
+    push_quad(
+        &mut wall,
+        [
+            [-ap_hw, -h * 0.5, 0.0],
+            [ap_hw, -h * 0.5, 0.0],
+            [ap_hw, -ap_hh, 0.0],
+            [-ap_hw, -ap_hh, 0.0],
+        ],
+        [0.0, 0.0, 1.0],
+        wall_col,
+    );
+
+    // Reveals: four planes going into the wall (z from 0 to -d), normals inward.
+    let reveal_col = [0.66, 0.62, 0.55];
+    // Left reveal (faces +x)
+    push_quad(
+        &mut wall,
+        [
+            [-ap_hw, -ap_hh, 0.0],
+            [-ap_hw, -ap_hh, -d],
+            [-ap_hw, ap_hh, -d],
+            [-ap_hw, ap_hh, 0.0],
+        ],
+        [1.0, 0.0, 0.0],
+        reveal_col,
+    );
+    // Right reveal (faces -x)
+    push_quad(
+        &mut wall,
+        [
+            [ap_hw, -ap_hh, 0.0],
+            [ap_hw, ap_hh, 0.0],
+            [ap_hw, ap_hh, -d],
+            [ap_hw, -ap_hh, -d],
+        ],
+        [-1.0, 0.0, 0.0],
+        reveal_col,
+    );
+    // Top reveal (faces -y)
+    push_quad(
+        &mut wall,
+        [
+            [-ap_hw, ap_hh, 0.0],
+            [-ap_hw, ap_hh, -d],
+            [ap_hw, ap_hh, -d],
+            [ap_hw, ap_hh, 0.0],
+        ],
+        [0.0, -1.0, 0.0],
+        reveal_col,
+    );
+    // Bottom reveal (faces +y)
+    push_quad(
+        &mut wall,
+        [
+            [-ap_hw, -ap_hh, 0.0],
+            [ap_hw, -ap_hh, 0.0],
+            [ap_hw, -ap_hh, -d],
+            [-ap_hw, -ap_hh, -d],
+        ],
+        [0.0, 1.0, 0.0],
+        reveal_col,
+    );
+
+    // Frame / trim: four bars straddling the aperture edge, protruding to +z.
+    let mut trim = Vec::with_capacity(6 * 6 * 5);
+    let t = (w.min(h) * 0.05).clamp(0.02, 0.09);
+    let td = 0.05;
+    let tz = td * 0.5 - 0.012;
+    let wood = [0.40, 0.33, 0.26];
+    let wood_light = [0.50, 0.42, 0.33];
+    push_box(&mut trim, 0.0, ap_hh + t * 0.5, tz, 2.0 * ap_hw + 2.0 * t, t, td, wood, None);
+    push_box(&mut trim, 0.0, -ap_hh - t * 0.5, tz, 2.0 * ap_hw + 2.0 * t, t, td, wood, None);
+    push_box(&mut trim, -ap_hw - t * 0.5, 0.0, tz, t, 2.0 * ap_hh, td, wood, None);
+    push_box(&mut trim, ap_hw + t * 0.5, 0.0, tz, t, 2.0 * ap_hh, td, wood, None);
+    // Sill: protrudes towards the viewer and sideways under the opening.
+    push_box(
+        &mut trim,
+        0.0,
+        -ap_hh - 0.012,
+        0.02,
+        2.0 * ap_hw + 0.18,
+        0.045,
+        0.14,
+        wood_light,
+        Some([0.58, 0.50, 0.40]),
+    );
+
+    // Glass: single quad just behind the opening plane.
+    let gz = -0.012;
+    let inset = 0.0015;
+    let gx = (ap_hw - inset).max(0.01);
+    let gy = (ap_hh - inset).max(0.01);
+    let mut glass = Vec::with_capacity(6);
+    push_quad(
+        &mut glass,
+        [
+            [-gx, -gy, gz],
+            [gx, -gy, gz],
+            [gx, gy, gz],
+            [-gx, gy, gz],
+        ],
+        [0.0, 0.0, 1.0],
+        [1.0, 1.0, 1.0],
+    );
+
+    WindowGeometry { wall, trim, glass }
 }
 
 pub fn build_sky_sphere(stacks: u32, slices: u32) -> Vec<[f32; 3]> {

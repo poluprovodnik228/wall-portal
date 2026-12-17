@@ -2,7 +2,8 @@ use crate::bluemap::{BlockVertex, BlueMapAssets, LowresVertex};
 use crate::mapper::{Point2, Surface, SurfaceType};
 use crate::math::{compute_atmosphere, compute_homography_to_unit_square, off_axis_view_proj};
 use crate::scenes::{
-    build_neon_tunnel, build_sky_sphere, build_virtual_frame, build_voxel_ruins, SimpleVertex,
+    build_neon_tunnel, build_sky_sphere, build_voxel_ruins, build_window_geometry, SimpleVertex,
+    APERTURE_X_FRAC, APERTURE_Y_FRAC,
 };
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat3, Mat4, Vec2, Vec3, Vec4};
@@ -22,6 +23,7 @@ pub struct SceneUniforms {
     pub horizon_color: [f32; 4],
     pub bluemap_meta: [f32; 4],
     pub lod: [f32; 4],
+    pub window_meta: [f32; 4],
 }
 
 #[repr(C)]
@@ -125,6 +127,8 @@ pub struct RenderState {
     pub eye: Vec3,
     pub portal_w: f32,
     pub portal_h: f32,
+    pub window_effect: bool,
+    pub window_depth: f32,
     pub show_virtual_frame: bool,
     pub edit_mode: bool,
     pub show_grid: bool,
@@ -174,6 +178,8 @@ pub struct PortalRenderer {
     block_pipeline: wgpu::RenderPipeline,
     lowres_pipeline: wgpu::RenderPipeline,
     simple_pipeline: wgpu::RenderPipeline,
+    wall_pipeline: wgpu::RenderPipeline,
+    glass_pipeline: wgpu::RenderPipeline,
     lines_pipeline: wgpu::RenderPipeline,
     sky_pipeline: wgpu::RenderPipeline,
     weather_pipeline: wgpu::RenderPipeline,
@@ -185,6 +191,10 @@ pub struct PortalRenderer {
     neon_count: u32,
     frame_buf: wgpu::Buffer,
     frame_count: u32,
+    wall_buf: wgpu::Buffer,
+    wall_count: u32,
+    glass_buf: wgpu::Buffer,
+    glass_count: u32,
     sky_buf: wgpu::Buffer,
     sky_count: u32,
 
@@ -198,7 +208,7 @@ pub struct PortalRenderer {
     input_vb: wgpu::Buffer,
     input_ub: wgpu::Buffer,
     input_bg: wgpu::BindGroup,
-    cached_frame_dims: (f32, f32),
+    cached_window: (f32, f32, f32),
 }
 
 impl PortalRenderer {
@@ -681,6 +691,56 @@ impl PortalRenderer {
             cache: None,
         });
 
+        let wall_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("WallPipeline"),
+            layout: Some(&scene_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_simple"),
+                buffers: &[simple_vbuf_layout.clone()],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_wall"),
+                targets: &rt_target_opaque,
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                cull_mode: Some(wgpu::Face::Back),
+                ..Default::default()
+            },
+            depth_stencil: depth_rw.clone(),
+            multisample: Default::default(),
+            multiview: None,
+            cache: None,
+        });
+
+        let glass_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("GlassPipeline"),
+            layout: Some(&scene_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_glass"),
+                buffers: &[simple_vbuf_layout.clone()],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_glass"),
+                targets: &rt_target,
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: depth_ro_le.clone(),
+            multisample: Default::default(),
+            multiview: None,
+            cache: None,
+        });
+
         let lines_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("LinesPipeline"),
             layout: Some(&scene_layout),
@@ -811,12 +871,25 @@ impl PortalRenderer {
             usage: wgpu::BufferUsages::VERTEX,
         });
 
-        let frame_verts = build_virtual_frame(1.6, 1.1);
+        let init_window = build_window_geometry(1.6, 0.9, 0.18);
         let frame_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("VirtualFrameVB"),
-            contents: bytemuck::cast_slice(&frame_verts),
+            label: Some("WindowTrimVB"),
+            contents: bytemuck::cast_slice(&init_window.trim),
             usage: wgpu::BufferUsages::VERTEX,
         });
+        let wall_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("WindowWallVB"),
+            contents: bytemuck::cast_slice(&init_window.wall),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let glass_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("WindowGlassVB"),
+            contents: bytemuck::cast_slice(&init_window.glass),
+            usage: wgpu::BufferUsages::VERTEX,
+        });
+        let frame_count = init_window.trim.len() as u32;
+        let wall_count = init_window.wall.len() as u32;
+        let glass_count = init_window.glass.len() as u32;
 
         let sky_verts = build_sky_sphere(16, 24);
         let sky_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -925,6 +998,8 @@ impl PortalRenderer {
             block_pipeline,
             lowres_pipeline,
             simple_pipeline,
+            wall_pipeline,
+            glass_pipeline,
             lines_pipeline,
             sky_pipeline,
             weather_pipeline,
@@ -934,7 +1009,11 @@ impl PortalRenderer {
             neon_buf,
             neon_count: neon_verts.len() as u32,
             frame_buf,
-            frame_count: frame_verts.len() as u32,
+            frame_count,
+            wall_buf,
+            wall_count,
+            glass_buf,
+            glass_count,
             sky_buf,
             sky_count: sky_verts.len() as u32,
             hires_tiles,
@@ -946,7 +1025,7 @@ impl PortalRenderer {
             input_vb,
             input_ub,
             input_bg,
-            cached_frame_dims: (1.6, 1.1),
+            cached_window: (0.0, 0.0, 0.0),
         }
     }
 
@@ -1145,17 +1224,31 @@ impl PortalRenderer {
     }
 
     pub fn render_scene(&mut self, state: &RenderState) {
-        if (self.cached_frame_dims.0 - state.portal_w).abs() > 0.001
-            || (self.cached_frame_dims.1 - state.portal_h).abs() > 0.001
+        let cached = self.cached_window;
+        if (cached.0 - state.portal_w).abs() > 0.001
+            || (cached.1 - state.portal_h).abs() > 0.001
+            || (cached.2 - state.window_depth).abs() > 0.001
         {
-            self.cached_frame_dims = (state.portal_w, state.portal_h);
-            let frame_verts = build_virtual_frame(state.portal_w, state.portal_h);
+            self.cached_window = (state.portal_w, state.portal_h, state.window_depth);
+            let geom = build_window_geometry(state.portal_w, state.portal_h, state.window_depth);
             self.frame_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-                label: Some("VirtualFrameVB"),
-                contents: bytemuck::cast_slice(&frame_verts),
+                label: Some("WindowTrimVB"),
+                contents: bytemuck::cast_slice(&geom.trim),
                 usage: wgpu::BufferUsages::VERTEX,
             });
-            self.frame_count = frame_verts.len() as u32;
+            self.wall_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("WindowWallVB"),
+                contents: bytemuck::cast_slice(&geom.wall),
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+            self.glass_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("WindowGlassVB"),
+                contents: bytemuck::cast_slice(&geom.glass),
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+            self.frame_count = geom.trim.len() as u32;
+            self.wall_count = geom.wall.len() as u32;
+            self.glass_count = geom.glass.len() as u32;
         }
 
         let vp = off_axis_view_proj(state.eye, state.portal_w, state.portal_h, 0.05, 600.0);
@@ -1217,6 +1310,12 @@ impl PortalRenderer {
                 self.bm_tile_size,
                 self.bm_translate[0],
                 self.bm_translate[1],
+            ],
+            window_meta: [
+                state.portal_w * APERTURE_X_FRAC * 0.5,
+                state.portal_h * APERTURE_Y_FRAC * 0.5,
+                state.window_depth.clamp(0.05, 0.40),
+                if state.window_effect { 1.0 } else { 0.0 },
             ],
         };
         self.queue.write_buffer(&self.scene_uniform_buf, 0, bytemuck::bytes_of(&su));
@@ -1330,10 +1429,20 @@ impl PortalRenderer {
                 }
             }
 
-            // Note: inner 3D virtual frame disabled (show_virtual_frame kept off cleanly)
-            let _ = &self.frame_bind_group;
-            let _ = &self.frame_buf;
-            let _ = self.frame_count;
+            // Window surround: wall with aperture + reveals, then protruding trim/sill.
+            // Drawn with the identity-model frame bind group (all coordinates in meters).
+            if state.window_effect {
+                rpass.set_bind_group(0, &self.frame_bind_group, &[]);
+                rpass.set_pipeline(&self.wall_pipeline);
+                rpass.set_vertex_buffer(0, self.wall_buf.slice(..));
+                rpass.draw(0..self.wall_count, 0..1);
+
+                rpass.set_pipeline(&self.simple_pipeline);
+                rpass.set_vertex_buffer(0, self.frame_buf.slice(..));
+                rpass.draw(0..self.frame_count, 0..1);
+
+                rpass.set_bind_group(0, &self.scene_bind_group, &[]);
+            }
 
             if state.world != WorldKind::Neon {
                 rpass.set_pipeline(&self.sky_pipeline);
@@ -1344,6 +1453,16 @@ impl PortalRenderer {
             if state.weather != WeatherKind::Off {
                 rpass.set_pipeline(&self.weather_pipeline);
                 rpass.draw(0..6, 0..260);
+            }
+
+            // Glass last: alpha blended, no depth write, so it tints the world
+            // and weather seen through the aperture without hiding the frame.
+            if state.window_effect {
+                rpass.set_bind_group(0, &self.frame_bind_group, &[]);
+                rpass.set_pipeline(&self.glass_pipeline);
+                rpass.set_vertex_buffer(0, self.glass_buf.slice(..));
+                rpass.draw(0..self.glass_count, 0..1);
+                rpass.set_bind_group(0, &self.scene_bind_group, &[]);
             }
         }
 

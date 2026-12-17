@@ -114,6 +114,10 @@ struct SavedLayout {
     #[serde(default)]
     shader_enabled: Option<bool>,
     #[serde(default)]
+    window_effect: Option<bool>,
+    #[serde(default)]
+    window_depth: Option<f32>,
+    #[serde(default)]
     auto_day_cycle: Option<bool>,
     #[serde(default)]
     day_cycle_phase: Option<f32>,
@@ -254,6 +258,8 @@ impl WallPortalApp {
         let mut portal_w = 1.6;
         let mut portal_h = 0.9;
         let show_virtual_frame = false;
+        let mut window_effect = true;
+        let mut window_depth = 0.18_f32;
         let mut tracker_gain = 1.0_f32;
         let mut smoothing = 0.28;
         let mut bookmarks = default_bookmarks;
@@ -335,6 +341,12 @@ impl WallPortalApp {
                 if let Some(v) = saved.shader_enabled {
                     shader_enabled = v;
                 }
+                if let Some(v) = saved.window_effect {
+                    window_effect = v;
+                }
+                if let Some(v) = saved.window_depth {
+                    window_depth = v.clamp(0.05, 0.40);
+                }
                 if let Some(v) = saved.auto_day_cycle {
                     auto_day_cycle = v;
                 }
@@ -377,6 +389,8 @@ impl WallPortalApp {
                 eye: Vec3::new(0.0, 0.0, 2.0),
                 portal_w,
                 portal_h,
+                window_effect,
+                window_depth,
                 show_virtual_frame,
                 edit_mode: true,
                 show_grid: true,
@@ -457,6 +471,8 @@ impl WallPortalApp {
             bm_hires_radius: Some(self.render_state.bm_hires_radius),
             sun_strength: Some(self.render_state.sun_strength),
             shader_enabled: Some(self.render_state.shader_enabled),
+            window_effect: Some(self.render_state.window_effect),
+            window_depth: Some(self.render_state.window_depth),
             auto_day_cycle: Some(self.auto_day_cycle),
             day_cycle_phase: Some(self.day_cycle_phase),
         };
@@ -1617,6 +1633,37 @@ impl WallPortalApp {
                                         egui::RichText::new("Пропорции Ш/В должны совпадать с пропорциями окна на стене")
                                             .size(10.0)
                                             .color(Color32::from_rgb(133, 133, 139)),
+                                    );
+                                });
+
+                            // Section 2b: Window-in-the-wall effect
+                            egui::CollapsingHeader::new("Окно в стене")
+                                .default_open(true)
+                                .show(ui, |ui| {
+                                    if ui
+                                        .checkbox(&mut self.render_state.window_effect, "Эффект окна")
+                                        .changed()
+                                    {
+                                        layout_changed = true;
+                                    }
+                                    if ui
+                                        .add(
+                                            egui::Slider::new(
+                                                &mut self.render_state.window_depth,
+                                                0.05..=0.40,
+                                            )
+                                            .text("Глубина откоса, м"),
+                                        )
+                                        .changed()
+                                    {
+                                        layout_changed = true;
+                                    }
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "Ш/В портала = размер всего прямоугольника на стене, от него зависит параллакс",
+                                        )
+                                        .size(10.0)
+                                        .color(Color32::from_rgb(133, 133, 139)),
                                     );
                                 });
 
