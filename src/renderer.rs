@@ -20,6 +20,7 @@ pub struct SceneUniforms {
     pub zenith_color: [f32; 4],
     pub horizon_color: [f32; 4],
     pub bluemap_meta: [f32; 4],
+    pub lod: [f32; 4],
 }
 
 #[repr(C)]
@@ -65,6 +66,8 @@ pub enum WeatherKind {
 }
 
 pub struct GpuHiresTile {
+    pub tile_min_xz: [f32; 2],
+    pub tile_max_xz: [f32; 2],
     pub aabb_min: Vec3,
     pub aabb_max: Vec3,
     pub vertex_buf: wgpu::Buffer,
@@ -133,6 +136,7 @@ pub struct RenderState {
     pub bm_pitch_deg: f32,
     pub bm_height_offset: f32,
     pub bm_scale: f32,
+    pub bm_hires_radius: f32,
     pub fly_offset: Vec3,
     pub view_yaw_deg: f32,
     pub view_pitch_deg: f32,
@@ -184,6 +188,8 @@ pub struct PortalRenderer {
     hires_tiles: Vec<GpuHiresTile>,
     lowres_tiles: Vec<GpuLowresTile>,
     bm_ambient_light: f32,
+    bm_tile_size: f32,
+    bm_translate: [f32; 2],
 
     gpu_surfaces: Vec<GpuSurfaceMesh>,
     input_vb: wgpu::Buffer,
@@ -410,6 +416,11 @@ impl PortalRenderer {
                 resource: weather_uniform_buf.as_entire_binding(),
             }],
         });
+
+        let (bm_tile_size, bm_translate) = match bluemap {
+            Some(bm) => (bm.hires_tile_size[0], bm.hires_translate),
+            None => (32.0, [2.0, 2.0]),
+        };
 
         // Upload BlueMap Texture2DArray & hires_mask
         let (layer_size, layer_count, atlas_bytes, mask_bytes, bm_ambient) = match bluemap {
@@ -817,6 +828,8 @@ impl PortalRenderer {
                     usage: wgpu::BufferUsages::VERTEX,
                 });
                 hires_tiles.push(GpuHiresTile {
+                    tile_min_xz: t.tile_min_xz,
+                    tile_max_xz: t.tile_max_xz,
                     aabb_min: t.aabb_min,
                     aabb_max: t.aabb_max,
                     vertex_buf: vb,
@@ -919,6 +932,8 @@ impl PortalRenderer {
             hires_tiles,
             lowres_tiles,
             bm_ambient_light: bm_ambient,
+            bm_tile_size,
+            bm_translate,
             gpu_surfaces: Vec::new(),
             input_vb,
             input_ub,
@@ -1189,6 +1204,12 @@ impl PortalRenderer {
                 state.bm_scale,
                 if state.shader_enabled { 1.0 } else { 0.0 },
             ],
+            lod: [
+                state.bm_hires_radius,
+                self.bm_tile_size,
+                self.bm_translate[0],
+                self.bm_translate[1],
+            ],
         };
         self.queue.write_buffer(&self.scene_uniform_buf, 0, bytemuck::bytes_of(&su));
 
@@ -1275,9 +1296,15 @@ impl PortalRenderer {
                 WorldKind::BlueMap => {
                     // 1. Batched hires tiles with CPU frustum culling (1 draw call per tile!)
                     let mvp = vp * model;
+                    let cam_x = state.bm_origin.x;
+                    let cam_z = state.bm_origin.z;
+                    let radius = state.bm_hires_radius.max(1.0);
                     rpass.set_pipeline(&self.block_pipeline);
                     for tile in &self.hires_tiles {
                         if aabb_outside_frustum(mvp, tile.aabb_min, tile.aabb_max) {
+                            continue;
+                        }
+                        if !tile_within_radius(tile, cam_x, cam_z, radius) {
                             continue;
                         }
                         rpass.set_vertex_buffer(0, tile.vertex_buf.slice(..));
@@ -1494,6 +1521,14 @@ fn create_render_targets(
     let cv = color.create_view(&Default::default());
     let dv = depth.create_view(&Default::default());
     (color, cv, dv)
+}
+
+fn tile_within_radius(tile: &GpuHiresTile, cam_x: f32, cam_z: f32, radius: f32) -> bool {
+    let nx = cam_x.clamp(tile.tile_min_xz[0], tile.tile_max_xz[0]);
+    let nz = cam_z.clamp(tile.tile_min_xz[1], tile.tile_max_xz[1]);
+    let dx = cam_x - nx;
+    let dz = cam_z - nz;
+    dx * dx + dz * dz <= radius * radius
 }
 
 fn aabb_outside_frustum(mvp: Mat4, min: Vec3, max: Vec3) -> bool {

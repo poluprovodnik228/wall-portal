@@ -291,6 +291,7 @@ impl WallPortalApp {
                 bm_pitch_deg: -14.0,
                 bm_height_offset: 0.0,
                 bm_scale: 0.25,
+                bm_hires_radius: 48.0,
                 fly_offset: Vec3::ZERO,
                 view_yaw_deg: 0.0,
                 view_pitch_deg: 0.0,
@@ -1265,6 +1266,15 @@ impl WallPortalApp {
                                         ui.add(egui::Slider::new(&mut self.render_state.bm_pitch_deg, -75.0..=65.0).text("Наклон"));
                                         ui.add(egui::Slider::new(&mut self.render_state.bm_height_offset, -30.0..=30.0).text("Высота Y"));
                                         ui.add(egui::Slider::new(&mut self.render_state.bm_scale, 0.08..=1.0).text("Масштаб"));
+                                        if ui
+                                            .add(
+                                                egui::Slider::new(&mut self.render_state.bm_hires_radius, 16.0..=160.0)
+                                                    .text("Радиус детализации, блоки"),
+                                            )
+                                            .changed()
+                                        {
+                                            layout_changed = true;
+                                        }
                                         ui.add(egui::Slider::new(&mut self.render_state.sun_strength, 0.0..=1.0).text("День/Ночь"));
                                         ui.checkbox(&mut self.render_state.shader_enabled, "Шейдеры и туман");
                                         ui.checkbox(&mut self.auto_day_cycle, "Суточный цикл");

@@ -7,6 +7,7 @@ struct SceneUniforms {
     zenith_color: vec4<f32>,  // rgb = zenith, w = sunset_factor
     horizon_color: vec4<f32>, // rgb = horizon (also fogColor), w = ambient_light
     bluemap_meta: vec4<f32>,  // xy = camera_mc_xz, z = block_scale, w = shader_enabled
+    lod: vec4<f32>,           // x = hires detail radius (blocks), y = tile size, zw = tile translate xz
 };
 
 @group(0) @binding(0) var<uniform> scene: SceneUniforms;
@@ -147,15 +148,21 @@ fn vs_lowres(v: LowresIn) -> LowresOut {
 
 @fragment
 fn fs_lowres(in: LowresOut) -> @location(0) vec4<f32> {
-    if (distance(in.mc_xz, scene.bluemap_meta.xy) < 14.0) {
-        discard;
-    }
-
-    let tile_coord = floor((in.mc_xz - vec2<f32>(2.0, 2.0)) / 32.0);
+    let camera_xz = scene.bluemap_meta.xy;
+    let tile_size = scene.lod.y;
+    let tile_translate = vec2<f32>(scene.lod.z, scene.lod.w);
+    let tile_coord = floor((in.mc_xz - tile_translate) / tile_size);
     let mask_uv = (tile_coord + vec2<f32>(16.0, 16.0) + 0.5) / 32.0;
     let mask_val = textureSampleLevel(hires_mask_tex, hires_mask_samp, clamp(mask_uv, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).r;
     if (mask_uv.x >= 0.0 && mask_uv.x <= 1.0 && mask_uv.y >= 0.0 && mask_uv.y <= 1.0 && mask_val > 0.5) {
-        discard;
+        // Hires blocks are drawn only for tiles within the detail radius; farther
+        // tiles fall back to this baked LOD1 heightfield.
+        let tile_min = tile_coord * tile_size + tile_translate;
+        let tile_max = tile_min + vec2<f32>(tile_size, tile_size);
+        let nearest = clamp(camera_xz, tile_min, tile_max);
+        if (distance(camera_xz, nearest) <= scene.lod.x) {
+            discard;
+        }
     }
 
     var color = in.col + in.shade;
