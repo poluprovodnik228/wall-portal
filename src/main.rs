@@ -197,9 +197,6 @@ struct WallPortalApp {
 
 impl WallPortalApp {
     fn new(assets_dir: PathBuf) -> Self {
-        let (tx, rx) = unbounded_channel();
-        let tracker_info = spawn_tracker_server(assets_dir.join("web"), tx);
-
         let default_bookmarks = vec![
             Bookmark {
                 name: "База у улья".into(),
@@ -245,6 +242,9 @@ impl WallPortalApp {
                 }
             }
         }
+
+        let (tx, rx) = unbounded_channel();
+        let tracker_info = spawn_tracker_server(assets_dir.join("web"), tx, portal_w, portal_h);
 
         let egui_ctx = egui::Context::default();
         configure_graphite_theme(&egui_ctx);
@@ -1336,9 +1336,11 @@ impl WallPortalApp {
                                     ui.horizontal(|ui| {
                                         if ui.add(egui::DragValue::new(&mut self.render_state.portal_w).speed(0.05).range(0.3..=5.0).prefix("Ш: ")).changed() {
                                             layout_changed = true;
+                                            self.tracker_info.set_portal_dims(self.render_state.portal_w, self.render_state.portal_h);
                                         }
                                         if ui.add(egui::DragValue::new(&mut self.render_state.portal_h).speed(0.05).range(0.3..=4.0).prefix("В: ")).changed() {
                                             layout_changed = true;
+                                            self.tracker_info.set_portal_dims(self.render_state.portal_w, self.render_state.portal_h);
                                         }
                                     });
                                     ui.label(

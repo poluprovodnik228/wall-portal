@@ -341,6 +341,7 @@
     let baseZ = 2.0;
     let fovDeg = 62;
     let wallW = 1.6;
+    let portalH = 0.9;
     let lastSentMs = 0;
 
     rngBaseZ.addEventListener('input', () => {
@@ -369,6 +370,19 @@
       ws.addEventListener('open', () => {
         ws.send(JSON.stringify({ type: 'hello', role: 'tracker' }));
         setWsStatus(true);
+      });
+      ws.addEventListener('message', (ev) => {
+        try {
+          const msg = JSON.parse(ev.data);
+          if (msg.type === 'config') {
+            if (msg.portalW > 0) {
+              wallW = msg.portalW;
+              rngWallW.value = String(wallW);
+              wallWVal.textContent = wallW.toFixed(1);
+            }
+            if (msg.portalH > 0) portalH = msg.portalH;
+          }
+        } catch {}
       });
       ws.addEventListener('close', () => {
         setWsStatus(false);
@@ -815,7 +829,7 @@
 
     function solvePoseFromMarkers(markers, w, h) {
       if (!markers.length) return null;
-      const wallH = wallW * (1.1 / 1.6);
+      const wallH = portalH;
       const focal = (w * 0.5) / Math.tan((fovDeg * Math.PI) / 360);
       const cx = w * 0.5;
       const cy = h * 0.5;

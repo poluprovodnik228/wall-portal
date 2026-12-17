@@ -9,15 +9,15 @@ use axum::{
     Router,
 };
 use axum_server::tls_rustls::RustlsConfig;
-use futures_util::StreamExt;
+use futures_util::{SinkExt, StreamExt};
 use serde::Deserialize;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
-    Arc,
+    Arc, Mutex,
 };
-use tokio::sync::mpsc::UnboundedSender;
+use tokio::sync::{broadcast, mpsc::UnboundedSender};
 
 #[derive(Clone, Debug)]
 pub enum TrackerEvent {
@@ -41,11 +41,28 @@ struct ServerState {
     web_dir: PathBuf,
     tx: UnboundedSender<TrackerEvent>,
     tracker_count: AtomicUsize,
+    portal_dims: Arc<Mutex<(f32, f32)>>,
+    config_tx: broadcast::Sender<String>,
 }
 
 pub struct TrackerServerInfo {
     pub url: String,
     pub qr_modules: Vec<Vec<bool>>,
+    portal_dims: Arc<Mutex<(f32, f32)>>,
+    config_tx: broadcast::Sender<String>,
+}
+
+fn portal_config_json(w: f32, h: f32) -> String {
+    serde_json::json!({ "type": "config", "portalW": w, "portalH": h }).to_string()
+}
+
+impl TrackerServerInfo {
+    pub fn set_portal_dims(&self, w: f32, h: f32) {
+        if let Ok(mut dims) = self.portal_dims.lock() {
+            *dims = (w, h);
+        }
+        let _ = self.config_tx.send(portal_config_json(w, h));
+    }
 }
 
 pub fn build_qr_modules(url: &str) -> Vec<Vec<bool>> {
@@ -67,6 +84,8 @@ pub fn build_qr_modules(url: &str) -> Vec<Vec<bool>> {
 pub fn spawn_tracker_server(
     web_dir: PathBuf,
     tx: UnboundedSender<TrackerEvent>,
+    portal_w: f32,
+    portal_h: f32,
 ) -> TrackerServerInfo {
     let lan_ip = local_ip_address::local_ip()
         .map(|ip| ip.to_string())
@@ -79,6 +98,8 @@ pub fn spawn_tracker_server(
     };
     let url = format!("https://{lan_ip}:{port}/tracker");
     let qr_modules = build_qr_modules(&url);
+    let portal_dims = Arc::new(Mutex::new((portal_w, portal_h)));
+    let (config_tx, _) = broadcast::channel::<String>(16);
 
     let san = vec![
         "localhost".to_string(),
@@ -89,6 +110,8 @@ pub fn spawn_tracker_server(
     let cert_pem = cert.cert.pem().into_bytes();
     let key_pem = cert.key_pair.serialize_pem().into_bytes();
 
+    let server_dims = portal_dims.clone();
+    let server_config_tx = config_tx.clone();
     std::thread::spawn(move || {
         #[allow(deprecated)]
         let _ = rustls::crypto::ring::default_provider().install_default();
@@ -106,6 +129,8 @@ pub fn spawn_tracker_server(
                 web_dir,
                 tx,
                 tracker_count: AtomicUsize::new(0),
+                portal_dims: server_dims,
+                config_tx: server_config_tx,
             });
 
             let app = Router::new()
@@ -122,7 +147,12 @@ pub fn spawn_tracker_server(
         });
     });
 
-    TrackerServerInfo { url, qr_modules }
+    TrackerServerInfo {
+        url,
+        qr_modules,
+        portal_dims,
+        config_tx,
+    }
 }
 
 async fn serve_tracker_html(State(state): State<Arc<ServerState>>) -> impl IntoResponse {
@@ -192,8 +222,30 @@ async fn ws_handler(
 }
 
 async fn handle_ws(socket: WebSocket, state: Arc<ServerState>) {
-    let (mut _sender, mut receiver) = socket.split();
+    let (mut sender, mut receiver) = socket.split();
     let mut is_tracker = false;
+
+    // Push the current portal geometry right away, then forward future updates.
+    let (w, h) = state
+        .portal_dims
+        .lock()
+        .map(|d| *d)
+        .unwrap_or((1.6, 0.9));
+    let _ = sender.send(Message::Text(portal_config_json(w, h))).await;
+    let mut config_rx = state.config_tx.subscribe();
+    let config_task = tokio::spawn(async move {
+        loop {
+            match config_rx.recv().await {
+                Ok(msg) => {
+                    if sender.send(Message::Text(msg)).await.is_err() {
+                        break;
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => break,
+            }
+        }
+    });
 
     while let Some(Ok(msg)) = receiver.next().await {
         let Message::Text(txt) = msg else {
@@ -219,6 +271,7 @@ async fn handle_ws(socket: WebSocket, state: Arc<ServerState>) {
         }
     }
 
+    config_task.abort();
     if is_tracker {
         let c = state
             .tracker_count
