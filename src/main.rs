@@ -488,13 +488,16 @@ impl WallPortalApp {
                 TrackerEvent::TrackerCount(c) => {
                     self.phone_count = c;
                 }
-                TrackerEvent::Pose { x, y, z } => {
+                TrackerEvent::Pose { x, y, z, source } => {
                     self.last_phone_pose = Some(Instant::now());
-                    self.target_eye = Vec3::new(
-                        x * self.tracker_gain,
-                        y * self.tracker_gain,
-                        z.max(0.35),
-                    );
+                    // Marker tracking is already absolute metres; the
+                    // sensitivity slider only scales the relative sources.
+                    let gain = if source.as_deref() == Some("markers") {
+                        1.0
+                    } else {
+                        self.tracker_gain
+                    };
+                    self.target_eye = Vec3::new(x * gain, y * gain, z.max(0.35));
                 }
                 TrackerEvent::Mapping(pts) => {
                     if pts.len() == 4 {
