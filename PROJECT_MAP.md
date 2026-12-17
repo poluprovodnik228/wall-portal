@@ -13,14 +13,20 @@ wall-portal-rs/
 ├── README.md                   # Быстрый старт, зависимости Linux, горячие клавиши
 ├── PROJECT_MAP.md              # Архитектурная карта проекта (этот файл)
 ├── AGENT.md                    # Инструкции и инварианты для AI-агентов
+├── tools/
+│   ├── fetch_bluemap.py        # Скачивание тайлов/текстур с BlueMap-сервера в кэш (+manifest)
+│   ├── parse_diag.py          # Разбор логов [diag] в сводную таблицу FPS
+│   └── snap_web.swift         # Скриншот веб-страницы (WKWebView) для мобильного UI
+├── docs/
+│   └── marker-detection.md    # Отчёт по надёжности детекции меток (из marker-lab)
 ├── src/
 │   ├── main.rs                 # winit ApplicationHandler, 2 окна (macOS/Linux X11/Wayland), 3-колоночный UI (egui), рендер-цикл не зависит от окна настроек
-│   ├── renderer.rs             # wgpu-рендерер (Metal / Vulkan / GL), frustum culling + detail radius, RT до 1920×1080, dual-window present
+│   ├── renderer.rs             # wgpu-рендерер (Metal / Vulkan / GL), frustum culling + detail radius, окно-в-стене (стена/откосы/рама/стекло), RT до 1920×1080, dual-window present
 │   ├── shaders.wgsl            # Все WGSL-шейдеры (блоки BlueMap, LOD1, руины/тоннель, небо, погода, маппер и метки)
 │   ├── bluemap.rs              # Парсер бинарных .prbm тайлов BlueMap, Texture2DArray атлас, запечка LOD1 мешей
 │   ├── mapper.rs               # Модель поверхностей (Quad / Polygon / Mask), триангуляция earcutr, inputRect
 │   ├── math.rs                 # Off-axis проекция, 2D проективная гомография (8x8), расчёт атмосферы день/ночь
-│   ├── scenes.rs               # Процедурная геометрия: Руины, Неоновый тоннель, небесная сфера
+│   ├── scenes.rs              # Процедурная геометрия: Руины, Неоновый тоннель, небесная сфера, окно в стене (стена+откосы+рама+подоконник+стекло)
 │   └── tracker_server.rs       # Встроенный TLS (rustls+rcgen) + axum сервер (/tracker, /markers, /ws) + QR
 └── assets/
     ├── layout.json             # Сохранённая раскладка поверхностей, размеры портала, чувствительность и точки
@@ -77,7 +83,8 @@ wall-portal-rs/
   * `render_to_window` — использует фактический размер `frame.texture` (`tex_w × tex_h`) для `set_viewport` / `set_scissor_rect` и `egui_wgpu::ScreenDescriptor`, поддерживает одновременную отрисовку Input-превью и Output-поверхностей в заданные viewport-прямоугольники.
 
 * **[src/shaders.wgsl](file:///Users/pidop/wall-portal-rs/src/shaders.wgsl)**
-  * `vs_block` / `fs_block` — рендер чанков BlueMap с `Texture2DArray`, AO, sunlight/blocklight, туманом (smoothstep-аппроксимация в вершинном шейдере) и освещением.
+  * `vs_block` / `fs_block` — рендер чанков BlueMap с `Texture2DArray`, AO, sunlight/blocklight, туманом (smoothstep-аппроксимация в вершинном шейдере) и освещением. `BlockVertex` упакован в 32 байта (snorm8 нормали, unorm8 цвет/AO, свет в полубайтах), тайлы сварены и рисуются индексными буферами.
+  * `fs_wall` / `vs_glass` / `fs_glass` — стена с проёмом и контактной тенью, откосы по нормалям, стекло с бликами от положения глаз, грязью, каплями и потёками (усиление в дождь по `weather.velocity`).
   * `vs_lowres` / `fs_lowres` — дальний LOD1-ландшафт: `hires_mask` и расстояние до тайла определяют, где показывать LOD1 вместо hires (за пределами радиуса детализации).
   * `vs_sky` / `fs_sky` — процедурный купол неба с солнцем, облаками fbm и ночными звёздами.
   * `vs_mapper` / `fs_mapper` — проективная коррекция, сглаживание краёв (`feather`), виньетка, теплота стены, чёрные маски (`SurfaceType::Mask`), флип/поворот UV, калибровочная сетка с диагоналями и отрисовка 4 угловых fiducial-меток (`eval_fiducial_4x4`).
