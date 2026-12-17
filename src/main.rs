@@ -1817,7 +1817,9 @@ impl WallPortalApp {
             };
 
             if let Some(ref mut r) = self.renderer {
-                r.render_scene(&self.render_state);
+                if self.show_laptop_preview || self.projector_win.is_some() {
+                    r.render_scene(&self.render_state);
+                }
 
                 if let Some(ref mut cw) = self.control_win {
                     let csz = cw.window.inner_size();

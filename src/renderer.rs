@@ -567,6 +567,11 @@ impl PortalRenderer {
             blend: Some(wgpu::BlendState::ALPHA_BLENDING),
             write_mask: wgpu::ColorWrites::ALL,
         })];
+        let rt_target_opaque = [Some(wgpu::ColorTargetState {
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            blend: None,
+            write_mask: wgpu::ColorWrites::ALL,
+        })];
         let depth_rw = Some(wgpu::DepthStencilState {
             format: wgpu::TextureFormat::Depth32Float,
             depth_write_enabled: true,
@@ -601,7 +606,7 @@ impl PortalRenderer {
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
                 entry_point: Some("fs_block"),
-                targets: &rt_target,
+                targets: &rt_target_opaque,
                 compilation_options: Default::default(),
             }),
             primitive: wgpu::PrimitiveState {
@@ -632,7 +637,7 @@ impl PortalRenderer {
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
                 entry_point: Some("fs_lowres"),
-                targets: &rt_target,
+                targets: &rt_target_opaque,
                 compilation_options: Default::default(),
             }),
             primitive: wgpu::PrimitiveState {
@@ -663,7 +668,7 @@ impl PortalRenderer {
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
                 entry_point: Some("fs_simple"),
-                targets: &rt_target,
+                targets: &rt_target_opaque,
                 compilation_options: Default::default(),
             }),
             primitive: wgpu::PrimitiveState {
@@ -688,7 +693,7 @@ impl PortalRenderer {
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
                 entry_point: Some("fs_unlit"),
-                targets: &rt_target,
+                targets: &rt_target_opaque,
                 compilation_options: Default::default(),
             }),
             primitive: wgpu::PrimitiveState {
@@ -717,7 +722,7 @@ impl PortalRenderer {
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
                 entry_point: Some("fs_sky"),
-                targets: &rt_target,
+                targets: &rt_target_opaque,
                 compilation_options: Default::default(),
             }),
             primitive: Default::default(),
