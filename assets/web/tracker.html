@@ -563,8 +563,8 @@
       const aspect = Math.max(0.5, Math.min(2.5, W / Math.max(0.2, H)));
       const pu = 0.015;
       const pv = Math.min(0.015 * aspect, 0.045);
-      const mw = 0.088;
-      const mh = Math.min(0.088 * aspect, 0.28);
+      const mw = 0.13;
+      const mh = Math.min(0.13 * aspect, 0.36);
       const bu = pu + mw * 0.125;
       const bv = pv + mh * 0.125;
       const bw = mw * 0.75;
@@ -661,8 +661,8 @@
         }
       }
 
-      // 2. Adaptive threshold (15x15 local mean)
-      const rad = 7;
+      // 2. Adaptive threshold (local mean; window must span marker cells at 640px)
+      const rad = 11;
       for (let y = 0; y < h; y++) {
         const y0 = Math.max(0, y - rad);
         const y1 = Math.min(h - 1, y + rad);
@@ -933,7 +933,10 @@
         errSum += Math.hypot(pu - ou, pv - ov);
       }
       const meanErr = errSum / srcPts.length;
-      if (meanErr > 3.5) return null;
+      // Real projector/camera footage routinely reprojcts at 3-6px (model aspect
+      // mismatch, detector noise); rejecting >3.5px killed tracking entirely.
+      // Reject only gross failures here; the caller smooths harder on high err.
+      if (meanErr > 8.0) return null;
 
       // Camera 3D position in wall coordinates: P_cam = -R^T * t
       const camX = -dot(r1, t);
@@ -1060,9 +1063,11 @@
                 camPending = null;
                 camPendingCount = 0;
                 // One Euro: X/Y responsive, Z smoothed harder (marker noise hits Z most).
-                camSmoothed.x = oneEuroAxis(camFilt.x, raw.x, dt, 1.0, 0.04);
-                camSmoothed.y = oneEuroAxis(camFilt.y, raw.y, dt, 1.0, 0.04);
-                camSmoothed.z = oneEuroAxis(camFilt.z, raw.z, dt, 0.55, 0.02);
+                // High reprojection error -> trust the pose less, smooth more.
+                const trust = pose.err !== undefined && pose.err > 3.5 ? 0.5 : 1.0;
+                camSmoothed.x = oneEuroAxis(camFilt.x, raw.x, dt, 1.0 * trust, 0.04);
+                camSmoothed.y = oneEuroAxis(camFilt.y, raw.y, dt, 1.0 * trust, 0.04);
+                camSmoothed.z = oneEuroAxis(camFilt.z, raw.z, dt, 0.55 * trust, 0.02);
               }
             }
             sendPose(camSmoothed.x, camSmoothed.y, camSmoothed.z, 'markers');

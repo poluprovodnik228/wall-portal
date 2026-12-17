@@ -1111,8 +1111,8 @@ impl PortalRenderer {
             ];
             let h = compute_homography_to_unit_square(dst);
             let aspect = (state.portal_w / state.portal_h.max(0.2)).clamp(0.5, 2.5);
-            let mw = 0.088_f32;
-            let mh = (mw * aspect).min(0.28);
+            let mw = 0.13_f32;
+            let mh = (mw * aspect).min(0.36);
             let pad_v = (0.015_f32 * aspect).min(0.045);
             let show_m = state.show_markers
                 && i == state.selected_idx
