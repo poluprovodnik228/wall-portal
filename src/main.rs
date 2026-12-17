@@ -511,19 +511,28 @@ impl WallPortalApp {
     }
 
     fn apply_render_scale(&mut self) {
-        let Some(ref mut r) = self.renderer else {
-            return;
-        };
+        // Prefer the projector resolution when it is open; otherwise render only at
+        // the pixel size of the laptop preview stage instead of the whole window.
         let (base_w, base_h) = if let Some(ref pw) = self.projector_win {
-            (pw.config.width, pw.config.height)
+            (pw.config.width as f32, pw.config.height as f32)
         } else if let Some(ref cw) = self.control_win {
-            (cw.config.width, cw.config.height)
+            let s = cw.window.inner_size();
+            if s.width == 0 || s.height == 0 {
+                return;
+            }
+            let ppp = cw.window.scale_factor() as f32;
+            let win_logical = EguiVec2::new(s.width as f32 / ppp, s.height as f32 / ppp);
+            let (_, preview) = self.compute_stage_rects(win_logical);
+            (preview.width() * ppp, preview.height() * ppp)
         } else {
             return;
         };
-        let w = ((base_w as f32) * self.render_scale).round() as u32;
-        let h = ((base_h as f32) * self.render_scale).round() as u32;
-        r.resize_render_target(w.max(480), h.max(270));
+        let stage_w = (base_w * self.render_scale).round() as u32;
+        let stage_h = (base_h * self.render_scale).round() as u32;
+        let Some(ref mut r) = self.renderer else {
+            return;
+        };
+        r.resize_render_target(stage_w.max(480), stage_h.max(270));
     }
 
     fn compute_stage_rects(&self, win_logical: EguiVec2) -> (Option<Rect>, Rect) {
@@ -2037,6 +2046,7 @@ impl ApplicationHandler for WallPortalApp {
                 self.tick_simulation();
 
                 let egui_out = self.build_egui_ui(event_loop);
+                self.apply_render_scale();
                 let (input_vp, preview_vp) = if let Some(ref cw) = self.control_win {
                     let s = cw.window.inner_size();
                     let ppp = cw.window.scale_factor() as f32;
