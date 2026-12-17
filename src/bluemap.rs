@@ -111,10 +111,19 @@ pub struct LoadedTileMesh {
     pub indices: Vec<u32>,
 }
 
+#[derive(Clone, Copy)]
+pub struct LowresChunk {
+    pub index_start: u32,
+    pub index_count: u32,
+    pub aabb_min: Vec3,
+    pub aabb_max: Vec3,
+}
+
 pub struct LoadedLowresMesh {
     pub world_pos: Vec3,
     pub vertices: Vec<LowresVertex>,
     pub indices: Vec<u32>,
+    pub chunks: Vec<LowresChunk>,
 }
 
 pub struct BlueMapAssets {
@@ -589,14 +598,36 @@ pub fn load_bluemap_assets(dir: &Path) -> Result<BlueMapAssets, String> {
         }
 
         let mut indices = Vec::with_capacity(segs * segs * 6);
+        let mut chunks = Vec::new();
         let row = (segs + 1) as u32;
-        for iz in 0..segs as u32 {
-            for ix in 0..segs as u32 {
-                let a = iz * row + ix;
-                let b = a + 1;
-                let c = a + row;
-                let d = c + 1;
-                indices.extend_from_slice(&[a, c, b, b, c, d]);
+        // Split the grid into 32x32-cell chunks so the renderer can frustum-cull
+        // parts of a 500-block tile (one whole-tile draw was mostly off-screen).
+        const CHUNK: usize = 32;
+        for cz in (0..segs).step_by(CHUNK) {
+            for cx in (0..segs).step_by(CHUNK) {
+                let index_start = indices.len() as u32;
+                let mut c_min = Vec3::splat(f32::INFINITY);
+                let mut c_max = Vec3::splat(f32::NEG_INFINITY);
+                for iz in cz..(cz + CHUNK).min(segs) {
+                    for ix in cx..(cx + CHUNK).min(segs) {
+                        let a = iz as u32 * row + ix as u32;
+                        let b = a + 1;
+                        let c = a + row;
+                        let d = c + 1;
+                        indices.extend_from_slice(&[a, c, b, b, c, d]);
+                        for vi in [a, b, c, d] {
+                            let vp = Vec3::from_array(vertices[vi as usize].position);
+                            c_min = c_min.min(vp);
+                            c_max = c_max.max(vp);
+                        }
+                    }
+                }
+                chunks.push(LowresChunk {
+                    index_start,
+                    index_count: indices.len() as u32 - index_start,
+                    aabb_min: c_min,
+                    aabb_max: c_max,
+                });
             }
         }
 
@@ -604,6 +635,7 @@ pub fn load_bluemap_assets(dir: &Path) -> Result<BlueMapAssets, String> {
             world_pos: Vec3::new(origin_x, 0.0, origin_z),
             vertices,
             indices,
+            chunks,
         });
     }
 

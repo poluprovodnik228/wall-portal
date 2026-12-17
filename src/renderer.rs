@@ -1,4 +1,4 @@
-use crate::bluemap::{BlockVertex, BlueMapAssets, LowresVertex};
+use crate::bluemap::{BlockVertex, BlueMapAssets, LowresChunk, LowresVertex};
 use crate::mapper::{Point2, Surface, SurfaceType};
 use crate::math::{compute_atmosphere, compute_homography_to_unit_square, off_axis_view_proj};
 use crate::scenes::{
@@ -82,7 +82,9 @@ pub struct GpuHiresTile {
 pub struct GpuLowresTile {
     pub vertex_buf: wgpu::Buffer,
     pub index_buf: wgpu::Buffer,
-    pub index_count: u32,
+    pub aabb_min: Vec3,
+    pub aabb_max: Vec3,
+    pub chunks: Vec<LowresChunk>,
 }
 
 pub struct GpuSurfaceMesh {
@@ -871,10 +873,19 @@ impl PortalRenderer {
                     contents: bytemuck::cast_slice(&lt.indices),
                     usage: wgpu::BufferUsages::INDEX,
                 });
+                let mut aabb_min = Vec3::splat(f32::INFINITY);
+                let mut aabb_max = Vec3::splat(f32::NEG_INFINITY);
+                for v in &lt.vertices {
+                    let p = Vec3::from_array(v.position);
+                    aabb_min = aabb_min.min(p);
+                    aabb_max = aabb_max.max(p);
+                }
                 lowres_tiles.push(GpuLowresTile {
                     vertex_buf: vb,
                     index_buf: ib,
-                    index_count: lt.indices.len() as u32,
+                    aabb_min,
+                    aabb_max,
+                    chunks: lt.chunks.clone(),
                 });
             }
         }
@@ -1340,9 +1351,21 @@ impl PortalRenderer {
                     // 2. Distant 60-chunk LOD1 terrain
                     rpass.set_pipeline(&self.lowres_pipeline);
                     for lt in &self.lowres_tiles {
+                        if aabb_outside_frustum(mvp, lt.aabb_min, lt.aabb_max) {
+                            continue;
+                        }
                         rpass.set_vertex_buffer(0, lt.vertex_buf.slice(..));
                         rpass.set_index_buffer(lt.index_buf.slice(..), wgpu::IndexFormat::Uint32);
-                        rpass.draw_indexed(0..lt.index_count, 0, 0..1);
+                        for ch in &lt.chunks {
+                            if aabb_outside_frustum(mvp, ch.aabb_min, ch.aabb_max) {
+                                continue;
+                            }
+                            rpass.draw_indexed(
+                                ch.index_start..ch.index_start + ch.index_count,
+                                0,
+                                0..1,
+                            );
+                        }
                     }
                 }
             }
