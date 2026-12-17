@@ -582,6 +582,24 @@ impl WallPortalApp {
                     self.last_raise_elapsed = elapsed;
                 }
             }
+            if std::env::var_os("WP_DIAG").is_some() {
+                let (rt_w, rt_h) = self
+                    .renderer
+                    .as_ref()
+                    .map(|r| (r.rt_width, r.rt_height))
+                    .unwrap_or((0, 0));
+                eprintln!(
+                    "[diag] fps={} avg={:.1} scale={:.2} rt={}x{} radius={:.0} locked={} world={:?}",
+                    self.fps_display,
+                    self.fps_avg,
+                    self.render_scale,
+                    rt_w,
+                    rt_h,
+                    self.render_state.bm_hires_radius,
+                    self.auto_raise_locked,
+                    self.render_state.world
+                );
+            }
         }
 
         // Smooth bookmark flight

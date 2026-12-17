@@ -587,6 +587,8 @@
 
     let camStream = null;
     let camRaf = 0;
+    const CAM_DIAG = new URLSearchParams(location.search).has('diag');
+    let camDiagCount = 0;
     let camSmoothed = { x: 0, y: 0, z: 2.0 };
     let camOriginOffset = { x: 0, y: 0 };
     let lastRawCam = null;
@@ -1064,6 +1066,14 @@
               }
             }
             sendPose(camSmoothed.x, camSmoothed.y, camSmoothed.z, 'markers');
+            if (CAM_DIAG && ++camDiagCount % 30 === 0) {
+              console.log(
+                '[diag] markers=' + uniqMarkers.length +
+                ' errPx=' + (pose.err !== undefined ? pose.err.toFixed(2) : '?') +
+                ' raw=' + raw.x.toFixed(3) + ',' + raw.y.toFixed(3) + ',' + raw.z.toFixed(3) +
+                ' filt=' + camSmoothed.x.toFixed(3) + ',' + camSmoothed.y.toFixed(3) + ',' + camSmoothed.z.toFixed(3)
+              );
+            }
           }
         };
         camRaf = requestAnimationFrame(step);
