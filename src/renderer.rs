@@ -74,7 +74,9 @@ pub struct GpuHiresTile {
     pub aabb_min: Vec3,
     pub aabb_max: Vec3,
     pub vertex_buf: wgpu::Buffer,
-    pub vertex_count: u32,
+    pub index_buf: wgpu::Buffer,
+    pub index_count: u32,
+    pub index_format: wgpu::IndexFormat,
 }
 
 pub struct GpuLowresTile {
@@ -835,13 +837,27 @@ impl PortalRenderer {
                     contents: bytemuck::cast_slice(&t.vertices),
                     usage: wgpu::BufferUsages::VERTEX,
                 });
+                let (index_data, index_format): (Vec<u8>, wgpu::IndexFormat) =
+                    if t.vertices.len() <= u16::MAX as usize + 1 {
+                        let idx16: Vec<u16> = t.indices.iter().map(|&i| i as u16).collect();
+                        (bytemuck::cast_slice(&idx16).to_vec(), wgpu::IndexFormat::Uint16)
+                    } else {
+                        (bytemuck::cast_slice(&t.indices).to_vec(), wgpu::IndexFormat::Uint32)
+                    };
+                let ib = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("HiresTileIB"),
+                    contents: &index_data,
+                    usage: wgpu::BufferUsages::INDEX,
+                });
                 hires_tiles.push(GpuHiresTile {
                     tile_min_xz: t.tile_min_xz,
                     tile_max_xz: t.tile_max_xz,
                     aabb_min: t.aabb_min,
                     aabb_max: t.aabb_max,
                     vertex_buf: vb,
-                    vertex_count: t.vertices.len() as u32,
+                    index_buf: ib,
+                    index_count: t.indices.len() as u32,
+                    index_format,
                 });
             }
             for lt in &bm.lowres_tiles {
@@ -1318,7 +1334,8 @@ impl PortalRenderer {
                             continue;
                         }
                         rpass.set_vertex_buffer(0, tile.vertex_buf.slice(..));
-                        rpass.draw(0..tile.vertex_count, 0..1);
+                        rpass.set_index_buffer(tile.index_buf.slice(..), tile.index_format);
+                        rpass.draw_indexed(0..tile.index_count, 0, 0..1);
                     }
                     // 2. Distant 60-chunk LOD1 terrain
                     rpass.set_pipeline(&self.lowres_pipeline);

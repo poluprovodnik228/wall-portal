@@ -108,6 +108,7 @@ pub struct LoadedTileMesh {
     pub aabb_min: Vec3,
     pub aabb_max: Vec3,
     pub vertices: Vec<BlockVertex>,
+    pub indices: Vec<u32>,
 }
 
 pub struct LoadedLowresMesh {
@@ -153,7 +154,7 @@ pub fn parse_prbm_vertices(
     scale_x: f32,
     scale_z: f32,
     mat_lookup: &HashMap<i32, TextureAtlasLayerInfo>,
-) -> Result<(Vec<BlockVertex>, Vec3, Vec3), String> {
+) -> Result<(Vec<BlockVertex>, Vec<u32>, Vec3, Vec3), String> {
     if bytes.len() < 8 {
         return Err("PRBM too short".into());
     }
@@ -299,7 +300,12 @@ pub fn parse_prbm_vertices(
         }
     }
 
-    let mut out = Vec::with_capacity(num_verts);
+    // Weld duplicate vertices: BlueMap emits non-indexed triangle soup where
+    // each quad repeats two corners across its two triangles (6 -> 4 verts).
+    // Indexed drawing cuts vertex shading and vertex fetch accordingly.
+    let mut out: Vec<BlockVertex> = Vec::with_capacity(num_verts);
+    let mut indices: Vec<u32> = Vec::with_capacity(num_verts);
+    let mut weld: HashMap<[u8; 32], u32> = HashMap::with_capacity(num_verts);
     let mut aabb_min = Vec3::splat(f32::INFINITY);
     let mut aabb_max = Vec3::splat(f32::NEG_INFINITY);
 
@@ -328,7 +334,7 @@ pub fn parse_prbm_vertices(
         let sun_v = sun.get(i).copied().unwrap_or(15.0).clamp(0.0, 15.0) as u8;
         let block_v = block.get(i).copied().unwrap_or(0.0).clamp(0.0, 15.0) as u8;
 
-        out.push(BlockVertex {
+        let vtx = BlockVertex {
             position: [wx, wy, wz],
             uv: [u, v],
             normal: [enc_normal(nx), enc_normal(ny), enc_normal(nz), 0],
@@ -337,10 +343,21 @@ pub fn parse_prbm_vertices(
             light: (sun_v & 0xF) | ((block_v & 0xF) << 4),
             tex_layer: vert_layer[i].0.clamp(0.0, 255.0) as u8,
             anim_frames: vert_layer[i].1.clamp(1.0, 255.0) as u8,
-        });
+        };
+        let key: [u8; 32] = bytemuck::cast(vtx);
+        let idx = match weld.entry(key) {
+            std::collections::hash_map::Entry::Occupied(e) => *e.get(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let idx = out.len() as u32;
+                out.push(vtx);
+                e.insert(idx);
+                idx
+            }
+        };
+        indices.push(idx);
     }
 
-    Ok((out, aabb_min, aabb_max))
+    Ok((out, indices, aabb_min, aabb_max))
 }
 
 fn decode_data_url_png(url: &str) -> Option<image::RgbaImage> {
@@ -424,7 +441,7 @@ pub fn load_bluemap_assets(dir: &Path) -> Result<BlueMapAssets, String> {
         };
         let wx = t.tx as f32 * settings.hires.tile_size[0] + settings.hires.translate[0];
         let wz = t.tz as f32 * settings.hires.tile_size[1] + settings.hires.translate[1];
-        if let Ok((vertices, aabb_min, aabb_max)) = parse_prbm_vertices(
+        if let Ok((vertices, indices, aabb_min, aabb_max)) = parse_prbm_vertices(
             &bytes,
             wx,
             wz,
@@ -442,19 +459,22 @@ pub fn load_bluemap_assets(dir: &Path) -> Result<BlueMapAssets, String> {
                     hires_mask[m + 2] = 255;
                     hires_mask[m + 3] = 255;
                 }
-                // Split the (non-indexed) triangle soup into 4 quadrant sub-chunks
-                // by triangle centroid, so frustum culling can drop whole
-                // quadrants of edge tiles instead of drawing the full 32x32 tile.
+                // Split the triangle list into 4 quadrant sub-chunks by triangle
+                // centroid, so frustum culling can drop whole quadrants of edge
+                // tiles instead of drawing the full 32x32 tile.
                 let center_x = wx + settings.hires.tile_size[0] * 0.5;
                 let center_z = wz + settings.hires.tile_size[1] * 0.5;
-                let mut buckets: Vec<Vec<BlockVertex>> = vec![Vec::new(), Vec::new(), Vec::new(), Vec::new()];
-                for tri in vertices.chunks(3) {
+                let mut buckets: [Vec<u32>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+                for tri in indices.chunks(3) {
                     if tri.len() < 3 {
                         buckets[0].extend_from_slice(tri);
                         continue;
                     }
-                    let cx = (tri[0].position[0] + tri[1].position[0] + tri[2].position[0]) / 3.0;
-                    let cz = (tri[0].position[2] + tri[1].position[2] + tri[2].position[2]) / 3.0;
+                    let p0 = vertices[tri[0] as usize].position;
+                    let p1 = vertices[tri[1] as usize].position;
+                    let p2 = vertices[tri[2] as usize].position;
+                    let cx = (p0[0] + p1[0] + p2[0]) / 3.0;
+                    let cz = (p0[2] + p1[2] + p2[2]) / 3.0;
                     let b = ((cx >= center_x) as usize) | (((cz >= center_z) as usize) << 1);
                     buckets[b].extend_from_slice(tri);
                 }
@@ -462,9 +482,25 @@ pub fn load_bluemap_assets(dir: &Path) -> Result<BlueMapAssets, String> {
                     if bucket.is_empty() {
                         continue;
                     }
+                    // Compact the bucket into its own vertex list.
+                    let mut remap: HashMap<u32, u32> = HashMap::new();
+                    let mut b_verts: Vec<BlockVertex> = Vec::new();
+                    let mut b_idx: Vec<u32> = Vec::with_capacity(bucket.len());
+                    for vi in bucket {
+                        let n = match remap.entry(vi) {
+                            std::collections::hash_map::Entry::Occupied(e) => *e.get(),
+                            std::collections::hash_map::Entry::Vacant(e) => {
+                                let n = b_verts.len() as u32;
+                                b_verts.push(vertices[vi as usize]);
+                                e.insert(n);
+                                n
+                            }
+                        };
+                        b_idx.push(n);
+                    }
                     let mut b_min = Vec3::splat(f32::INFINITY);
                     let mut b_max = Vec3::splat(f32::NEG_INFINITY);
-                    for v in &bucket {
+                    for v in &b_verts {
                         let p3 = Vec3::new(v.position[0], v.position[1], v.position[2]);
                         b_min = b_min.min(p3);
                         b_max = b_max.max(p3);
@@ -477,7 +513,8 @@ pub fn load_bluemap_assets(dir: &Path) -> Result<BlueMapAssets, String> {
                         tile_max_xz: [b_max.x, b_max.z],
                         aabb_min: b_min,
                         aabb_max: b_max,
-                        vertices: bucket,
+                        vertices: b_verts,
+                        indices: b_idx,
                     });
                 }
                 let _ = (aabb_min, aabb_max);
@@ -604,11 +641,13 @@ mod tests {
 
         let tile_path = dir.join("tiles/x-1_z2.prbm");
         let bytes = fs::read(&tile_path).expect("read x-1_z2.prbm");
-        let (verts, aabb_min, aabb_max) =
+        let (verts, indices, aabb_min, aabb_max) =
             parse_prbm_vertices(&bytes, -30.0, 66.0, 1.0, 1.0, &HashMap::new())
                 .expect("parse x-1_z2.prbm");
         assert!(!verts.is_empty());
-        assert_eq!(verts.len() % 3, 0);
+        assert_eq!(indices.len() % 3, 0);
+        assert!(verts.len() <= indices.len());
+        assert!(indices.iter().all(|&i| (i as usize) < verts.len()));
         assert!(aabb_max.x >= aabb_min.x);
         assert!(aabb_max.y >= aabb_min.y);
         assert!(aabb_max.z >= aabb_min.z);
