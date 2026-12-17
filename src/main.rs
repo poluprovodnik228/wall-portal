@@ -91,9 +91,36 @@ struct SavedLayout {
     tracker_gain: f32,
     smoothing: f32,
     bookmarks: Vec<Bookmark>,
+    #[serde(default)]
+    world: Option<WorldKind>,
+    #[serde(default)]
+    weather: Option<WeatherKind>,
+    #[serde(default)]
+    quality_mode: Option<QualityMode>,
+    #[serde(default)]
+    bm_origin: Option<[f32; 3]>,
+    #[serde(default)]
+    bm_yaw_deg: Option<f32>,
+    #[serde(default)]
+    bm_pitch_deg: Option<f32>,
+    #[serde(default)]
+    bm_height_offset: Option<f32>,
+    #[serde(default)]
+    bm_scale: Option<f32>,
+    #[serde(default)]
+    bm_hires_radius: Option<f32>,
+    #[serde(default)]
+    sun_strength: Option<f32>,
+    #[serde(default)]
+    shader_enabled: Option<bool>,
+    #[serde(default)]
+    auto_day_cycle: Option<bool>,
+    #[serde(default)]
+    day_cycle_phase: Option<f32>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 enum QualityMode {
     Auto,
     Sharp,
@@ -228,6 +255,25 @@ impl WallPortalApp {
         let mut smoothing = 0.28;
         let mut bookmarks = default_bookmarks;
 
+        let bluemap_available = assets_dir.join("bluemap/manifest.json").exists();
+        let mut world = if bluemap_available {
+            WorldKind::BlueMap
+        } else {
+            WorldKind::Voxel
+        };
+        let mut weather = WeatherKind::Off;
+        let mut quality_mode = QualityMode::Auto;
+        let mut bm_origin = Vec3::new(-23.0, 122.0, 92.0);
+        let mut bm_yaw_deg = 16.0_f32;
+        let mut bm_pitch_deg = -14.0_f32;
+        let mut bm_height_offset = 0.0_f32;
+        let mut bm_scale = 0.25_f32;
+        let mut bm_hires_radius = 48.0_f32;
+        let mut sun_strength = 1.0_f32;
+        let mut shader_enabled = true;
+        let mut auto_day_cycle = false;
+        let mut day_cycle_phase = 0.0_f32;
+
         if let Ok(raw) = std::fs::read_to_string(&layout_path) {
             if let Ok(saved) = serde_json::from_str::<SavedLayout>(&raw) {
                 if !saved.surfaces.is_empty() {
@@ -241,16 +287,59 @@ impl WallPortalApp {
                 if !saved.bookmarks.is_empty() {
                     bookmarks = saved.bookmarks;
                 }
+                if let Some(w) = saved.world {
+                    if w != WorldKind::BlueMap || bluemap_available {
+                        world = w;
+                    }
+                }
+                if let Some(w) = saved.weather {
+                    weather = w;
+                }
+                if let Some(q) = saved.quality_mode {
+                    quality_mode = q;
+                }
+                if let Some(o) = saved.bm_origin {
+                    bm_origin = Vec3::from_array(o);
+                }
+                if let Some(v) = saved.bm_yaw_deg {
+                    bm_yaw_deg = v;
+                }
+                if let Some(v) = saved.bm_pitch_deg {
+                    bm_pitch_deg = v;
+                }
+                if let Some(v) = saved.bm_height_offset {
+                    bm_height_offset = v;
+                }
+                if let Some(v) = saved.bm_scale {
+                    bm_scale = v.clamp(0.08, 1.0);
+                }
+                if let Some(v) = saved.bm_hires_radius {
+                    bm_hires_radius = v.clamp(16.0, 160.0);
+                }
+                if let Some(v) = saved.sun_strength {
+                    sun_strength = v.clamp(0.0, 1.0);
+                }
+                if let Some(v) = saved.shader_enabled {
+                    shader_enabled = v;
+                }
+                if let Some(v) = saved.auto_day_cycle {
+                    auto_day_cycle = v;
+                }
+                if let Some(v) = saved.day_cycle_phase {
+                    day_cycle_phase = v;
+                }
             }
         }
+        let render_scale = match quality_mode {
+            QualityMode::Fast => 0.65,
+            _ => 1.0,
+        };
 
         let (tx, rx) = unbounded_channel();
         let tracker_info = spawn_tracker_server(assets_dir.join("web"), tx, portal_w, portal_h);
 
         let egui_ctx = egui::Context::default();
         configure_graphite_theme(&egui_ctx);
-
-        let bluemap_available = assets_dir.join("bluemap/manifest.json").exists();
 
         Self {
             assets_dir,
@@ -270,12 +359,8 @@ impl WallPortalApp {
             next_id: surfaces.len() + 1,
             surfaces,
             render_state: RenderState {
-                world: if bluemap_available {
-                    WorldKind::BlueMap
-                } else {
-                    WorldKind::Voxel
-                },
-                weather: WeatherKind::Off,
+                world,
+                weather,
                 eye: Vec3::new(0.0, 0.0, 2.0),
                 portal_w,
                 portal_h,
@@ -286,14 +371,14 @@ impl WallPortalApp {
                 show_markers: false,
                 selected_idx: 0,
                 time_sec: 0.0,
-                sun_strength: 1.0,
-                shader_enabled: true,
-                bm_origin: Vec3::new(-23.0, 122.0, 92.0),
-                bm_yaw_deg: 16.0,
-                bm_pitch_deg: -14.0,
-                bm_height_offset: 0.0,
-                bm_scale: 0.25,
-                bm_hires_radius: 48.0,
+                sun_strength,
+                shader_enabled,
+                bm_origin,
+                bm_yaw_deg,
+                bm_pitch_deg,
+                bm_height_offset,
+                bm_scale,
+                bm_hires_radius,
                 fly_offset: Vec3::ZERO,
                 view_yaw_deg: 0.0,
                 view_pitch_deg: 0.0,
@@ -302,10 +387,10 @@ impl WallPortalApp {
             panel_visible: true,
             mouse_sim: true,
             idle_sway: false,
-            auto_day_cycle: false,
-            day_cycle_phase: 0.0,
-            quality_mode: QualityMode::Auto,
-            render_scale: 1.0,
+            auto_day_cycle,
+            day_cycle_phase,
+            quality_mode,
+            render_scale,
             default_eye: Vec3::new(0.0, 0.0, 2.0),
             target_eye: Vec3::new(0.0, 0.0, 2.0),
             smoothed_eye: Vec3::new(0.0, 0.0, 2.0),
@@ -345,6 +430,19 @@ impl WallPortalApp {
             tracker_gain: self.tracker_gain,
             smoothing: self.smoothing,
             bookmarks: self.bookmarks.clone(),
+            world: Some(self.render_state.world),
+            weather: Some(self.render_state.weather),
+            quality_mode: Some(self.quality_mode),
+            bm_origin: Some(self.render_state.bm_origin.to_array()),
+            bm_yaw_deg: Some(self.render_state.bm_yaw_deg),
+            bm_pitch_deg: Some(self.render_state.bm_pitch_deg),
+            bm_height_offset: Some(self.render_state.bm_height_offset),
+            bm_scale: Some(self.render_state.bm_scale),
+            bm_hires_radius: Some(self.render_state.bm_hires_radius),
+            sun_strength: Some(self.render_state.sun_strength),
+            shader_enabled: Some(self.render_state.shader_enabled),
+            auto_day_cycle: Some(self.auto_day_cycle),
+            day_cycle_phase: Some(self.day_cycle_phase),
         };
         if let Ok(json) = serde_json::to_string_pretty(&saved) {
             let _ = std::fs::write(&self.layout_path, json);
@@ -353,6 +451,7 @@ impl WallPortalApp {
 
     fn drain_tracker_events(&mut self) {
         while let Ok(ev) = self.tracker_rx.try_recv() {
+            let mut save_after = false;
             match ev {
                 TrackerEvent::TrackerCount(c) => {
                     self.phone_count = c;
@@ -381,6 +480,7 @@ impl WallPortalApp {
                             }
                             WorldKind::BlueMap => WorldKind::Voxel,
                         };
+                        save_after = true;
                     }
                     "next-weather" => {
                         self.render_state.weather = match self.render_state.weather {
@@ -389,6 +489,7 @@ impl WallPortalApp {
                             WeatherKind::Rain => WeatherKind::Snow,
                             WeatherKind::Snow => WeatherKind::Off,
                         };
+                        save_after = true;
                     }
                     "toggle-grid" => {
                         self.render_state.show_grid = !self.render_state.show_grid;
@@ -401,6 +502,9 @@ impl WallPortalApp {
                     }
                     _ => {}
                 },
+            }
+            if save_after {
+                self.save_layout();
             }
         }
     }
@@ -1244,6 +1348,7 @@ impl WallPortalApp {
                             egui::CollapsingHeader::new("Источник: Мир 3D")
                                 .default_open(true)
                                 .show(ui, |ui| {
+                                    let prev_world = self.render_state.world;
                                     ui.horizontal(|ui| {
                                         ui.selectable_value(&mut self.render_state.world, WorldKind::Voxel, "Руины");
                                         ui.selectable_value(&mut self.render_state.world, WorldKind::Neon, "Тоннель");
@@ -1251,6 +1356,9 @@ impl WallPortalApp {
                                             ui.selectable_value(&mut self.render_state.world, WorldKind::BlueMap, "Мой мир");
                                         }
                                     });
+                                    if self.render_state.world != prev_world {
+                                        layout_changed = true;
+                                    }
 
                                     if self.render_state.world == WorldKind::BlueMap {
                                         ui.label(
@@ -1264,22 +1372,23 @@ impl WallPortalApp {
                                             .size(11.0)
                                             .color(Color32::from_rgb(161, 161, 166)),
                                         );
-                                        ui.add(egui::Slider::new(&mut self.render_state.bm_yaw_deg, -180.0..=180.0).text("Поворот"));
-                                        ui.add(egui::Slider::new(&mut self.render_state.bm_pitch_deg, -75.0..=65.0).text("Наклон"));
-                                        ui.add(egui::Slider::new(&mut self.render_state.bm_height_offset, -30.0..=30.0).text("Высота Y"));
-                                        ui.add(egui::Slider::new(&mut self.render_state.bm_scale, 0.08..=1.0).text("Масштаб"));
-                                        if ui
+                                        let mut bm_changed = false;
+                                        bm_changed |= ui.add(egui::Slider::new(&mut self.render_state.bm_yaw_deg, -180.0..=180.0).text("Поворот")).changed();
+                                        bm_changed |= ui.add(egui::Slider::new(&mut self.render_state.bm_pitch_deg, -75.0..=65.0).text("Наклон")).changed();
+                                        bm_changed |= ui.add(egui::Slider::new(&mut self.render_state.bm_height_offset, -30.0..=30.0).text("Высота Y")).changed();
+                                        bm_changed |= ui.add(egui::Slider::new(&mut self.render_state.bm_scale, 0.08..=1.0).text("Масштаб")).changed();
+                                        bm_changed |= ui
                                             .add(
                                                 egui::Slider::new(&mut self.render_state.bm_hires_radius, 16.0..=160.0)
                                                     .text("Радиус детализации, блоки"),
                                             )
-                                            .changed()
-                                        {
+                                            .changed();
+                                        bm_changed |= ui.add(egui::Slider::new(&mut self.render_state.sun_strength, 0.0..=1.0).text("День/Ночь")).changed();
+                                        bm_changed |= ui.checkbox(&mut self.render_state.shader_enabled, "Шейдеры и туман").changed();
+                                        bm_changed |= ui.checkbox(&mut self.auto_day_cycle, "Суточный цикл").changed();
+                                        if bm_changed {
                                             layout_changed = true;
                                         }
-                                        ui.add(egui::Slider::new(&mut self.render_state.sun_strength, 0.0..=1.0).text("День/Ночь"));
-                                        ui.checkbox(&mut self.render_state.shader_enabled, "Шейдеры и туман");
-                                        ui.checkbox(&mut self.auto_day_cycle, "Суточный цикл");
 
                                         ui.horizontal(|ui| {
                                             ui.label("Точки:");
@@ -1312,26 +1421,33 @@ impl WallPortalApp {
                                         });
                                     }
 
+                                    let prev_weather = self.render_state.weather;
                                     ui.horizontal(|ui| {
                                         ui.selectable_value(&mut self.render_state.weather, WeatherKind::Off, "Ясно");
                                         ui.selectable_value(&mut self.render_state.weather, WeatherKind::Dust, "Пыль");
                                         ui.selectable_value(&mut self.render_state.weather, WeatherKind::Rain, "Дождь");
                                         ui.selectable_value(&mut self.render_state.weather, WeatherKind::Snow, "Снег");
                                     });
+                                    if self.render_state.weather != prev_weather {
+                                        layout_changed = true;
+                                    }
 
                                     ui.horizontal(|ui| {
                                         if ui.selectable_label(self.quality_mode == QualityMode::Auto, "Авто 60").clicked() {
                                             self.quality_mode = QualityMode::Auto;
+                                            layout_changed = true;
                                         }
                                         if ui.selectable_label(self.quality_mode == QualityMode::Sharp, "Четко").clicked() {
                                             self.quality_mode = QualityMode::Sharp;
                                             self.render_scale = 1.0;
                                             self.apply_render_scale();
+                                            layout_changed = true;
                                         }
                                         if ui.selectable_label(self.quality_mode == QualityMode::Fast, "Быстро").clicked() {
                                             self.quality_mode = QualityMode::Fast;
                                             self.render_scale = 0.65;
                                             self.apply_render_scale();
+                                            layout_changed = true;
                                         }
                                     });
 

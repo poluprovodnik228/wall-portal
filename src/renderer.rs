@@ -6,6 +6,7 @@ use crate::scenes::{
 };
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat3, Mat4, Vec2, Vec3, Vec4};
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use wgpu::util::DeviceExt;
 use winit::window::Window;
@@ -50,14 +51,16 @@ fn mat3_to_wgsl(m: Mat3) -> [[f32; 4]; 3] {
     ]
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum WorldKind {
     Voxel,
     Neon,
     BlueMap,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum WeatherKind {
     Off,
     Dust,
