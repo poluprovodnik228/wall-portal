@@ -143,6 +143,7 @@ struct WallPortalApp {
     hdmi_monitor_name: Option<String>,
     user_closed_projector: bool,
     last_hdmi_check: Instant,
+    frame_scheduled: bool,
     show_laptop_preview: bool,
     input_output_split: bool,
     projector_grid: bool,
@@ -260,6 +261,7 @@ impl WallPortalApp {
             hdmi_monitor_name: None,
             user_closed_projector: false,
             last_hdmi_check: Instant::now(),
+            frame_scheduled: false,
             show_laptop_preview: true,
             input_output_split: false,
             projector_grid: false,
@@ -1527,6 +1529,7 @@ impl WallPortalApp {
 
         match event_loop.create_window(attrs) {
             Ok(win) => {
+                let _ = win.set_cursor_visible(false);
                 if let Some(ref mon) = ext_mon {
                     #[cfg(target_os = "macos")]
                     {
@@ -1670,6 +1673,85 @@ impl WallPortalApp {
             _ => {}
         }
     }
+
+    fn render_frame(&mut self, event_loop: &ActiveEventLoop) {
+            self.drain_tracker_events();
+            self.tick_simulation();
+
+            let egui_out = self.build_egui_ui(event_loop);
+            self.apply_render_scale();
+            let (input_vp, preview_vp) = if let Some(ref cw) = self.control_win {
+                let s = cw.window.inner_size();
+                let ppp = cw.window.scale_factor() as f32;
+                let (in_rect, out_rect) = self.compute_stage_rects(EguiVec2::new(
+                    s.width as f32 / ppp,
+                    s.height as f32 / ppp,
+                ));
+                (
+                    in_rect.map(|r| [r.min.x * ppp, r.min.y * ppp, r.width() * ppp, r.height() * ppp]),
+                    Some([
+                        out_rect.min.x * ppp,
+                        out_rect.min.y * ppp,
+                        out_rect.width() * ppp,
+                        out_rect.height() * ppp,
+                    ]),
+                )
+            } else {
+                (None, None)
+            };
+
+            if let Some(ref mut r) = self.renderer {
+                r.render_scene(&self.render_state);
+
+                if let Some(ref mut cw) = self.control_win {
+                    let csz = cw.window.inner_size();
+                    if csz.width > 0 && csz.height > 0 {
+                        if self.show_laptop_preview {
+                            r.sync_surfaces(&self.surfaces, &self.render_state, cw.is_srgb);
+                        }
+                        r.render_to_window(
+                            cw,
+                            &self.surfaces,
+                            WindowRenderOpts {
+                                clear_color: wgpu::Color {
+                                    r: 0.058,
+                                    g: 0.058,
+                                    b: 0.063,
+                                    a: 1.0,
+                                },
+                                mapper_viewport_px: preview_vp,
+                                input_viewport_px: if self.show_laptop_preview { input_vp } else { None },
+                                draw_mapper: self.show_laptop_preview,
+                            },
+                            Some((egui_out, &self.egui_ctx)),
+                        );
+                    }
+                }
+                if let Some(ref mut pw) = self.projector_win {
+                    let psz = pw.window.inner_size();
+                    if psz.width > 0 && psz.height > 0 {
+                        let proj_state = RenderState {
+                            edit_mode: self.projector_grid,
+                            show_grid: self.projector_grid,
+                            align_mask: self.render_state.align_mask,
+                            ..self.render_state
+                        };
+                        r.sync_surfaces(&self.surfaces, &proj_state, pw.is_srgb);
+                        r.render_to_window(
+                            pw,
+                            &self.surfaces,
+                            WindowRenderOpts {
+                                clear_color: wgpu::Color::BLACK,
+                                mapper_viewport_px: None,
+                                input_viewport_px: None,
+                                draw_mapper: true,
+                            },
+                            None,
+                        );
+                    }
+                }
+            }
+}
 }
 
 fn configure_graphite_theme(ctx: &egui::Context) {
@@ -1788,6 +1870,12 @@ impl ApplicationHandler for WallPortalApp {
                 WindowEvent::KeyboardInput { event, .. } => {
                     if let PhysicalKey::Code(code) = event.physical_key {
                         self.handle_key_input(code, event.state);
+                    }
+                }
+                WindowEvent::RedrawRequested => {
+                    if self.frame_scheduled {
+                        self.frame_scheduled = false;
+                        self.render_frame(event_loop);
                     }
                 }
                 _ => {}
@@ -2059,86 +2147,15 @@ impl ApplicationHandler for WallPortalApp {
                 }
             }
             WindowEvent::RedrawRequested => {
-                self.drain_tracker_events();
-                self.tick_simulation();
-
-                let egui_out = self.build_egui_ui(event_loop);
-                self.apply_render_scale();
-                let (input_vp, preview_vp) = if let Some(ref cw) = self.control_win {
-                    let s = cw.window.inner_size();
-                    let ppp = cw.window.scale_factor() as f32;
-                    let (in_rect, out_rect) = self.compute_stage_rects(EguiVec2::new(
-                        s.width as f32 / ppp,
-                        s.height as f32 / ppp,
-                    ));
-                    (
-                        in_rect.map(|r| [r.min.x * ppp, r.min.y * ppp, r.width() * ppp, r.height() * ppp]),
-                        Some([
-                            out_rect.min.x * ppp,
-                            out_rect.min.y * ppp,
-                            out_rect.width() * ppp,
-                            out_rect.height() * ppp,
-                        ]),
-                    )
-                } else {
-                    (None, None)
-                };
-
-                if let Some(ref mut r) = self.renderer {
-                    r.render_scene(&self.render_state);
-
-                    if let Some(ref mut cw) = self.control_win {
-                        let csz = cw.window.inner_size();
-                        if csz.width > 0 && csz.height > 0 {
-                            if self.show_laptop_preview {
-                                r.sync_surfaces(&self.surfaces, &self.render_state, cw.is_srgb);
-                            }
-                            r.render_to_window(
-                                cw,
-                                &self.surfaces,
-                                WindowRenderOpts {
-                                    clear_color: wgpu::Color {
-                                        r: 0.058,
-                                        g: 0.058,
-                                        b: 0.063,
-                                        a: 1.0,
-                                    },
-                                    mapper_viewport_px: preview_vp,
-                                    input_viewport_px: if self.show_laptop_preview { input_vp } else { None },
-                                    draw_mapper: self.show_laptop_preview,
-                                },
-                                Some((egui_out, &self.egui_ctx)),
-                            );
-                        }
-                    }
-                    if let Some(ref mut pw) = self.projector_win {
-                        let psz = pw.window.inner_size();
-                        if psz.width > 0 && psz.height > 0 {
-                            let proj_state = RenderState {
-                                edit_mode: self.projector_grid,
-                                show_grid: self.projector_grid,
-                                align_mask: self.render_state.align_mask,
-                                ..self.render_state
-                            };
-                            r.sync_surfaces(&self.surfaces, &proj_state, pw.is_srgb);
-                            r.render_to_window(
-                                pw,
-                                &self.surfaces,
-                                WindowRenderOpts {
-                                    clear_color: wgpu::Color::BLACK,
-                                    mapper_viewport_px: None,
-                                    input_viewport_px: None,
-                                    draw_mapper: true,
-                                },
-                                None,
-                            );
-                        }
-                    }
+                if self.frame_scheduled {
+                    self.frame_scheduled = false;
+                    self.render_frame(event_loop);
                 }
             }
             _ => {}
         }
     }
+
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         if self.last_hdmi_check.elapsed().as_secs_f32() > 1.5 {
@@ -2151,9 +2168,11 @@ impl ApplicationHandler for WallPortalApp {
                 self.open_projector_window(event_loop, true);
             }
         }
+        self.frame_scheduled = true;
         if let Some(ref cw) = self.control_win {
             cw.window.request_redraw();
-        } else if let Some(ref pw) = self.projector_win {
+        }
+        if let Some(ref pw) = self.projector_win {
             pw.window.request_redraw();
         }
     }
