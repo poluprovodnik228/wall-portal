@@ -23,6 +23,7 @@ use tokio::sync::{broadcast, mpsc::UnboundedSender};
 pub enum TrackerEvent {
     Pose { x: f32, y: f32, z: f32 },
     Command(String),
+    Mapping(Vec<[f32; 2]>),
     TrackerCount(usize),
 }
 
@@ -35,33 +36,68 @@ enum WsIncoming {
     Pose { x: f32, y: f32, z: f32 },
     #[serde(rename = "command")]
     Command { command: String },
+    #[serde(rename = "mapping")]
+    Mapping { points: Vec<[f32; 2]> },
+}
+
+/// Shared geometry pushed to phones: portal size plus the currently selected
+/// surface (index, total count, first 4 corner points in output-normalized coords).
+#[derive(Clone, Default)]
+struct ConfigState {
+    portal_w: f32,
+    portal_h: f32,
+    surface_idx: usize,
+    surface_count: usize,
+    surface_points: Vec<[f32; 2]>,
 }
 
 struct ServerState {
     web_dir: PathBuf,
     tx: UnboundedSender<TrackerEvent>,
     tracker_count: AtomicUsize,
-    portal_dims: Arc<Mutex<(f32, f32)>>,
+    config_state: Arc<Mutex<ConfigState>>,
     config_tx: broadcast::Sender<String>,
 }
 
 pub struct TrackerServerInfo {
     pub url: String,
     pub qr_modules: Vec<Vec<bool>>,
-    portal_dims: Arc<Mutex<(f32, f32)>>,
+    config_state: Arc<Mutex<ConfigState>>,
     config_tx: broadcast::Sender<String>,
 }
 
-fn portal_config_json(w: f32, h: f32) -> String {
-    serde_json::json!({ "type": "config", "portalW": w, "portalH": h }).to_string()
+fn portal_config_json(st: &ConfigState) -> String {
+    serde_json::json!({
+        "type": "config",
+        "portalW": st.portal_w,
+        "portalH": st.portal_h,
+        "surfaceIndex": st.surface_idx,
+        "surfaceCount": st.surface_count,
+        "surfacePoints": st.surface_points,
+    })
+    .to_string()
 }
 
 impl TrackerServerInfo {
     pub fn set_portal_dims(&self, w: f32, h: f32) {
-        if let Ok(mut dims) = self.portal_dims.lock() {
-            *dims = (w, h);
-        }
-        let _ = self.config_tx.send(portal_config_json(w, h));
+        let json = {
+            let mut st = self.config_state.lock().unwrap();
+            st.portal_w = w;
+            st.portal_h = h;
+            portal_config_json(&st)
+        };
+        let _ = self.config_tx.send(json);
+    }
+
+    pub fn set_surface(&self, idx: usize, count: usize, points: Vec<[f32; 2]>) {
+        let json = {
+            let mut st = self.config_state.lock().unwrap();
+            st.surface_idx = idx;
+            st.surface_count = count;
+            st.surface_points = points;
+            portal_config_json(&st)
+        };
+        let _ = self.config_tx.send(json);
     }
 }
 
@@ -130,7 +166,11 @@ pub fn spawn_tracker_server(
     };
     let url = format!("https://{lan_ip}:{port}/tracker");
     let qr_modules = build_qr_modules(&url);
-    let portal_dims = Arc::new(Mutex::new((portal_w, portal_h)));
+    let config_state = Arc::new(Mutex::new(ConfigState {
+        portal_w,
+        portal_h,
+        ..Default::default()
+    }));
     let (config_tx, _) = broadcast::channel::<String>(16);
 
     let san = vec![
@@ -140,7 +180,7 @@ pub fn spawn_tracker_server(
     ];
     let (cert_pem, key_pem) = load_or_generate_cert(&lan_ip, san);
 
-    let server_dims = portal_dims.clone();
+    let server_state_cfg = config_state.clone();
     let server_config_tx = config_tx.clone();
     std::thread::spawn(move || {
         #[allow(deprecated)]
@@ -159,7 +199,7 @@ pub fn spawn_tracker_server(
                 web_dir,
                 tx,
                 tracker_count: AtomicUsize::new(0),
-                portal_dims: server_dims,
+                config_state: server_state_cfg,
                 config_tx: server_config_tx,
             });
 
@@ -180,7 +220,7 @@ pub fn spawn_tracker_server(
     TrackerServerInfo {
         url,
         qr_modules,
-        portal_dims,
+        config_state,
         config_tx,
     }
 }
@@ -256,12 +296,12 @@ async fn handle_ws(socket: WebSocket, state: Arc<ServerState>) {
     let mut is_tracker = false;
 
     // Push the current portal geometry right away, then forward future updates.
-    let (w, h) = state
-        .portal_dims
+    let initial = state
+        .config_state
         .lock()
-        .map(|d| *d)
-        .unwrap_or((1.6, 0.9));
-    let _ = sender.send(Message::Text(portal_config_json(w, h))).await;
+        .map(|st| portal_config_json(&st))
+        .unwrap_or_else(|_| portal_config_json(&ConfigState::default()));
+    let _ = sender.send(Message::Text(initial)).await;
     let mut config_rx = state.config_tx.subscribe();
     let config_task = tokio::spawn(async move {
         loop {
@@ -297,6 +337,19 @@ async fn handle_ws(socket: WebSocket, state: Arc<ServerState>) {
             }
             WsIncoming::Command { command } => {
                 let _ = state.tx.send(TrackerEvent::Command(command));
+            }
+            WsIncoming::Mapping { points } => {
+                if points.len() == 4
+                    && points
+                        .iter()
+                        .all(|p| p[0].is_finite() && p[1].is_finite())
+                {
+                    let clamped: Vec<[f32; 2]> = points
+                        .iter()
+                        .map(|p| [p[0].clamp(0.0, 1.0), p[1].clamp(0.0, 1.0)])
+                        .collect();
+                    let _ = state.tx.send(TrackerEvent::Mapping(clamped));
+                }
             }
         }
     }

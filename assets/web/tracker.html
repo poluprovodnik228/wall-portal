@@ -190,6 +190,37 @@
       flex: 1;
     }
 
+    .map-pad {
+      position: relative;
+      width: 100%;
+      aspect-ratio: 16 / 9;
+      border-radius: 12px;
+      border: 1px solid var(--hairline);
+      background: var(--bg-sidebar);
+      touch-action: none;
+      overflow: hidden;
+    }
+
+    .map-dot {
+      position: absolute;
+      width: 30px;
+      height: 30px;
+      border-radius: 50%;
+      background: var(--accent);
+      border: 3px solid var(--bg-sidebar);
+      transform: translate(-50%, -50%);
+      touch-action: none;
+      z-index: 2;
+    }
+
+    .map-dot::after {
+      content: "";
+      position: absolute;
+      inset: 8px;
+      border-radius: 50%;
+      background: var(--bg-sidebar);
+    }
+
     .stack-actions {
       display: flex;
       flex-direction: column;
@@ -259,6 +290,21 @@
       </label>
       <button id="btn-ar" class="btn primary">AR без меток (WebXR)</button>
       <p id="ar-status" class="hint">Альтернатива без меток на Android Chrome</p>
+    </section>
+
+    <section class="card">
+      <div class="coords" style="font-size:14px;">Маппинг с телефона</div>
+      <div class="map-pad" id="map-pad">
+        <div class="map-dot" data-i="0"></div>
+        <div class="map-dot" data-i="1"></div>
+        <div class="map-dot" data-i="2"></div>
+        <div class="map-dot" data-i="3"></div>
+      </div>
+      <div class="row">
+        <button id="btn-prev-surface" class="btn">Поверхность −</button>
+        <button id="btn-next-surface" class="btn">Поверхность +</button>
+      </div>
+      <p id="map-label" class="hint">Глядя на стену, перетаскивайте углы. Работает без меток камеры.</p>
     </section>
 
     <div class="pad" id="touchpad">
@@ -343,6 +389,9 @@
     let wallW = 1.6;
     let portalH = 0.9;
     let lastSentMs = 0;
+    // Phone-side mapping: 4 corners of the selected surface in output coords.
+    let mapPoints = [[0.03, 0.03], [0.97, 0.03], [0.97, 0.97], [0.03, 0.97]];
+    let mapDrag = -1;
 
     rngBaseZ.addEventListener('input', () => {
       baseZ = Number(rngBaseZ.value);
@@ -381,6 +430,14 @@
               wallWVal.textContent = wallW.toFixed(1);
             }
             if (msg.portalH > 0) portalH = msg.portalH;
+            if (Array.isArray(msg.surfacePoints) && msg.surfacePoints.length === 4 && mapDrag < 0) {
+              mapPoints = msg.surfacePoints.map((p) => [p[0], p[1]]);
+              renderMapDots();
+            }
+            if (msg.surfaceCount > 0) {
+              const lbl = document.getElementById('map-label');
+              if (lbl) lbl.textContent = `Поверхность ${(msg.surfaceIndex || 0) + 1}/${msg.surfaceCount}. Глядя на стену, перетаскивайте углы.`;
+            }
           }
         } catch {}
       });
@@ -410,6 +467,65 @@
         ws.send(JSON.stringify({ type: 'command', command: cmd }));
       }
     }
+
+    // ---------- Phone-side mapping ----------
+    const mapPad = document.getElementById('map-pad');
+    const mapDots = [...document.querySelectorAll('.map-dot')];
+
+    function renderMapDots() {
+      mapDots.forEach((d, i) => {
+        if (mapPoints[i]) {
+          d.style.left = `${mapPoints[i][0] * 100}%`;
+          d.style.top = `${mapPoints[i][1] * 100}%`;
+        }
+      });
+    }
+
+    function sendMapping() {
+      if (ws && ws.readyState === 1) {
+        ws.send(JSON.stringify({ type: 'mapping', points: mapPoints }));
+      }
+    }
+
+    function mapPointFromEvent(e) {
+      const r = mapPad.getBoundingClientRect();
+      return [
+        Math.min(1, Math.max(0, (e.clientX - r.left) / r.width)),
+        Math.min(1, Math.max(0, (e.clientY - r.top) / r.height)),
+      ];
+    }
+
+    mapDots.forEach((dot) => {
+      dot.addEventListener('pointerdown', (e) => {
+        mapDrag = Number(dot.dataset.i);
+        dot.setPointerCapture(e.pointerId);
+        e.preventDefault();
+      });
+    });
+    mapPad.addEventListener('pointermove', (e) => {
+      if (mapDrag < 0) return;
+      mapPoints[mapDrag] = mapPointFromEvent(e);
+      renderMapDots();
+      sendMapping();
+    });
+    mapPad.addEventListener('pointerup', () => {
+      if (mapDrag >= 0) {
+        mapDrag = -1;
+        sendMapping();
+        navigator.vibrate?.(12);
+      }
+    });
+    mapPad.addEventListener('pointercancel', () => { mapDrag = -1; });
+    renderMapDots();
+
+    document.getElementById('btn-prev-surface').addEventListener('click', () => {
+      sendCommand('prev-surface');
+      navigator.vibrate?.(12);
+    });
+    document.getElementById('btn-next-surface').addEventListener('click', () => {
+      sendCommand('next-surface');
+      navigator.vibrate?.(12);
+    });
 
     // ---------- Touchpad ----------
     let touching = false;

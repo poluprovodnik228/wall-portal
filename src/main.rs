@@ -223,6 +223,7 @@ struct WallPortalApp {
     last_raise_elapsed: f32,
     auto_raise_locked: bool,
     bluemap_available: bool,
+    surface_sync_cache: Option<(usize, usize, Vec<[f32; 2]>)>,
 }
 
 impl WallPortalApp {
@@ -432,6 +433,7 @@ impl WallPortalApp {
             last_raise_elapsed: -100.0,
             auto_raise_locked: false,
             bluemap_available,
+            surface_sync_cache: None,
         }
     }
 
@@ -478,6 +480,26 @@ impl WallPortalApp {
                         z.max(0.35),
                     );
                 }
+                TrackerEvent::Mapping(pts) => {
+                    if pts.len() == 4 {
+                        let sel = self.render_state.selected_idx;
+                        if let Some(surf) = self.surfaces.get_mut(sel) {
+                            let corners: [Point2; 4] = [
+                                Point2 { x: pts[0][0], y: pts[0][1] },
+                                Point2 { x: pts[1][0], y: pts[1][1] },
+                                Point2 { x: pts[2][0], y: pts[2][1] },
+                                Point2 { x: pts[3][0], y: pts[3][1] },
+                            ];
+                            if surf.points.len() == 4 {
+                                surf.points = corners.to_vec();
+                                surf.sync_quad_warp();
+                            } else {
+                                surf.warp_corners = corners;
+                            }
+                            save_after = true;
+                        }
+                    }
+                }
                 TrackerEvent::Command(cmd) => match cmd.as_str() {
                     "zero" => {
                         self.target_eye = self.default_eye;
@@ -513,6 +535,20 @@ impl WallPortalApp {
                     }
                     "toggle-markers" => {
                         self.render_state.show_markers = !self.render_state.show_markers;
+                    }
+                    "prev-surface" => {
+                        let n = self.surfaces.len();
+                        if n > 0 {
+                            let i = self.render_state.selected_idx;
+                            self.render_state.selected_idx = (i + n - 1) % n;
+                        }
+                    }
+                    "next-surface" => {
+                        let n = self.surfaces.len();
+                        if n > 0 {
+                            let i = self.render_state.selected_idx;
+                            self.render_state.selected_idx = (i + 1) % n;
+                        }
                     }
                     _ => {}
                 },
@@ -677,6 +713,28 @@ impl WallPortalApp {
         let alpha = 1.0 - (-self.smoothing * 42.0 * dt).exp();
         self.smoothed_eye = self.smoothed_eye.lerp(self.target_eye, alpha);
         self.render_state.eye = self.smoothed_eye;
+
+        // Push the selected surface corners to phones when they change (also
+        // echoes phone-side mapping edits back as the new canonical state).
+        let idx = self.render_state.selected_idx;
+        let count = self.surfaces.len();
+        let points: Vec<[f32; 2]> = self
+            .surfaces
+            .get(idx)
+            .map(|surf| {
+                surf.points
+                    .iter()
+                    .take(4)
+                    .map(|p| [p.x, p.y])
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let current = (idx, count, points);
+        if self.surface_sync_cache.as_ref() != Some(&current) {
+            self.surface_sync_cache = Some(current.clone());
+            self.tracker_info
+                .set_surface(current.0, current.1, current.2);
+        }
     }
 
     fn apply_render_scale(&mut self) {
