@@ -8,6 +8,7 @@ struct SceneUniforms {
     horizon_color: vec4<f32>, // rgb = horizon (also fogColor), w = ambient_light
     bluemap_meta: vec4<f32>,  // xy = camera_mc_xz, z = block_scale, w = shader_enabled
     lod: vec4<f32>,           // x = hires detail radius (blocks), y = tile size, zw = tile translate xz
+    window_meta: vec4<f32>,   // x = aperture half width, y = aperture half height, z = wall depth, w = effect enabled
 };
 
 @group(0) @binding(0) var<uniform> scene: SceneUniforms;
@@ -195,6 +196,7 @@ struct SimpleOut {
     @builtin(position) clip_pos: vec4<f32>,
     @location(0) col: vec3<f32>,
     @location(1) norm: vec3<f32>,
+    @location(2) world_pos: vec3<f32>,
 };
 
 @vertex
@@ -204,6 +206,7 @@ fn vs_simple(v: SimpleIn) -> SimpleOut {
     out.clip_pos = scene.view_proj * world_pos;
     out.col = v.col;
     out.norm = normalize((scene.model * vec4<f32>(v.norm, 0.0)).xyz);
+    out.world_pos = world_pos.xyz;
     return out;
 }
 
@@ -217,6 +220,39 @@ fn fs_simple(in: SimpleOut) -> @location(0) vec4<f32> {
 @fragment
 fn fs_unlit(in: SimpleOut) -> @location(0) vec4<f32> {
     return vec4<f32>(in.col, 1.0);
+}
+
+// Window wall / reveals. Uses the frame uniform (model = identity) so all
+// positions are already in meters around the projected frame.
+@fragment
+fn fs_wall(in: SimpleOut) -> @location(0) vec4<f32> {
+    let n = normalize(in.norm);
+    let ap = vec2<f32>(max(scene.window_meta.x, 0.001), max(scene.window_meta.y, 0.001));
+    let depth = max(0.03, scene.window_meta.z);
+    let p = in.world_pos;
+
+    if (n.z > 0.5) {
+        // Front wall panel: dark matte with a contact shadow around the hole.
+        let d = abs(p.xy) - ap;
+        let dist = length(max(d, vec2<f32>(0.0)));
+        let contact = exp(-dist * 11.0);
+        let grain = (fract(sin(dot(p.xy, vec2<f32>(41.3, 289.1))) * 43758.55) - 0.5) * 0.012;
+        var col = vec3<f32>(0.068, 0.066, 0.062) + grain;
+        col *= 1.0 - 0.60 * contact;
+        // Faint warm bounce right at the opening edge.
+        col += vec3<f32>(0.055, 0.045, 0.032) * smoothstep(0.12, 0.0, dist);
+        return vec4<f32>(col, 1.0);
+    }
+
+    // Reveal plane: lighter plaster, shading by normal and depth into the wall.
+    let zt = clamp(-p.z / depth, 0.0, 1.0);
+    let facing = 0.55 + 0.45 * max(0.0, dot(n, normalize(vec3<f32>(-0.35, 0.55, 0.45))));
+    let base = vec3<f32>(0.70, 0.66, 0.58) * facing;
+    let shade = mix(1.0, 0.28, zt * zt);
+    var col = base * shade;
+    // Light spilling in from the opening.
+    col += vec3<f32>(0.16, 0.135, 0.095) * (1.0 - zt) * (1.0 - zt);
+    return vec4<f32>(col, 1.0);
 }
 
 // ==================== 4. Procedural Atmospheric SkyDome (Early-Z) ====================
@@ -349,6 +385,86 @@ fn fs_weather(in: WeatherOut) -> @location(0) vec4<f32> {
     }
     let alpha = smoothstep(0.25, 0.04, r) * weather.color.a;
     return vec4<f32>(weather.color.rgb, alpha);
+}
+
+// ==================== 5b. Glass Pane ====================
+struct GlassOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) world_pos: vec3<f32>,
+};
+
+@vertex
+fn vs_glass(v: SimpleIn) -> GlassOut {
+    var out: GlassOut;
+    let world_pos = scene.model * vec4<f32>(v.pos, 1.0);
+    out.clip_pos = scene.view_proj * world_pos;
+    out.world_pos = world_pos.xyz;
+    let ap = vec2<f32>(max(scene.window_meta.x, 0.001), max(scene.window_meta.y, 0.001));
+    out.uv = clamp(world_pos.xy / (2.0 * ap) + vec2<f32>(0.5), vec2<f32>(0.0), vec2<f32>(1.0));
+    return out;
+}
+
+@fragment
+fn fs_glass(in: GlassOut) -> @location(0) vec4<f32> {
+    let uv = in.uv;
+    let t = scene.eye_pos.w;
+    let eye = scene.eye_pos.xyz;
+
+    // Reflection direction for a flat pane (normal +z), used for the sheen.
+    let view = normalize(eye - in.world_pos);
+    let refl = vec3<f32>(view.xy, -view.z);
+
+    // Broad diagonal sheen that slides with the eye position.
+    let band = uv.x * 0.85 + (1.0 - uv.y) * 1.15;
+    let band_center = 0.60 + refl.x * 0.55 + refl.y * 0.30;
+    let sheen = smoothstep(0.30, 0.0, abs(band - band_center));
+    let sheen2 = smoothstep(0.14, 0.0, abs(band - band_center - 0.26)) * 0.5;
+
+    // Cheap dirt: two octaves, stronger towards the corners.
+    let n1 = value_noise(uv * vec2<f32>(7.0, 9.0) + 3.7);
+    let n2 = value_noise(uv * vec2<f32>(17.0, 21.0) - 1.3);
+    let dirt = smoothstep(0.52, 0.95, n1 * 0.6 + n2 * 0.4);
+    let edge = smoothstep(0.55, 1.05, length((uv - 0.5) * vec2<f32>(1.7, 1.4)));
+    let grime = dirt * (0.30 + 0.70 * edge);
+
+    // Droplets on an animated hash grid.
+    let cell = uv * vec2<f32>(14.0, 20.0);
+    let id = floor(cell);
+    let f = fract(cell) - 0.5;
+    let rnd = hash21(id);
+    let drop_y = fract(rnd * 7.13 + t * (0.03 + rnd * 0.05));
+    let drop = smoothstep(0.34, 0.0, length(f - vec2<f32>((rnd - 0.5) * 0.35, (drop_y - 0.5) * 0.55)))
+        * step(0.72, rnd);
+
+    // Vertical run-off streaks.
+    let sx = uv.x * 11.0;
+    let sid = floor(sx);
+    let srnd = hash21(vec2<f32>(sid, 1.7));
+    let streak = pow(max(0.0, 1.0 - abs(fract(sx) - 0.5) * 2.0), 8.0)
+        * smoothstep(0.15, 0.95, uv.y + srnd * 0.3)
+        * step(0.45, srnd);
+
+    // Rain makes drops and streaks heavier; snow is weaker.
+    let rain = 1.0 - smoothstep(-1.0, -0.15, weather.velocity.y);
+    let wet = 0.35 + 0.65 * rain;
+
+    let cond = smoothstep(0.45, 1.05, (1.0 - uv.y) * 1.05 + abs(uv.x - 0.5) * 0.55);
+
+    var alpha = 0.032
+        + sheen * 0.050
+        + sheen2 * 0.020
+        + grime * 0.050
+        + cond * 0.020
+        + (drop * 0.075 + streak * 0.035) * wet;
+    alpha = clamp(alpha, 0.02, 0.18);
+
+    let sky_tint = mix(vec3<f32>(0.52, 0.62, 0.78), scene.horizon_color.rgb, 0.45);
+    let glass_col = mix(vec3<f32>(0.26, 0.32, 0.40), vec3<f32>(1.0), clamp(sheen * 0.75 + sheen2 * 0.5, 0.0, 1.0));
+    var col = glass_col * (0.70 + 0.30 * uv.y) + sky_tint * 0.16;
+    col = mix(col, vec3<f32>(0.52, 0.55, 0.57), grime * 0.55);
+    col = mix(col, vec3<f32>(0.70, 0.74, 0.78), cond * 0.45);
+    return vec4<f32>(col, alpha);
 }
 
 // ==================== 6. Projection Mapper Pass ====================
