@@ -13,6 +13,14 @@
       touch-action: manipulation;
     }
 
+    /* shared.css locks html/body to overflow:hidden; the tracker is taller than
+       one screen, so let it scroll instead of clipping the bottom controls. */
+    body {
+      overflow-y: auto;
+      height: auto;
+      min-height: 100%;
+    }
+
     .wrap {
       min-height: 100%;
       display: flex;
@@ -201,24 +209,86 @@
       overflow: hidden;
     }
 
+    .map-pad svg {
+      position: absolute;
+      inset: 0;
+      width: 100%;
+      height: 100%;
+      pointer-events: none;
+    }
+
+    .map-grid line {
+      stroke: var(--hairline);
+      stroke-width: 1;
+      vector-effect: non-scaling-stroke;
+    }
+
+    #map-poly {
+      fill: rgba(229, 160, 64, 0.10);
+      stroke: var(--accent);
+      stroke-width: 2;
+      vector-effect: non-scaling-stroke;
+    }
+
     .map-dot {
       position: absolute;
-      width: 30px;
-      height: 30px;
-      border-radius: 50%;
-      background: var(--accent);
-      border: 3px solid var(--bg-sidebar);
+      width: 44px;
+      height: 44px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
       transform: translate(-50%, -50%);
       touch-action: none;
       z-index: 2;
     }
 
-    .map-dot::after {
-      content: "";
-      position: absolute;
-      inset: 8px;
+    .map-dot i {
+      width: 26px;
+      height: 26px;
       border-radius: 50%;
-      background: var(--bg-sidebar);
+      background: var(--accent);
+      border: 3px solid var(--bg-sidebar);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-style: normal;
+      font-size: 11px;
+      font-weight: 600;
+      color: var(--bg-sidebar);
+    }
+
+    .surface-bar {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .surface-name {
+      flex: 1;
+      text-align: center;
+      font-size: 13px;
+      color: var(--text-primary);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .icon-btn {
+      width: 32px;
+      height: 32px;
+      flex-shrink: 0;
+      border-radius: 8px;
+      border: 1px solid var(--hairline);
+      background: var(--bg-raised);
+      color: var(--text-primary);
+      font-family: inherit;
+      font-size: 16px;
+      line-height: 1;
+      cursor: pointer;
+    }
+
+    .icon-btn:active {
+      transform: scale(0.97);
     }
 
     .stack-actions {
@@ -293,16 +363,28 @@
     </section>
 
     <section class="card">
-      <div class="coords" style="font-size:14px;">Маппинг с телефона</div>
+      <div class="surface-bar">
+        <button id="btn-prev-surface" class="icon-btn" aria-label="Предыдущая поверхность">‹</button>
+        <div class="surface-name" id="surface-name">Маппинг с телефона</div>
+        <button id="btn-next-surface" class="icon-btn" aria-label="Следующая поверхность">›</button>
+      </div>
       <div class="map-pad" id="map-pad">
-        <div class="map-dot" data-i="0"></div>
-        <div class="map-dot" data-i="1"></div>
-        <div class="map-dot" data-i="2"></div>
-        <div class="map-dot" data-i="3"></div>
+        <svg viewBox="0 0 100 100" preserveAspectRatio="none">
+          <g class="map-grid">
+            <line x1="33.33" y1="0" x2="33.33" y2="100" />
+            <line x1="66.66" y1="0" x2="66.66" y2="100" />
+            <line x1="0" y1="33.33" x2="100" y2="33.33" />
+            <line x1="0" y1="66.66" x2="100" y2="66.66" />
+          </g>
+          <polygon id="map-poly" points="3,3 97,3 97,97 3,97" />
+        </svg>
+        <div class="map-dot" data-i="0"><i>1</i></div>
+        <div class="map-dot" data-i="1"><i>2</i></div>
+        <div class="map-dot" data-i="2"><i>3</i></div>
+        <div class="map-dot" data-i="3"><i>4</i></div>
       </div>
       <div class="row">
-        <button id="btn-prev-surface" class="btn">Поверхность −</button>
-        <button id="btn-next-surface" class="btn">Поверхность +</button>
+        <button id="btn-map-reset" class="btn">На весь кадр</button>
       </div>
       <p id="map-label" class="hint">Глядя на стену, перетаскивайте углы. Работает без меток камеры.</p>
     </section>
@@ -435,8 +517,8 @@
               renderMapDots();
             }
             if (msg.surfaceCount > 0) {
-              const lbl = document.getElementById('map-label');
-              if (lbl) lbl.textContent = `Поверхность ${(msg.surfaceIndex || 0) + 1}/${msg.surfaceCount}. Глядя на стену, перетаскивайте углы.`;
+              const lbl = document.getElementById('surface-name');
+              if (lbl) lbl.textContent = `Поверхность ${(msg.surfaceIndex || 0) + 1} из ${msg.surfaceCount}`;
             }
           }
         } catch {}
@@ -472,13 +554,25 @@
     const mapPad = document.getElementById('map-pad');
     const mapDots = [...document.querySelectorAll('.map-dot')];
 
+    const mapPoly = document.getElementById('map-poly');
+
     function renderMapDots() {
+      const r = mapPad.getBoundingClientRect();
+      const pad = 20; // keep the 44px handle fully visible at the edges
       mapDots.forEach((d, i) => {
-        if (mapPoints[i]) {
-          d.style.left = `${mapPoints[i][0] * 100}%`;
-          d.style.top = `${mapPoints[i][1] * 100}%`;
+        if (mapPoints[i] && r.width > 0 && r.height > 0) {
+          const x = Math.min(r.width - pad, Math.max(pad, mapPoints[i][0] * r.width));
+          const y = Math.min(r.height - pad, Math.max(pad, mapPoints[i][1] * r.height));
+          d.style.left = `${x}px`;
+          d.style.top = `${y}px`;
         }
       });
+      if (mapPoly) {
+        mapPoly.setAttribute(
+          'points',
+          mapPoints.map((p) => `${p[0] * 100},${p[1] * 100}`).join(' ')
+        );
+      }
     }
 
     function sendMapping() {
@@ -516,6 +610,7 @@
       }
     });
     mapPad.addEventListener('pointercancel', () => { mapDrag = -1; });
+    window.addEventListener('resize', renderMapDots);
     renderMapDots();
 
     document.getElementById('btn-prev-surface').addEventListener('click', () => {
@@ -524,6 +619,12 @@
     });
     document.getElementById('btn-next-surface').addEventListener('click', () => {
       sendCommand('next-surface');
+      navigator.vibrate?.(12);
+    });
+    document.getElementById('btn-map-reset').addEventListener('click', () => {
+      mapPoints = [[0.03, 0.03], [0.97, 0.03], [0.97, 0.97], [0.03, 0.97]];
+      renderMapDots();
+      sendMapping();
       navigator.vibrate?.(12);
     });
 
