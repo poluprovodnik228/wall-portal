@@ -253,7 +253,7 @@ impl WallPortalApp {
         let mut portal_w = 1.6;
         let mut portal_h = 0.9;
         let show_virtual_frame = false;
-        let mut tracker_gain = 1.4;
+        let mut tracker_gain = 1.0_f32;
         let mut smoothing = 0.28;
         let mut bookmarks = default_bookmarks;
 
@@ -284,7 +284,12 @@ impl WallPortalApp {
                 portal_w = saved.portal_w;
                 portal_h = saved.portal_h;
                 let _ = saved.show_virtual_frame;
-                tracker_gain = saved.tracker_gain;
+                // 1.4 was the previous default; it amplified X/Y jitter. Migrate it.
+                tracker_gain = if (saved.tracker_gain - 1.4).abs() < 0.001 {
+                    1.0
+                } else {
+                    saved.tracker_gain
+                };
                 smoothing = saved.smoothing;
                 if !saved.bookmarks.is_empty() {
                     bookmarks = saved.bookmarks;

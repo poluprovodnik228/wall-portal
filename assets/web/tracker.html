@@ -590,6 +590,32 @@
     let camSmoothed = { x: 0, y: 0, z: 2.0 };
     let camOriginOffset = { x: 0, y: 0 };
     let lastRawCam = null;
+    // One Euro filter state per axis + jump gating (see camera loop below).
+    let camFilt = null;
+    let camPending = null;
+    let camPendingCount = 0;
+    let camLastMs = 0;
+
+    function oneEuroAxis(st, x, dt, minCutoff, beta) {
+      const alpha = (cutoff) => {
+        const tau = 1 / (2 * Math.PI * cutoff);
+        return 1 / (1 + tau / dt);
+      };
+      const dx = (x - st.v) / dt;
+      const ad = alpha(1.0);
+      st.d = ad * dx + (1 - ad) * st.d;
+      const cutoff = minCutoff + beta * Math.abs(st.d);
+      const a = alpha(cutoff);
+      st.v = a * x + (1 - a) * st.v;
+      return st.v;
+    }
+
+    function resetCamFilter() {
+      camFilt = null;
+      camPending = null;
+      camPendingCount = 0;
+      camLastMs = 0;
+    }
 
     // Reusable typed buffers for the marker detector. 640px keeps marker cells
     // readable with camera blur up to ~4 m instead of ~2.5 m at 360px.
@@ -822,7 +848,17 @@
             quad[(best.rot + 2) % 4],
             quad[(best.rot + 3) % 4],
           ];
-          detected.push({ id: best.id, corners: ordered });
+          // Subpixel-ish refinement: average border points within ~1.5px of each
+          // tip (integer extremes jitter by +-1px, which mostly shows up as Z noise).
+          const refined = ordered.map(([qx, qy]) => {
+            let sx = 0, sy = 0, n = 0;
+            for (const [bx, by] of borderPts) {
+              const dx = bx - qx, dy = by - qy;
+              if (dx * dx + dy * dy <= 2.5) { sx += bx; sy += by; n++; }
+            }
+            return n >= 2 ? [sx / n, sy / n] : [qx, qy];
+          });
+          detected.push({ id: best.id, corners: refined });
         }
       }
       return detected;
@@ -880,14 +916,32 @@
       const r3 = cross(r1, r2);
       const t = [h3[0] / lam, h3[1] / lam, h3[2] / lam];
 
+      // Mean reprojection error (px): project wall points back through (R, t).
+      let errSum = 0;
+      for (let i = 0; i < srcPts.length; i++) {
+        const X = srcPts[i][0], Y = srcPts[i][1];
+        const Xc = r1[0] * X + r2[0] * Y + t[0];
+        const Yc = r1[1] * X + r2[1] * Y + t[1];
+        const Zc = r1[2] * X + r2[2] * Y + t[2];
+        if (Math.abs(Zc) < 1e-6) return null;
+        const pu = cx + focal * (Xc / Zc);
+        const pv = cy + focal * (Yc / Zc);
+        const ou = cx + focal * dstPts[i][0];
+        const ov = cy + focal * dstPts[i][1];
+        errSum += Math.hypot(pu - ou, pv - ov);
+      }
+      const meanErr = errSum / srcPts.length;
+      if (meanErr > 3.5) return null;
+
       // Camera 3D position in wall coordinates: P_cam = -R^T * t
       const camX = -dot(r1, t);
       const camY = -dot(r2, t);
       const camZ = Math.max(0.35, Math.min(6.0, Math.abs(-dot(r3, t))));
-      return { x: camX, y: camY, z: camZ };
+      return { x: camX, y: camY, z: camZ, err: meanErr };
     }
 
     function stopCameraTracker() {
+      resetCamFilter();
       if (camRaf) { cancelAnimationFrame(camRaf); camRaf = 0; }
       if (camStream) {
         camStream.getTracks().forEach((t) => t.stop());
@@ -940,8 +994,14 @@
           pCtx.drawImage(camVideo, 0, 0, DET_W, dh);
           const frame = pCtx.getImageData(0, 0, DET_W, dh);
           const markers = detectMarkers(frame.data, DET_W, dh);
+          // Deduplicate by id (a false extra detection must not bend the pose).
+          const byId = new Map();
+          for (const m of markers) {
+            if (!byId.has(m.id)) byId.set(m.id, m);
+          }
+          const uniqMarkers = [...byId.values()];
 
-          markerBadge.textContent = `Меток: ${markers.length}/4`;
+          markerBadge.textContent = `Меток: ${uniqMarkers.length}/4`;
           for (const m of markers) {
             pCtx.strokeStyle = '#4cc38a';
             pCtx.lineWidth = 2;
@@ -955,18 +1015,54 @@
             pCtx.fillText(`#${m.id}`, m.corners[0][0] + 4, m.corners[0][1] + 14);
           }
 
-          const pose = solvePoseFromMarkers(markers, DET_W, dh);
+          // 1-2 markers give a very noisy pose (especially Z); hold the last one.
+          const pose = uniqMarkers.length >= 3 ? solvePoseFromMarkers(uniqMarkers, DET_W, dh) : null;
           if (pose) {
             lastRawCam = pose;
-            const tx = pose.x - camOriginOffset.x;
-            const ty = pose.y - camOriginOffset.y;
-            const tz = pose.z;
-            // Reject single-frame wild outliers (>0.9m) unless close
-            const dist = Math.hypot(tx - camSmoothed.x, ty - camSmoothed.y, tz - camSmoothed.z);
-            const alpha = dist > 0.9 ? 0.12 : 0.35;
-            camSmoothed.x += (tx - camSmoothed.x) * alpha;
-            camSmoothed.y += (ty - camSmoothed.y) * alpha;
-            camSmoothed.z += (tz - camSmoothed.z) * alpha;
+            const raw = {
+              x: pose.x - camOriginOffset.x,
+              y: pose.y - camOriginOffset.y,
+              z: pose.z,
+            };
+            const nowMs = performance.now();
+            const dt = camLastMs ? Math.min(0.1, Math.max(1 / 240, (nowMs - camLastMs) / 1000)) : 1 / 60;
+            camLastMs = nowMs;
+
+            if (!camFilt) {
+              camFilt = {
+                x: { v: raw.x, d: 0 },
+                y: { v: raw.y, d: 0 },
+                z: { v: raw.z, d: 0 },
+              };
+              camSmoothed = { ...raw };
+            } else {
+              const distPrev = Math.hypot(raw.x - camSmoothed.x, raw.y - camSmoothed.y, raw.z - camSmoothed.z);
+              if (distPrev > 0.35) {
+                // Possible jump/outlier: accept only if 3 consecutive poses agree
+                // within 0.15 m; until then hold the previous smoothed pose.
+                if (camPending && Math.hypot(raw.x - camPending.x, raw.y - camPending.y, raw.z - camPending.z) < 0.15) {
+                  camPendingCount++;
+                } else {
+                  camPending = { ...raw };
+                  camPendingCount = 1;
+                }
+                if (camPendingCount >= 3) {
+                  camFilt.x = { v: raw.x, d: 0 };
+                  camFilt.y = { v: raw.y, d: 0 };
+                  camFilt.z = { v: raw.z, d: 0 };
+                  camSmoothed = { ...raw };
+                  camPending = null;
+                  camPendingCount = 0;
+                }
+              } else {
+                camPending = null;
+                camPendingCount = 0;
+                // One Euro: X/Y responsive, Z smoothed harder (marker noise hits Z most).
+                camSmoothed.x = oneEuroAxis(camFilt.x, raw.x, dt, 1.0, 0.04);
+                camSmoothed.y = oneEuroAxis(camFilt.y, raw.y, dt, 1.0, 0.04);
+                camSmoothed.z = oneEuroAxis(camFilt.z, raw.z, dt, 0.55, 0.02);
+              }
+            }
             sendPose(camSmoothed.x, camSmoothed.y, camSmoothed.z, 'markers');
           }
         };
