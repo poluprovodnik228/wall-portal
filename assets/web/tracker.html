@@ -591,8 +591,9 @@
     let camOriginOffset = { x: 0, y: 0 };
     let lastRawCam = null;
 
-    // Reusable typed buffers for ~2ms detector on 360x270
-    const DET_W = 360;
+    // Reusable typed buffers for the marker detector. 640px keeps marker cells
+    // readable with camera blur up to ~4 m instead of ~2.5 m at 360px.
+    const DET_W = 640;
     let detH = 270;
     const offCanvas = document.createElement('canvas');
     const offCtx = offCanvas.getContext('2d', { willReadFrequently: true });
