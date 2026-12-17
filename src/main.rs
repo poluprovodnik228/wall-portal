@@ -1510,6 +1510,32 @@ impl WallPortalApp {
                                             layout_changed = true;
                                             self.tracker_info.set_portal_dims(self.render_state.portal_w, self.render_state.portal_h);
                                         }
+                                        if ui.button("В по области").clicked() {
+                                            // Physical aspect of the selected surface on the wall:
+                                            // (dx * projector_aspect) / dy in output pixels.
+                                            if let Some(s) = self.surfaces.get(self.render_state.selected_idx) {
+                                                if !s.points.is_empty() {
+                                                    let min_x = s.points.iter().map(|p| p.x).fold(f32::INFINITY, f32::min);
+                                                    let max_x = s.points.iter().map(|p| p.x).fold(f32::NEG_INFINITY, f32::max);
+                                                    let min_y = s.points.iter().map(|p| p.y).fold(f32::INFINITY, f32::min);
+                                                    let max_y = s.points.iter().map(|p| p.y).fold(f32::NEG_INFINITY, f32::max);
+                                                    let dx = (max_x - min_x).max(1e-4);
+                                                    let dy = (max_y - min_y).max(1e-4);
+                                                    let proj_aspect = (preview_rect.width()
+                                                        / preview_rect.height().max(1.0))
+                                                    .clamp(0.5, 4.0);
+                                                    let ratio = dx * proj_aspect / dy;
+                                                    self.render_state.portal_h =
+                                                        (self.render_state.portal_w / ratio.max(0.1))
+                                                            .clamp(0.3, 4.0);
+                                                    layout_changed = true;
+                                                    self.tracker_info.set_portal_dims(
+                                                        self.render_state.portal_w,
+                                                        self.render_state.portal_h,
+                                                    );
+                                                }
+                                            }
+                                        }
                                     });
                                     ui.label(
                                         egui::RichText::new("Пропорции Ш/В должны совпадать с пропорциями окна на стене")
