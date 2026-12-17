@@ -21,7 +21,12 @@ use tokio::sync::{broadcast, mpsc::UnboundedSender};
 
 #[derive(Clone, Debug)]
 pub enum TrackerEvent {
-    Pose { x: f32, y: f32, z: f32 },
+    Pose {
+        x: f32,
+        y: f32,
+        z: f32,
+        source: Option<String>,
+    },
     Command(String),
     Mapping(Vec<[f32; 2]>),
     TrackerCount(usize),
@@ -33,7 +38,13 @@ enum WsIncoming {
     #[serde(rename = "hello")]
     Hello { role: Option<String> },
     #[serde(rename = "pose")]
-    Pose { x: f32, y: f32, z: f32 },
+    Pose {
+        x: f32,
+        y: f32,
+        z: f32,
+        #[serde(default)]
+        source: Option<String>,
+    },
     #[serde(rename = "command")]
     Command { command: String },
     #[serde(rename = "mapping")]
@@ -332,8 +343,8 @@ async fn handle_ws(socket: WebSocket, state: Arc<ServerState>) {
                     let _ = state.tx.send(TrackerEvent::TrackerCount(c));
                 }
             }
-            WsIncoming::Pose { x, y, z } => {
-                let _ = state.tx.send(TrackerEvent::Pose { x, y, z });
+            WsIncoming::Pose { x, y, z, source } => {
+                let _ = state.tx.send(TrackerEvent::Pose { x, y, z, source });
             }
             WsIncoming::Command { command } => {
                 let _ = state.tx.send(TrackerEvent::Command(command));
