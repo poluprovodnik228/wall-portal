@@ -990,8 +990,8 @@ impl PortalRenderer {
     }
 
     pub fn resize_render_target(&mut self, width: u32, height: u32) {
-        let w = width.clamp(480, 1280);
-        let h = height.clamp(270, 720);
+        let w = width.clamp(480, 1920);
+        let h = height.clamp(270, 1080);
         if w == self.rt_width && h == self.rt_height {
             return;
         }
