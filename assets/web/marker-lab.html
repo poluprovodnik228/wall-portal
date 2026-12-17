@@ -1,0 +1,1443 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>Wall Portal — Лаборатория меток</title>
+<style>
+  :root {
+    --bg-stage: #000000;
+    --bg-page: #141415;
+    --bg-sidebar: #0f0f10;
+    --bg-card: #19191b;
+    --bg-raised: #232325;
+    --hairline: rgba(237, 237, 237, 0.08);
+    --hairline-strong: rgba(237, 237, 237, 0.16);
+    --text-primary: #ededed;
+    --text-secondary: #a1a1a6;
+    --text-muted: #85858b;
+    --accent: #e5a040;
+    --positive: #4cc38a;
+    --negative: #e5484d;
+    --ease: cubic-bezier(0.22, 1, 0.36, 1);
+    --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    --font-mono: "JetBrains Mono", ui-monospace, Menlo, monospace;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+
+  html, body {
+    background: var(--bg-page);
+    color: var(--text-primary);
+    font-family: var(--font-sans);
+    font-size: 14px;
+    line-height: 20px;
+    font-variant-numeric: tabular-nums;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  body { min-height: 100vh; }
+
+  .wrap {
+    max-width: 1180px;
+    margin: 0 auto;
+    padding: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .hdr {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+
+  h1 { font-size: 16px; line-height: 20px; font-weight: 500; }
+  h2 {
+    font-size: 11px;
+    line-height: 16px;
+    font-weight: 600;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--text-muted);
+  }
+  .sub { font-size: 12px; color: var(--text-muted); }
+
+  .chip {
+    height: 28px;
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 0 12px;
+    border-radius: 8px;
+    background: var(--bg-card);
+    border: 1px solid var(--hairline);
+    font-size: 12px;
+    color: var(--text-secondary);
+    font-family: var(--font-mono);
+    white-space: nowrap;
+  }
+  .chip .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--accent); }
+
+  .layout {
+    display: grid;
+    grid-template-columns: 340px minmax(0, 1fr);
+    gap: 12px;
+    align-items: start;
+  }
+  @media (max-width: 920px) { .layout { grid-template-columns: 1fr; } }
+
+  .card {
+    background: var(--bg-card);
+    border: 1px solid var(--hairline);
+    border-radius: 12px;
+    padding: 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+
+  .ctrl-group { display: flex; flex-direction: column; gap: 8px; }
+
+  .field {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    font-size: 13px;
+    color: var(--text-secondary);
+  }
+  .field-row { display: flex; justify-content: space-between; align-items: center; }
+  .mono-val { font-family: var(--font-mono); color: var(--text-primary); font-size: 12px; }
+
+  input[type="range"] { width: 100%; accent-color: var(--accent); cursor: pointer; }
+  input[type="number"] {
+    width: 64px;
+    background: var(--bg-raised);
+    color: var(--text-primary);
+    border: 1px solid var(--hairline);
+    border-radius: 6px;
+    padding: 4px 8px;
+    font-family: var(--font-mono);
+    font-size: 12px;
+  }
+
+  .check {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 13px;
+    color: var(--text-secondary);
+    cursor: pointer;
+  }
+  .check input { accent-color: var(--accent); width: 15px; height: 15px; cursor: pointer; }
+  .check .tag {
+    margin-left: auto;
+    font-family: var(--font-mono);
+    font-size: 10px;
+    color: var(--text-muted);
+  }
+
+  .btn {
+    border: 1px solid var(--hairline);
+    background: var(--bg-raised);
+    color: var(--text-primary);
+    font-family: inherit;
+    font-weight: 500;
+    border-radius: 8px;
+    cursor: pointer;
+    height: 38px;
+    padding: 0 14px;
+    font-size: 13px;
+    transition: background-color 140ms var(--ease), border-color 140ms var(--ease), transform 120ms var(--ease);
+  }
+  .btn:hover:not(:disabled) { background: #2c2c2f; border-color: var(--hairline-strong); }
+  .btn:active:not(:disabled) { transform: scale(0.98); }
+  .btn.primary { background: var(--accent); color: var(--bg-sidebar); border-color: transparent; font-weight: 600; }
+  .btn.primary:hover:not(:disabled) { background: #f0b45a; }
+  .btn:disabled { opacity: 0.4; cursor: not-allowed; }
+
+  .stage { gap: 10px; }
+  .stage-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .stage-head .mono { font-family: var(--font-mono); font-size: 11px; color: var(--text-secondary); }
+
+  #preview {
+    width: 100%;
+    aspect-ratio: 4 / 3;
+    background: var(--bg-stage);
+    border: 1px solid var(--hairline);
+    border-radius: 8px;
+    image-rendering: pixelated;
+    display: block;
+  }
+
+  .legend { display: flex; gap: 16px; flex-wrap: wrap; font-size: 11px; color: var(--text-muted); }
+  .legend i { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 5px; vertical-align: -1px; }
+  .legend .truth i { background: var(--accent); }
+  .legend .det i { background: var(--positive); }
+
+  .results { gap: 10px; }
+  .results-head { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+  .hint { font-size: 12px; line-height: 16px; color: var(--text-muted); }
+
+  .progress {
+    height: 4px;
+    border-radius: 2px;
+    background: var(--bg-raised);
+    overflow: hidden;
+  }
+  #progress-bar { height: 100%; width: 0%; background: var(--accent); transition: width 80ms linear; }
+
+  table { border-collapse: collapse; width: 100%; font-family: var(--font-mono); font-size: 11px; }
+  th, td { padding: 3px 7px; border-bottom: 1px solid var(--hairline); text-align: right; white-space: nowrap; }
+  th { color: var(--text-muted); font-weight: 500; }
+  td.l, th.l { text-align: left; }
+  td.ok { color: var(--positive); }
+  td.mid { color: var(--accent); }
+  td.bad { color: var(--negative); }
+
+  table.sum { font-size: 12px; }
+  table.sum td.l { color: var(--text-primary); font-family: var(--font-sans); }
+
+  details { border: 1px solid var(--hairline); border-radius: 8px; background: var(--bg-sidebar); overflow: hidden; }
+  details + details { margin-top: 8px; }
+  summary {
+    padding: 8px 10px;
+    cursor: pointer;
+    font-size: 12px;
+    color: var(--text-primary);
+    display: flex;
+    justify-content: space-between;
+    gap: 10px;
+    align-items: baseline;
+  }
+  summary .sum-meta { color: var(--text-muted); font-family: var(--font-mono); font-size: 11px; }
+  details > table { padding: 0 4px 6px; }
+  details table th, details table td { padding: 2px 6px; }
+
+  .grid-scroll { overflow-x: auto; }
+
+  .best {
+    padding: 10px 12px;
+    border-radius: 8px;
+    border: 1px solid rgba(229, 160, 64, 0.35);
+    background: rgba(229, 160, 64, 0.08);
+    font-size: 13px;
+    line-height: 18px;
+  }
+  .best b { color: var(--accent); }
+
+  .note { font-size: 12px; line-height: 17px; color: var(--text-muted); }
+  .note code { font-family: var(--font-mono); color: var(--text-secondary); font-size: 11px; }
+
+  .hidden { display: none !important; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header class="hdr">
+    <div>
+      <h1>Лаборатория детекции меток</h1>
+      <span class="sub">Wall Portal · marker-lab · синтетический стенд (без сервера)</span>
+    </div>
+    <span class="chip"><span class="dot"></span><span id="geom-chip">1.6 × 0.9 м · 4 метки</span></span>
+  </header>
+
+  <div class="layout">
+    <section class="card">
+      <div class="ctrl-group" id="ctrl-camera"></div>
+      <div class="ctrl-group" id="ctrl-scene"></div>
+      <div class="ctrl-group" id="ctrl-exp"></div>
+      <div class="ctrl-group">
+        <h2>Серия</h2>
+        <div class="field-row" style="font-size:13px;color:var(--text-secondary)">
+          <span>Повторов на точку (N)</span>
+          <input type="number" id="samples" min="1" max="10" step="1" value="5" />
+        </div>
+        <button id="btn-sweep" class="btn primary">Прогнать серию</button>
+        <div class="hint">8 дистанций × 3 размытия × 3 фона × N кадров</div>
+      </div>
+    </section>
+
+    <section class="card stage">
+      <div class="stage-head">
+        <h2>Кадр</h2>
+        <span class="mono" id="preview-readout">…</span>
+      </div>
+      <canvas id="preview" width="640" height="480"></canvas>
+      <div class="legend">
+        <span class="truth"><i></i>истинные проекции углов</span>
+        <span class="det"><i></i>найденные детектором</span>
+      </div>
+      <p class="note">
+        Синтетическая сцена: стена с 4 метками по геометрии <code>getMarkerWallCorners</code>
+        (коды <code>0x103f 0x11c7 0x11f8 0x164b</code>), перспективная камера, box-размытие, шум.
+        Детектор и константы скопированы из <code>assets/web/tracker.html</code>.
+      </p>
+    </section>
+  </div>
+
+  <section class="card results">
+    <div class="results-head">
+      <h2>Результаты серии</h2>
+      <span class="hint" id="sweep-status">серия не запускалась</span>
+    </div>
+    <div class="progress"><div id="progress-bar"></div></div>
+    <div id="best"></div>
+    <div id="summary"></div>
+    <div id="tables"></div>
+  </section>
+</div>
+
+<script>
+'use strict';
+
+// ============================================================================
+// CORE — pure JS, no DOM. Runs in the browser and in node (for verification).
+// ============================================================================
+
+// ---------------------------------------------------------------------------
+// Shared marker constants and geometry.
+// Copied verbatim from assets/web/tracker.html, which is kept in sync with
+// src/shaders.wgsl / src/renderer.rs / src/tracker_server.rs (/markers).
+// ---------------------------------------------------------------------------
+const MARKER_CODES = [0x103f, 0x11c7, 0x11f8, 0x164b];
+
+function rotPattern90(pat) {
+  let out = 0;
+  for (let r = 0; r < 4; r++) {
+    for (let c = 0; c < 4; c++) {
+      const bit = (pat >> (15 - ((3 - c) * 4 + r))) & 1;
+      out = (out << 1) | bit;
+    }
+  }
+  return out;
+}
+
+function popcount16(x) {
+  let n = 0;
+  while (x) { x &= x - 1; n++; }
+  return n;
+}
+
+const CODE_TABLE = [];
+for (let id = 0; id < 4; id++) {
+  let pat = MARKER_CODES[id];
+  for (let rot = 0; rot < 4; rot++) {
+    CODE_TABLE.push({ id, rot, pat });
+    pat = rotPattern90(pat);
+  }
+}
+
+// Wall marker corner coordinates (black 6x6 frame inside portal W x H).
+// Verbatim copy of tracker.html / renderer.rs (mw = 0.13, mh = min(0.13*aspect, 0.36),
+// pu = 0.015, pv = min(0.015*aspect, 0.045)).
+function getMarkerWallCorners(id, W, H) {
+  const aspect = Math.max(0.5, Math.min(2.5, W / Math.max(0.2, H)));
+  const pu = 0.015;
+  const pv = Math.min(0.015 * aspect, 0.045);
+  const mw = 0.13;
+  const mh = Math.min(0.13 * aspect, 0.36);
+  const bu = pu + mw * 0.125;
+  const bv = pv + mh * 0.125;
+  const bw = mw * 0.75;
+  const bh = mh * 0.75;
+
+  let u0, v0;
+  if (id === 0) { u0 = bu; v0 = bv; }
+  else if (id === 1) { u0 = 1 - bu - bw; v0 = bv; }
+  else if (id === 2) { u0 = 1 - bu - bw; v0 = 1 - bv - bh; }
+  else { u0 = bu; v0 = 1 - bv - bh; }
+
+  const toXY = (u, v) => [(u - 0.5) * W, (0.5 - v) * H];
+  return [
+    toXY(u0, v0),
+    toXY(u0 + bw, v0),
+    toXY(u0 + bw, v0 + bh),
+    toXY(u0, v0 + bh),
+  ];
+}
+
+// Per-marker layout in wall coordinates: black frame corners plus the white
+// quiet-zone box around it (1/8 of the marker box on each side, like the 8x8
+// fiducial in fs_mapper: ring 0/7 = white, ring 1/6 = black border, inner 4x4 = code).
+function markerLayout(W, H) {
+  const out = [];
+  for (let id = 0; id < 4; id++) {
+    const c = getMarkerWallCorners(id, W, H);
+    const x0 = c[0][0], x1 = c[1][0];
+    const yTop = c[0][1], yBot = c[2][1];
+    const mw = (x1 - x0) / 0.75; // black frame = 6/8 of the marker box
+    const mh = (yTop - yBot) / 0.75;
+    const mx = mw / 8, my = mh / 8;
+    out.push({
+      id,
+      code: MARKER_CODES[id],
+      frame: c, // [TL, TR, BR, BL] in wall coords (y up)
+      wx0: x0 - mx, wx1: x1 + mx,
+      wy0: yBot - my, wy1: yTop + my,
+    });
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// Camera and projection. Wall plane is z = 0; viewer at z > 0 looks toward -z.
+// Camera: position C, world->camera rotation R = Rx(pitch) * Ry(yaw).
+// Camera looks along -Z_cam; image coords u right, v down.
+// ---------------------------------------------------------------------------
+function focalPx(fovDeg, w) {
+  return (w * 0.5) / Math.tan((fovDeg * Math.PI) / 360);
+}
+
+function makeCamera(o) {
+  const x = o.x || 0, y = o.y || 0, z = o.z || 2;
+  const yaw = ((o.yawDeg || 0) * Math.PI) / 180;
+  const pitch = ((o.pitchDeg || 0) * Math.PI) / 180;
+  const cy = Math.cos(yaw), sy = Math.sin(yaw);
+  const cp = Math.cos(pitch), sp = Math.sin(pitch);
+  // R = Rx(pitch) * Ry(yaw)
+  const R = [
+    [cy, 0, sy],
+    [sp * sy, cp, -sp * cy],
+    [-cp * sy, sp, cp * cy],
+  ];
+  return { C: [x, y, z], R };
+}
+
+function mulMV(R, v) {
+  return [
+    R[0][0] * v[0] + R[0][1] * v[1] + R[0][2] * v[2],
+    R[1][0] * v[0] + R[1][1] * v[1] + R[1][2] * v[2],
+    R[2][0] * v[0] + R[2][1] * v[1] + R[2][2] * v[2],
+  ];
+}
+
+function mulMTV(R, v) { // R^T * v
+  return [
+    R[0][0] * v[0] + R[1][0] * v[1] + R[2][0] * v[2],
+    R[0][1] * v[0] + R[1][1] * v[1] + R[2][1] * v[2],
+    R[0][2] * v[0] + R[1][2] * v[1] + R[2][2] * v[2],
+  ];
+}
+
+// Project a wall point (X, Y, 0) to image pixels. Returns null behind camera.
+function projectPoint(cam, fovDeg, w, h, P) {
+  const q = mulMV(cam.R, [P[0] - cam.C[0], P[1] - cam.C[1], P[2] - cam.C[2]]);
+  const d = -q[2];
+  if (d < 1e-4) return null;
+  const f = focalPx(fovDeg, w);
+  return [w * 0.5 + (f * q[0]) / d, h * 0.5 - (f * q[1]) / d];
+}
+
+// Pixel -> wall point (X, Y) by intersecting the camera ray with z = 0.
+function wallPointFromPixel(cam, fovDeg, w, h, u, v) {
+  const f = focalPx(fovDeg, w);
+  const dCam = [(u - w * 0.5) / f, -(v - h * 0.5) / f, -1];
+  const d = mulMTV(cam.R, dCam);
+  if (Math.abs(d[2]) < 1e-6) return null;
+  const t = -cam.C[2] / d[2];
+  if (t <= 0) return null;
+  return [cam.C[0] + t * d[0], cam.C[1] + t * d[1]];
+}
+
+// The pixel -> wall mapping is a homography (wall is a plane, pinhole camera).
+// Precompute it once per frame: X = (A.u + A.v + ...) / (D.u + D.v + ...).
+function wallHomography(cam, fovDeg, w, h) {
+  const f = focalPx(fovDeg, w);
+  const a = mulMTV(cam.R, [1 / f, 0, 0]);
+  const b = mulMTV(cam.R, [0, -1 / f, 0]);
+  const c = mulMTV(cam.R, [(-w * 0.5) / f, (h * 0.5) / f, -1]);
+  const C = cam.C;
+  const col = (v, k) => C[k] * v[2] - C[2] * v[k];
+  return {
+    A: [col(a, 0), col(b, 0), col(c, 0)],
+    B: [col(a, 1), col(b, 1), col(c, 1)],
+    D: [a[2], b[2], c[2]],
+  };
+}
+
+function wallFromHom(hom, u, v) {
+  const den = hom.D[0] * u + hom.D[1] * v + hom.D[2];
+  if (Math.abs(den) < 1e-9) return null;
+  return [
+    (hom.A[0] * u + hom.A[1] * v + hom.A[2]) / den,
+    (hom.B[0] * u + hom.B[1] * v + hom.B[2]) / den,
+  ];
+}
+
+// ---------------------------------------------------------------------------
+// Synthetic frame renderer: wall with 4 fiducials -> grayscale image.
+// ---------------------------------------------------------------------------
+const MARK_WHITE = 235;
+const MARK_BLACK = 12;
+const SS2 = [[0.25, 0.25], [0.75, 0.25], [0.25, 0.75], [0.75, 0.75]];
+
+// Mirrors eval_fiducial_4x4 from src/shaders.wgsl (8x8 cells over the marker box).
+function markerValueAt(m, X, Y, invert) {
+  const gx = ((X - m.wx0) / (m.wx1 - m.wx0)) * 8;
+  const gy = ((m.wy1 - Y) / (m.wy1 - m.wy0)) * 8;
+  const cx = Math.min(7, Math.max(0, Math.floor(gx)));
+  const cy = Math.min(7, Math.max(0, Math.floor(gy)));
+  let val;
+  if (cx === 0 || cx === 7 || cy === 0 || cy === 7) val = 1;        // white quiet zone
+  else if (cx === 1 || cx === 6 || cy === 1 || cy === 6) val = 0;   // black border
+  else val = (m.code >> (15 - ((cy - 2) * 4 + (cx - 2)))) & 1;      // 4x4 code
+  if (invert) val = 1 - val;
+  return val ? MARK_WHITE : MARK_BLACK;
+}
+
+function mulberry32(a) {
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+// Precomputed Gaussian noise table (Box-Muller), indexed by a coprime stride.
+const NOISE_LUT = (() => {
+  const n = 16384;
+  const arr = new Float32Array(n);
+  const rnd = mulberry32(0x9e3779b9);
+  for (let i = 0; i < n; i += 2) {
+    const u1 = Math.max(1e-9, rnd());
+    const u2 = rnd();
+    const r = Math.sqrt(-2 * Math.log(u1));
+    arr[i] = r * Math.cos(2 * Math.PI * u2);
+    arr[i + 1] = r * Math.sin(2 * Math.PI * u2);
+  }
+  return arr;
+})();
+
+function boxBlurGray(src, w, h, r) {
+  if (r <= 0) return src;
+  const win = 2 * r + 1;
+  const tmp = new Float32Array(w * h);
+  const out = new Float32Array(w * h);
+  for (let y = 0; y < h; y++) {
+    const off = y * w;
+    let sum = 0;
+    for (let k = -r; k <= r; k++) sum += src[off + Math.min(w - 1, Math.max(0, k))];
+    for (let x = 0; x < w; x++) {
+      tmp[off + x] = sum / win;
+      sum += src[off + Math.min(w - 1, x + r + 1)] - src[off + Math.max(0, x - r)];
+    }
+  }
+  for (let x = 0; x < w; x++) {
+    let sum = 0;
+    for (let k = -r; k <= r; k++) sum += tmp[Math.min(h - 1, Math.max(0, k)) * w + x];
+    for (let y = 0; y < h; y++) {
+      out[y * w + x] = sum / win;
+      sum += tmp[Math.min(h - 1, y + r + 1) * w + x] - tmp[Math.max(0, y - r) * w + x];
+    }
+  }
+  return out;
+}
+
+function addNoise(src, w, h, sigma, seed) {
+  const out = new Uint8Array(w * h);
+  if (sigma <= 0) {
+    for (let i = 0; i < src.length; i++) out[i] = Math.max(0, Math.min(255, Math.round(src[i])));
+    return out;
+  }
+  let idx = ((seed * 2654435761) >>> 0) & 16383;
+  const step = 7919; // coprime with 16384
+  for (let i = 0; i < src.length; i++) {
+    idx = (idx + step) & 16383;
+    const v = src[i] + NOISE_LUT[idx] * sigma;
+    out[i] = v < 0 ? 0 : v > 255 ? 255 : Math.round(v);
+  }
+  return out;
+}
+
+function invertGray(src) {
+  const out = new Uint8Array(src.length);
+  for (let i = 0; i < src.length; i++) out[i] = 255 - src[i];
+  return out;
+}
+
+// Render one frame.
+// params: { cam, fovDeg, w, h, portalW, portalH, blur, noise, bg, invert, seed }
+// returns { gray: Uint8Array, w, h, truth: { id: [[u,v] x4] | nulls }, layout }
+function renderFrame(p) {
+  const w = p.w, h = p.h;
+  const W = p.portalW != null ? p.portalW : 1.6;
+  const H = p.portalH != null ? p.portalH : 0.9;
+  const layout = markerLayout(W, H);
+  const fov = p.fovDeg;
+  const cam = p.cam;
+  const bgv = Math.max(0, Math.min(1, p.bg != null ? p.bg : 0.35)) * 255;
+
+  const img = new Float32Array(w * h);
+  img.fill(bgv);
+  const hom = wallHomography(cam, fov, w, h);
+
+  // Project each marker and rasterize only its own bounding box (the boxes are
+  // small and far apart, so this is much cheaper than the union bbox).
+  const truth = {};
+  for (const m of layout) {
+    truth[m.id] = m.frame.map(([X, Y]) => projectPoint(cam, fov, w, h, [X, Y, 0]));
+    const boxPts = [
+      [m.wx0, m.wy0], [m.wx1, m.wy0], [m.wx1, m.wy1], [m.wx0, m.wy1],
+    ].map(([X, Y]) => projectPoint(cam, fov, w, h, [X, Y, 0]));
+    if (boxPts.some((q) => !q)) continue;
+
+    let minU = Infinity, maxU = -Infinity, minV = Infinity, maxV = -Infinity;
+    for (const q of boxPts) {
+      if (q[0] < minU) minU = q[0];
+      if (q[0] > maxU) maxU = q[0];
+      if (q[1] < minV) minV = q[1];
+      if (q[1] > maxV) maxV = q[1];
+    }
+    const x0 = Math.max(0, Math.floor(minU) - 1);
+    const x1 = Math.min(w - 1, Math.ceil(maxU) + 1);
+    const y0 = Math.max(0, Math.floor(minV) - 1);
+    const y1 = Math.min(h - 1, Math.ceil(maxV) + 1);
+
+    for (let v = y0; v <= y1; v++) {
+      for (let u = x0; u <= x1; u++) {
+        let acc = 0;
+        for (let s = 0; s < 4; s++) {
+          const P = wallFromHom(hom, u + SS2[s][0], v + SS2[s][1]);
+          if (!P || P[0] < m.wx0 || P[0] > m.wx1 || P[1] < m.wy0 || P[1] > m.wy1) {
+            acc += bgv;
+            continue;
+          }
+          acc += markerValueAt(m, P[0], P[1], !!p.invert);
+        }
+        img[v * w + u] = acc / 4;
+      }
+    }
+  }
+
+  const blurred = boxBlurGray(img, w, h, p.blur | 0);
+  const gray = addNoise(blurred, w, h, p.noise || 0, p.seed || 1);
+  return { gray, w, h, truth, layout };
+}
+
+// ---------------------------------------------------------------------------
+// Marker detector. Copy of detectMarkers() from assets/web/tracker.html,
+// parameterized: offset (threshold bias), rad (local-mean window), minArea,
+// refine (subpixel corner averaging). Input is already grayscale.
+// ---------------------------------------------------------------------------
+const DET_CACHE = new Map();
+
+function detBuffers(w, h) {
+  const key = w + 'x' + h;
+  let b = DET_CACHE.get(key);
+  if (!b) {
+    b = {
+      integ: new Int32Array((w + 1) * (h + 1)),
+      bin: new Uint8Array(w * h),
+      vis: new Uint8Array(w * h),
+      queue: new Int32Array(w * h),
+    };
+    DET_CACHE.set(key, b);
+  }
+  return b;
+}
+
+function detectMarkersEx(gray, w, h, opts) {
+  const o = opts || {};
+  const offset = o.offset != null ? o.offset : -10;
+  const rad = o.rad != null ? o.rad : 11;
+  const minArea = o.minArea != null ? o.minArea : 45;
+  const refine = o.refine !== false;
+  const buf = detBuffers(w, h);
+  const integ = buf.integ, bin = buf.bin, vis = buf.vis, queue = buf.queue;
+
+  // 1. Integral image
+  const iw = w + 1;
+  for (let y = 0; y < h; y++) {
+    let rowSum = 0;
+    const yOff = y * w;
+    const iyOff = (y + 1) * iw;
+    const iyPrev = y * iw;
+    for (let x = 0; x < w; x++) {
+      rowSum += gray[yOff + x];
+      integ[iyOff + x + 1] = integ[iyPrev + x + 1] + rowSum;
+    }
+  }
+
+  // 2. Adaptive threshold (local mean)
+  for (let y = 0; y < h; y++) {
+    const y0 = Math.max(0, y - rad);
+    const y1 = Math.min(h - 1, y + rad);
+    const yOff = y * w;
+    for (let x = 0; x < w; x++) {
+      const x0 = Math.max(0, x - rad);
+      const x1 = Math.min(w - 1, x + rad);
+      const area = (x1 - x0 + 1) * (y1 - y0 + 1);
+      const sum = integ[(y1 + 1) * iw + (x1 + 1)]
+                - integ[y0 * iw + (x1 + 1)]
+                - integ[(y1 + 1) * iw + x0]
+                + integ[y0 * iw + x0];
+      const mean = sum / area;
+      bin[yOff + x] = gray[yOff + x] < mean + offset ? 1 : 0;
+    }
+  }
+
+  // 3. Dark connected components
+  vis.fill(0);
+  const detected = [];
+  const maxArea = (w * h) * 0.25;
+
+  for (let sy = 2; sy < h - 2; sy++) {
+    for (let sx = 2; sx < w - 2; sx++) {
+      const start = sy * w + sx;
+      if (bin[start] === 0 || vis[start]) continue;
+
+      let head = 0, tail = 0;
+      queue[tail++] = start;
+      vis[start] = 1;
+      let minX = sx, maxX = sx, minY = sy, maxY = sy;
+      let sumX = 0, sumY = 0;
+      const borderPts = [];
+
+      while (head < tail) {
+        const p = queue[head++];
+        const px = p % w;
+        const py = (p / w) | 0;
+        sumX += px;
+        sumY += py;
+        if (px < minX) minX = px;
+        if (px > maxX) maxX = px;
+        if (py < minY) minY = py;
+        if (py > maxY) maxY = py;
+
+        let isEdge = false;
+        const nb = [p - 1, p + 1, p - w, p + w];
+        for (let k = 0; k < 4; k++) {
+          const np = nb[k];
+          if (np < 0 || np >= w * h) { isEdge = true; continue; }
+          if (bin[np] === 0) {
+            isEdge = true;
+          } else if (!vis[np]) {
+            vis[np] = 1;
+            queue[tail++] = np;
+          }
+        }
+        if (isEdge) borderPts.push([px, py]);
+      }
+
+      if (tail < minArea || tail > maxArea || borderPts.length < 14) continue;
+      const bw = maxX - minX + 1;
+      const bh = maxY - minY + 1;
+      if (bw < 9 || bh < 9 || bw > bh * 3.5 || bh > bw * 3.5) continue;
+
+      // 4. Extreme quad corners
+      const cx = sumX / tail;
+      const cy = sumY / tail;
+      let pA = borderPts[0], maxD2 = -1;
+      for (let i = 0; i < borderPts.length; i++) {
+        const dx = borderPts[i][0] - cx, dy = borderPts[i][1] - cy;
+        const d2 = dx * dx + dy * dy;
+        if (d2 > maxD2) { maxD2 = d2; pA = borderPts[i]; }
+      }
+      let pC = pA, maxAC2 = -1;
+      for (let i = 0; i < borderPts.length; i++) {
+        const dx = borderPts[i][0] - pA[0], dy = borderPts[i][1] - pA[1];
+        const d2 = dx * dx + dy * dy;
+        if (d2 > maxAC2) { maxAC2 = d2; pC = borderPts[i]; }
+      }
+      const vx = pC[0] - pA[0], vy = pC[1] - pA[1];
+      let pB = pA, maxPos = -1, pD = pA, maxNeg = 1;
+      for (let i = 0; i < borderPts.length; i++) {
+        const cross = vx * (borderPts[i][1] - pA[1]) - vy * (borderPts[i][0] - pA[0]);
+        if (cross > maxPos) { maxPos = cross; pB = borderPts[i]; }
+        if (cross < maxNeg) { maxNeg = cross; pD = borderPts[i]; }
+      }
+      if (maxPos < 16 || -maxNeg < 16) continue;
+
+      let quad = [pA, pB, pC, pD];
+      const cr = (quad[1][0] - quad[0][0]) * (quad[2][1] - quad[0][1])
+               - (quad[1][1] - quad[0][1]) * (quad[2][0] - quad[0][0]);
+      if (cr < 0) quad = [pA, pD, pC, pB];
+
+      // 5. Warp 6x6 grid and sample
+      const Hq = solve4PtHomography([[0, 0], [6, 0], [6, 6], [0, 6]], quad);
+      if (!Hq) continue;
+
+      const sampleCell = (gx, gy) => {
+        const denom = Hq[6] * gx + Hq[7] * gy + 1;
+        const ix = Math.round((Hq[0] * gx + Hq[1] * gy + Hq[2]) / denom);
+        const iy = Math.round((Hq[3] * gx + Hq[4] * gy + Hq[5]) / denom);
+        if (ix < 0 || ix >= w || iy < 0 || iy >= h) return -1;
+        return gray[iy * w + ix];
+      };
+
+      let borderSum = 0, borderCnt = 0;
+      let minCell = 255, maxCell = 0;
+      const cells = new Array(36).fill(0);
+      let oob = false;
+      for (let r = 0; r < 6 && !oob; r++) {
+        for (let c = 0; c < 6; c++) {
+          const v = sampleCell(c + 0.5, r + 0.5);
+          if (v < 0) { oob = true; break; }
+          cells[r * 6 + c] = v;
+          if (v < minCell) minCell = v;
+          if (v > maxCell) maxCell = v;
+          if (r === 0 || r === 5 || c === 0 || c === 5) { borderSum += v; borderCnt++; }
+        }
+      }
+      if (oob || maxCell - minCell < 28) continue;
+
+      const innerVals = [];
+      for (let r = 1; r <= 4; r++) {
+        for (let c = 1; c <= 4; c++) innerVals.push(cells[r * 6 + c]);
+      }
+      innerVals.sort((a, b) => b - a);
+      const brightMean = (innerVals[0] + innerVals[1] + innerVals[2] + innerVals[3]) * 0.25;
+      const bMean = borderSum / borderCnt;
+      if (brightMean - bMean < 22) continue;
+      const mid = (bMean + brightMean) * 0.5;
+
+      let borderDark = 0;
+      for (let r = 0; r < 6; r++) {
+        for (let c = 0; c < 6; c++) {
+          if (r === 0 || r === 5 || c === 0 || c === 5) {
+            if (cells[r * 6 + c] < mid) borderDark++;
+          }
+        }
+      }
+      if (borderDark < 16) continue;
+
+      // Quiet zone outside the border must be brighter than the border.
+      let quietBright = 0;
+      const qPts = [[3, -0.5], [6.5, 3], [3, 6.5], [-0.5, 3]];
+      for (const [qx, qy] of qPts) {
+        const qv = sampleCell(qx, qy);
+        if (qv > bMean + 12) quietBright++;
+      }
+      if (quietBright < 2) continue;
+
+      // 6. Pattern + Hamming match
+      let bits = 0;
+      for (let r = 0; r < 4; r++) {
+        for (let c = 0; c < 4; c++) {
+          const bit = cells[(r + 1) * 6 + (c + 1)] >= mid ? 1 : 0;
+          bits = (bits << 1) | bit;
+        }
+      }
+
+      let best = null, bestErr = 3;
+      for (const entry of CODE_TABLE) {
+        const err = popcount16(bits ^ entry.pat);
+        if (err < bestErr) { bestErr = err; best = entry; }
+      }
+      if (!best) continue;
+
+      const ordered = [
+        quad[best.rot % 4],
+        quad[(best.rot + 1) % 4],
+        quad[(best.rot + 2) % 4],
+        quad[(best.rot + 3) % 4],
+      ];
+      // Subpixel-ish refinement: average border points within ~1.5px of each tip.
+      const refined = refine
+        ? ordered.map(([qx, qy]) => {
+            let sx = 0, sy = 0, n = 0;
+            for (const [bx, by] of borderPts) {
+              const dx = bx - qx, dy = by - qy;
+              if (dx * dx + dy * dy <= 2.5) { sx += bx; sy += by; n++; }
+            }
+            return n >= 2 ? [sx / n, sy / n] : [qx, qy];
+          })
+        : ordered;
+      detected.push({ id: best.id, corners: refined });
+    }
+  }
+  return detected;
+}
+
+// 8x8 linear system via Gaussian elimination (used by the homography solvers).
+function solveLinear8(A, b) {
+  const M = A.map((row, i) => [...row, b[i]]);
+  for (let col = 0; col < 8; col++) {
+    let pivot = col;
+    let maxV = Math.abs(M[col][col]);
+    for (let r = col + 1; r < 8; r++) {
+      const v = Math.abs(M[r][col]);
+      if (v > maxV) { maxV = v; pivot = r; }
+    }
+    if (maxV < 1e-10) return null;
+    if (pivot !== col) { const tmp = M[col]; M[col] = M[pivot]; M[pivot] = tmp; }
+    const inv = 1 / M[col][col];
+    for (let c = col; c < 9; c++) M[col][c] *= inv;
+    for (let r = 0; r < 8; r++) {
+      if (r === col) continue;
+      const f = M[r][col];
+      for (let c = col; c < 9; c++) M[r][c] -= f * M[col][c];
+    }
+  }
+  return M.map((r) => r[8]);
+}
+
+function solve4PtHomography(src, dst) {
+  const A = [];
+  const b = [];
+  for (let i = 0; i < 4; i++) {
+    const x = src[i][0], y = src[i][1];
+    const u = dst[i][0], v = dst[i][1];
+    A.push([x, y, 1, 0, 0, 0, -u * x, -u * y]);
+    b.push(u);
+    A.push([0, 0, 0, x, y, 1, -v * x, -v * y]);
+    b.push(v);
+  }
+  return solveLinear8(A, b);
+}
+
+// ---------------------------------------------------------------------------
+// Pre-processing variants and experiment configurations.
+// ---------------------------------------------------------------------------
+function dedupeById(markers) {
+  const byId = new Map();
+  for (const m of markers) if (!byId.has(m.id)) byId.set(m.id, m);
+  return [...byId.values()];
+}
+
+// Local contrast normalization over a large window (integral image).
+// g' = clamp(128 + (g - mean) * gain)
+function normalizeLocal(gray, w, h, rad, gain) {
+  const iw = w + 1;
+  const integ = new Int32Array((w + 1) * (h + 1));
+  for (let y = 0; y < h; y++) {
+    let rowSum = 0;
+    const yOff = y * w;
+    const iyOff = (y + 1) * iw;
+    const iyPrev = y * iw;
+    for (let x = 0; x < w; x++) {
+      rowSum += gray[yOff + x];
+      integ[iyOff + x + 1] = integ[iyPrev + x + 1] + rowSum;
+    }
+  }
+  const out = new Uint8Array(w * h);
+  for (let y = 0; y < h; y++) {
+    const y0 = Math.max(0, y - rad), y1 = Math.min(h - 1, y + rad);
+    const yOff = y * w;
+    for (let x = 0; x < w; x++) {
+      const x0 = Math.max(0, x - rad), x1 = Math.min(w - 1, x + rad);
+      const area = (x1 - x0 + 1) * (y1 - y0 + 1);
+      const sum = integ[(y1 + 1) * iw + (x1 + 1)]
+                - integ[y0 * iw + (x1 + 1)]
+                - integ[(y1 + 1) * iw + x0]
+                + integ[y0 * iw + x0];
+      const mean = sum / area;
+      const v = 128 + (gray[yOff + x] - mean) * gain;
+      out[yOff + x] = v < 0 ? 0 : v > 255 ? 255 : v;
+    }
+  }
+  return out;
+}
+
+function downsampleGray(src, w, h, w2, h2) {
+  const out = new Uint8Array(w2 * h2);
+  const sx = w / w2, sy = h / h2;
+  for (let y = 0; y < h2; y++) {
+    const y0 = Math.floor(y * sy), y1 = Math.min(h, Math.ceil((y + 1) * sy));
+    for (let x = 0; x < w2; x++) {
+      const x0 = Math.floor(x * sx), x1 = Math.min(w, Math.ceil((x + 1) * sx));
+      let s = 0, n = 0;
+      for (let yy = y0; yy < y1; yy++) {
+        const off = yy * w;
+        for (let xx = x0; xx < x1; xx++) { s += src[off + xx]; n++; }
+      }
+      out[y * w2 + x] = Math.round(s / n);
+    }
+  }
+  return out;
+}
+
+const MULTI_OFFSETS = [-10, -5, -16, -2];
+
+const CONFIG_DEFS = {
+  base: { label: 'Базовый (порог −10)' },
+  multi: { label: 'Мультипорог (−10/−5/−16/−2)' },
+  norm: { label: 'Локальная нормализация (r=32, ×2)' },
+  invert: { label: 'Инверсия полярности (светлые метки)' },
+  multiscale: { label: 'Мультимасштаб (640 + 480)' },
+};
+const CONFIG_ORDER = ['base', 'multi', 'norm', 'invert', 'multiscale'];
+
+// Run one experiment configuration on a grayscale frame.
+function runConfig(name, gray, w, h, baseOpts) {
+  const opts = baseOpts || {};
+  if (name === 'base') {
+    const ms = detectMarkersEx(gray, w, h, opts);
+    return { markers: ms, uniq: dedupeById(ms), passes: 1, extra: '' };
+  }
+  if (name === 'multi') {
+    let best = null;
+    for (let i = 0; i < MULTI_OFFSETS.length; i++) {
+      const ms = detectMarkersEx(gray, w, h, { ...opts, offset: MULTI_OFFSETS[i] });
+      const uniq = dedupeById(ms);
+      if (!best || uniq.length > best.uniq.length) {
+        best = { markers: ms, uniq, passes: i + 1, extra: 'порог ' + MULTI_OFFSETS[i] };
+      }
+      if (uniq.length >= 3) break;
+    }
+    return best;
+  }
+  if (name === 'norm') {
+    const g2 = normalizeLocal(gray, w, h, 32, 2.0);
+    const ms = detectMarkersEx(g2, w, h, opts);
+    return { markers: ms, uniq: dedupeById(ms), passes: 1, extra: '' };
+  }
+  if (name === 'multiscale') {
+    const ms = detectMarkersEx(gray, w, h, opts);
+    let uniq = dedupeById(ms);
+    if (uniq.length >= 3) return { markers: ms, uniq, passes: 1, extra: '640' };
+    const w2 = 480;
+    const h2 = Math.max(120, Math.round((h * 480) / w));
+    const small = downsampleGray(gray, w, h, w2, h2);
+    const sc = w / w2;
+    const rad0 = opts.rad != null ? opts.rad : 11;
+    const minArea0 = opts.minArea != null ? opts.minArea : 45;
+    const ms2 = detectMarkersEx(small, w2, h2, {
+      ...opts,
+      rad: Math.max(4, Math.round(rad0 * (w2 / w))),
+      minArea: Math.max(12, Math.round(minArea0 * (w2 / w) * (w2 / w))),
+    });
+    const have = new Set(uniq.map((m) => m.id));
+    const extra = [];
+    for (const m of ms2) {
+      if (have.has(m.id)) continue;
+      have.add(m.id);
+      extra.push({ id: m.id, corners: m.corners.map(([u, v]) => [u * sc, v * sc]) });
+    }
+    const all = ms.concat(extra);
+    uniq = dedupeById(all);
+    return { markers: all, uniq, passes: 2, extra: '640+480' };
+  }
+  throw new Error('unknown config ' + name);
+}
+
+// Mean corner error against ground truth (per marker, then per corner).
+function cornerStats(uniq, truth) {
+  let sum = 0, n = 0;
+  for (const m of uniq) {
+    const t = truth[m.id];
+    if (!t || t.some((p) => !p)) continue;
+    let s = 0;
+    for (let k = 0; k < 4; k++) {
+      s += Math.hypot(m.corners[k][0] - t[k][0], m.corners[k][1] - t[k][1]);
+    }
+    sum += s / 4;
+    n += 1;
+  }
+  return { sum, n };
+}
+
+// ---------------------------------------------------------------------------
+// Sweep: distances x blurs x backgrounds x N samples.
+// Generator yields progress; return value is the results object.
+// ---------------------------------------------------------------------------
+const SWEEP_DEFAULTS = {
+  cam: { x: 0, y: 0, yawDeg: 0, pitchDeg: 0 },
+  fovDeg: 62,
+  w: 640,
+  h: 480,
+  portalW: 1.6,
+  portalH: 0.9,
+  noise: 4,
+  refine: true,
+  distances: [1.5, 2, 2.5, 3, 3.5, 4, 4.5, 5],
+  blurs: [0, 1, 2],
+  bgs: [0.1, 0.35, 0.7],
+  samples: 5,
+  configs: ['base'],
+};
+
+function* sweepFrames(o) {
+  const opt = { ...SWEEP_DEFAULTS, ...o, cam: { ...SWEEP_DEFAULTS.cam, ...(o.cam || {}) } };
+  const results = {};
+  for (const name of opt.configs) {
+    results[name] = { cells: {}, totalFound: 0, totalErr: 0, errN: 0, frames: 0, perfect: 0 };
+  }
+  const total = opt.distances.length * opt.blurs.length * opt.bgs.length * opt.samples;
+  let done = 0;
+  const needInvert = opt.configs.includes('invert');
+
+  for (const z of opt.distances) {
+    for (const r of opt.blurs) {
+      for (const bg of opt.bgs) {
+        for (let s = 0; s < opt.samples; s++) {
+          const seed = (s + 1) * 1013 + Math.round(z * 100) * 7 + r * 131 + Math.round(bg * 100) * 17;
+          const cam = makeCamera({ ...opt.cam, z });
+          const base = {
+            cam,
+            fovDeg: opt.fovDeg,
+            w: opt.w,
+            h: opt.h,
+            portalW: opt.portalW,
+            portalH: opt.portalH,
+            blur: r,
+            noise: opt.noise,
+            bg,
+            seed,
+          };
+          const frameN = renderFrame({ ...base, invert: false });
+          const frameI = needInvert ? renderFrame({ ...base, invert: true }) : null;
+
+          for (const name of opt.configs) {
+            let gray = frameN.gray;
+            let truth = frameN.truth;
+            if (name === 'invert') {
+              gray = invertGray(frameI.gray);
+              truth = frameI.truth;
+            }
+            // Inversion is a frame/polarity change: markers are drawn light on
+            // dark and the detector sees the inverted grayscale, then runs the
+            // base pipeline.
+            const res = runConfig(name === 'invert' ? 'base' : name, gray, opt.w, opt.h, {
+              rad: opt.rad,
+              minArea: opt.minArea,
+              refine: opt.refine,
+            });
+            const found = res.uniq.length;
+            const st = cornerStats(res.uniq, truth);
+            const key = r + '|' + bg + '|' + z;
+            const R = results[name];
+            const cell = R.cells[key] || (R.cells[key] = { found: 0, errSum: 0, errN: 0, n: 0 });
+            cell.found += found;
+            cell.n += 1;
+            cell.errSum += st.sum;
+            cell.errN += st.n;
+            R.totalFound += found;
+            R.frames += 1;
+            R.totalErr += st.sum;
+            R.errN += st.n;
+            if (found === 4) R.perfect += 1;
+          }
+
+          done++;
+          yield { done, total, results };
+        }
+      }
+    }
+  }
+  return results;
+}
+
+function summarizeSweep(results) {
+  const rows = [];
+  for (const name of Object.keys(results)) {
+    const R = results[name];
+    rows.push({
+      name,
+      meanFound: R.frames ? R.totalFound / R.frames : 0,
+      meanErr: R.errN ? R.totalErr / R.errN : null,
+      perfectPct: R.frames ? (100 * R.perfect) / R.frames : 0,
+    });
+  }
+  rows.sort((a, b) => b.meanFound - a.meanFound || (a.meanErr == null ? Infinity : a.meanErr) - (b.meanErr == null ? Infinity : b.meanErr));
+  return rows;
+}
+
+// ============================================================================
+// UI — only in the browser.
+// ============================================================================
+if (typeof document !== 'undefined') {
+  const PORTAL_W = 1.6;
+  const PORTAL_H = 0.9;
+
+  const $ = (id) => document.getElementById(id);
+
+  const CONTROL_SPEC = [
+    {
+      host: 'ctrl-camera', title: 'Камера', kind: 'range', items: [
+        { id: 'cx', label: 'Смещение X', min: -0.6, max: 0.6, step: 0.01, value: 0, unit: 'м', fmt: (v) => v.toFixed(2) },
+        { id: 'cy', label: 'Смещение Y', min: -0.4, max: 0.4, step: 0.01, value: 0, unit: 'м', fmt: (v) => v.toFixed(2) },
+        { id: 'cz', label: 'Дистанция Z', min: 1.5, max: 5, step: 0.1, value: 2, unit: 'м', fmt: (v) => v.toFixed(1) },
+        { id: 'fov', label: 'FOV камеры', min: 45, max: 85, step: 1, value: 62, unit: '°', fmt: (v) => String(v) },
+        { id: 'yaw', label: 'Поворот (yaw)', min: -24, max: 24, step: 1, value: 0, unit: '°', fmt: (v) => String(v) },
+        { id: 'pitch', label: 'Наклон (pitch)', min: -24, max: 24, step: 1, value: 0, unit: '°', fmt: (v) => String(v) },
+      ],
+    },
+    {
+      host: 'ctrl-scene', title: 'Сцена', kind: 'range', items: [
+        { id: 'blur', label: 'Размытие (box)', min: 0, max: 2, step: 1, value: 0, unit: 'px', fmt: (v) => String(v) },
+        { id: 'noise', label: 'Шум (σ)', min: 0, max: 12, step: 1, value: 4, unit: '', fmt: (v) => String(v) },
+        { id: 'bg', label: 'Яркость фона', min: 0.05, max: 0.95, step: 0.05, value: 0.35, unit: '', fmt: (v) => v.toFixed(2) },
+      ],
+    },
+  ];
+
+  const EXP_SPEC = [
+    { id: 'subpixel', label: 'Субпиксельное уточнение', tag: 'уже в tracker', checked: true },
+    { id: 'exp-base', label: 'Базовый порог −10', tag: 'a', checked: true },
+    { id: 'exp-multi', label: 'Мультипорог', tag: 'b', checked: true },
+    { id: 'exp-norm', label: 'Локальная нормализация', tag: 'c', checked: true },
+    { id: 'exp-invert', label: 'Инверсия полярности', tag: 'd', checked: true },
+    { id: 'exp-multiscale', label: 'Мультимасштаб 640+480', tag: 'e', checked: true },
+  ];
+
+  function buildControls() {
+    for (const group of CONTROL_SPEC) {
+      const host = $(group.host);
+      const h = document.createElement('h2');
+      h.textContent = group.title;
+      host.appendChild(h);
+      for (const item of group.items) {
+        const label = document.createElement('label');
+        label.className = 'field';
+        const row = document.createElement('span');
+        row.className = 'field-row';
+        const name = document.createElement('span');
+        name.textContent = item.label;
+        const val = document.createElement('span');
+        val.className = 'mono-val';
+        val.id = item.id + '-val';
+        val.textContent = item.fmt(item.value) + (item.unit ? ' ' + item.unit : '');
+        row.appendChild(name);
+        row.appendChild(val);
+        const input = document.createElement('input');
+        input.type = 'range';
+        input.id = item.id;
+        input.min = item.min;
+        input.max = item.max;
+        input.step = item.step;
+        input.value = item.value;
+        input.addEventListener('input', () => {
+          val.textContent = item.fmt(Number(input.value)) + (item.unit ? ' ' + item.unit : '');
+          schedulePreview();
+        });
+        label.appendChild(row);
+        label.appendChild(input);
+        host.appendChild(label);
+      }
+    }
+
+    const expHost = $('ctrl-exp');
+    const h = document.createElement('h2');
+    h.textContent = 'Эксперименты';
+    expHost.appendChild(h);
+    for (const item of EXP_SPEC) {
+      const label = document.createElement('label');
+      label.className = 'check';
+      const input = document.createElement('input');
+      input.type = 'checkbox';
+      input.id = item.id;
+      input.checked = item.checked;
+      input.addEventListener('change', schedulePreview);
+      const span = document.createElement('span');
+      span.textContent = item.label;
+      const tag = document.createElement('span');
+      tag.className = 'tag';
+      tag.textContent = item.tag;
+      label.appendChild(input);
+      label.appendChild(span);
+      label.appendChild(tag);
+      expHost.appendChild(label);
+    }
+  }
+
+  const val = (id) => Number($(id).value);
+  const chk = (id) => $(id).checked;
+
+  // ---------- preview ----------
+  const preview = $('preview');
+  const pctx = preview.getContext('2d');
+  const tmpCanvas = document.createElement('canvas');
+  const tmpCtx = tmpCanvas.getContext('2d');
+  let previewPending = 0;
+
+  function schedulePreview() {
+    if (previewPending) return;
+    previewPending = requestAnimationFrame(() => {
+      previewPending = 0;
+      updatePreview();
+    });
+  }
+
+  function updatePreview() {
+    const invert = chk('exp-invert');
+    const cam = makeCamera({ x: val('cx'), y: val('cy'), z: val('cz'), yawDeg: val('yaw'), pitchDeg: val('pitch') });
+    const frame = renderFrame({
+      cam,
+      fovDeg: val('fov'),
+      w: 640,
+      h: 480,
+      portalW: PORTAL_W,
+      portalH: PORTAL_H,
+      blur: val('blur'),
+      noise: val('noise'),
+      bg: val('bg'),
+      invert,
+      seed: 7,
+    });
+    const gray = invert ? invertGray(frame.gray) : frame.gray;
+    const res = runConfig('base', gray, 640, 480, { refine: chk('subpixel') });
+    drawPreview(frame, res);
+
+    const st = cornerStats(res.uniq, frame.truth);
+    const err = st.n ? (st.sum / st.n).toFixed(2) : '–';
+    $('preview-readout').textContent =
+      'меток: ' + res.uniq.length + '/4 · ошибка углов: ' + err + ' px · проходов: ' + res.passes +
+      (res.extra ? ' (' + res.extra + ')' : '');
+  }
+
+  function drawPreview(frame, res) {
+    const w = frame.w, h = frame.h;
+    tmpCanvas.width = w;
+    tmpCanvas.height = h;
+    const img = tmpCtx.createImageData(w, h);
+    const g = frame.gray;
+    for (let i = 0; i < g.length; i++) {
+      const v = g[i];
+      img.data[i * 4] = v;
+      img.data[i * 4 + 1] = v;
+      img.data[i * 4 + 2] = v;
+      img.data[i * 4 + 3] = 255;
+    }
+    tmpCtx.putImageData(img, 0, 0);
+    pctx.imageSmoothingEnabled = false;
+    pctx.drawImage(tmpCanvas, 0, 0);
+
+    // Ground truth (dashed, accent)
+    pctx.save();
+    pctx.setLineDash([5, 4]);
+    pctx.lineWidth = 1;
+    pctx.strokeStyle = '#e5a040';
+    for (const id of Object.keys(frame.truth)) {
+      const t = frame.truth[id];
+      if (!t || t.some((p) => !p)) continue;
+      pctx.beginPath();
+      pctx.moveTo(t[0][0], t[0][1]);
+      for (let k = 1; k < 4; k++) pctx.lineTo(t[k][0], t[k][1]);
+      pctx.closePath();
+      pctx.stroke();
+    }
+    pctx.restore();
+
+    // Detections (solid, green)
+    pctx.lineWidth = 2;
+    pctx.strokeStyle = '#4cc38a';
+    pctx.fillStyle = '#4cc38a';
+    pctx.font = 'bold 13px ui-monospace, monospace';
+    for (const m of res.uniq) {
+      pctx.beginPath();
+      pctx.moveTo(m.corners[0][0], m.corners[0][1]);
+      for (let k = 1; k < 4; k++) pctx.lineTo(m.corners[k][0], m.corners[k][1]);
+      pctx.closePath();
+      pctx.stroke();
+      pctx.fillText('#' + m.id, m.corners[0][0] + 4, m.corners[0][1] + 15);
+    }
+  }
+
+  // ---------- sweep ----------
+  const EXP_TO_CONFIG = {
+    'exp-base': 'base',
+    'exp-multi': 'multi',
+    'exp-norm': 'norm',
+    'exp-invert': 'invert',
+    'exp-multiscale': 'multiscale',
+  };
+
+  function renderResults(results, opt) {
+    const summary = summarizeSweep(results);
+
+    let bestHtml = '';
+    if (summary.length) {
+      const b = summary[0];
+      bestHtml =
+        '<div class="best">Лучшая комбинация: <b>' + CONFIG_DEFS[b.name].label + '</b> — ' +
+        'среднее найдено <b>' + b.meanFound.toFixed(2) + '/4</b>, ' +
+        'средняя ошибка углов <b>' + (b.meanErr != null ? b.meanErr.toFixed(2) : '–') + ' px</b>, ' +
+        'кадров 4/4: <b>' + b.perfectPct.toFixed(0) + '%</b>.</div>';
+    }
+    $('best').innerHTML = bestHtml;
+
+    let sHtml = '<div class="grid-scroll"><table class="sum"><thead><tr>' +
+      '<th class="l">Конфигурация</th><th>ср. найдено</th><th>ср. ошибка, px</th><th>кадров 4/4</th>' +
+      '</tr></thead><tbody>';
+    for (const r of summary) {
+      sHtml += '<tr><td class="l">' + CONFIG_DEFS[r.name].label + '</td>' +
+        '<td>' + r.meanFound.toFixed(2) + '</td>' +
+        '<td>' + (r.meanErr != null ? r.meanErr.toFixed(2) : '–') + '</td>' +
+        '<td>' + r.perfectPct.toFixed(0) + '%</td></tr>';
+    }
+    sHtml += '</tbody></table></div>';
+    $('summary').innerHTML = sHtml;
+
+    let html = '';
+    let first = true;
+    for (const name of Object.keys(results)) {
+      const R = results[name];
+      let t = '<details' + (first ? ' open' : '') + '><summary>' + CONFIG_DEFS[name].label +
+        '<span class="sum-meta">найдено / 4 · ошибка px</span></summary>' +
+        '<div class="grid-scroll"><table><thead><tr><th class="l">разм.</th><th class="l">фон</th>';
+      for (const z of opt.distances) t += '<th>' + z.toFixed(1) + ' м</th>';
+      t += '</tr></thead><tbody>';
+      for (const r of opt.blurs) {
+        for (const bg of opt.bgs) {
+          t += '<tr><td class="l">' + r + 'px</td><td class="l">' + bg.toFixed(2) + '</td>';
+          for (const z of opt.distances) {
+            const c = R.cells[r + '|' + bg + '|' + z];
+            if (!c || !c.n) { t += '<td>–</td>'; continue; }
+            const f = c.found / c.n;
+            const e = c.errN ? c.errSum / c.errN : null;
+            const cls = f >= 3.95 ? 'ok' : f >= 2 ? 'mid' : 'bad';
+            t += '<td class="' + cls + '">' + f.toFixed(1) + (e != null ? ' · ' + e.toFixed(1) : '') + '</td>';
+          }
+          t += '</tr>';
+        }
+      }
+      t += '</tbody></table></div></details>';
+      html += t;
+      first = false;
+    }
+    $('tables').innerHTML = html;
+  }
+
+  const btnSweep = $('btn-sweep');
+
+  btnSweep.addEventListener('click', async () => {
+    const configs = [];
+    for (const expId of Object.keys(EXP_TO_CONFIG)) {
+      if (chk(expId)) configs.push(EXP_TO_CONFIG[expId]);
+    }
+    if (!configs.length) {
+      $('sweep-status').textContent = 'выберите хотя бы один эксперимент';
+      return;
+    }
+    btnSweep.disabled = true;
+    $('sweep-status').textContent = 'идёт прогон…';
+    $('progress-bar').style.width = '0%';
+
+    const opt = {
+      cam: { x: val('cx'), y: val('cy'), yawDeg: val('yaw'), pitchDeg: val('pitch') },
+      fovDeg: val('fov'),
+      noise: val('noise'),
+      refine: chk('subpixel'),
+      samples: Math.max(1, Math.min(10, Number($('samples').value) || 5)),
+      configs,
+    };
+
+    const it = sweepFrames(opt);
+    let last = null;
+    for (;;) {
+      const r = it.next();
+      if (r.done) { last = r.value; break; }
+      last = r.value;
+      $('progress-bar').style.width = ((100 * r.value.done) / r.value.total).toFixed(1) + '%';
+      $('sweep-status').textContent = 'идёт прогон… ' + r.value.done + '/' + r.value.total;
+      await new Promise((res) => setTimeout(res, 0));
+    }
+
+    renderResults(last, opt);
+    $('sweep-status').textContent =
+      'готово · ' + last[configs[0]].frames + ' кадров на конфигурацию · N=' + opt.samples;
+    btnSweep.disabled = false;
+  });
+
+  buildControls();
+  updatePreview();
+}
+</script>
+</body>
+</html>
