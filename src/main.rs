@@ -271,7 +271,7 @@ impl WallPortalApp {
         let mut bm_pitch_deg = -14.0_f32;
         let mut bm_height_offset = 0.0_f32;
         let mut bm_scale = 0.25_f32;
-        let mut bm_hires_radius = 96.0_f32;
+        let mut bm_hires_radius = 128.0_f32;
         let mut sun_strength = 1.0_f32;
         let mut shader_enabled = true;
         let mut auto_day_cycle = false;
@@ -322,11 +322,11 @@ impl WallPortalApp {
                     bm_scale = v.clamp(0.08, 1.0);
                 }
                 if let Some(v) = saved.bm_hires_radius {
-                    // 48 was the previous default; migrate it to the sharper 96.
+                    // 48 was an old default; migrate it to the current default.
                     bm_hires_radius = if (v - 48.0).abs() < 0.001 {
-                        96.0
+                        128.0
                     } else {
-                        v.clamp(16.0, 160.0)
+                        v.clamp(16.0, 240.0)
                     };
                 }
                 if let Some(v) = saved.sun_strength {
@@ -1499,7 +1499,7 @@ impl WallPortalApp {
                                         bm_changed |= ui.add(egui::Slider::new(&mut self.render_state.bm_scale, 0.08..=1.0).text("Масштаб")).changed();
                                         bm_changed |= ui
                                             .add(
-                                                egui::Slider::new(&mut self.render_state.bm_hires_radius, 16.0..=160.0)
+                                                egui::Slider::new(&mut self.render_state.bm_hires_radius, 16.0..=240.0)
                                                     .text("Радиус детализации, блоки"),
                                             )
                                             .changed();

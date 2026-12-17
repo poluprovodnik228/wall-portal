@@ -1306,7 +1306,9 @@ impl PortalRenderer {
                     let mvp = vp * model;
                     let cam_x = state.bm_origin.x;
                     let cam_z = state.bm_origin.z;
-                    let radius = state.bm_hires_radius.max(1.0);
+                    // Draw hires slightly past the LOD1 cutoff radius so the two
+                    // never leave a gap (LOD1 is discarded strictly within radius).
+                    let radius = state.bm_hires_radius.max(1.0) + 8.0;
                     rpass.set_pipeline(&self.block_pipeline);
                     for tile in &self.hires_tiles {
                         if aabb_outside_frustum(mvp, tile.aabb_min, tile.aabb_max) {
