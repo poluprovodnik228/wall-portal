@@ -1281,10 +1281,10 @@
                 camPendingCount = 0;
                 // One Euro: X/Y responsive, Z smoothed harder (marker noise hits Z most).
                 // High reprojection error -> trust the pose less, smooth more.
-                const trust = pose.err !== undefined && pose.err > 3.5 ? 0.5 : 1.0;
-                camSmoothed.x = oneEuroAxis(camFilt.x, raw.x, dt, 1.0 * trust, 0.04);
-                camSmoothed.y = oneEuroAxis(camFilt.y, raw.y, dt, 1.0 * trust, 0.04);
-                camSmoothed.z = oneEuroAxis(camFilt.z, raw.z, dt, 0.55 * trust, 0.02);
+                const trust = pose.err !== undefined && pose.err > 3.5 ? 0.6 : 1.0;
+                camSmoothed.x = oneEuroAxis(camFilt.x, raw.x, dt, 1.5 * trust, 0.1);
+                camSmoothed.y = oneEuroAxis(camFilt.y, raw.y, dt, 1.5 * trust, 0.1);
+                camSmoothed.z = oneEuroAxis(camFilt.z, raw.z, dt, 1.0 * trust, 0.06);
               }
             }
             sendPose(camSmoothed.x, camSmoothed.y, camSmoothed.z, 'markers');
