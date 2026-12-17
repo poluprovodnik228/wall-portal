@@ -220,6 +220,8 @@ struct WallPortalApp {
     fps_display: u32,
     fps_avg: f32,
     last_adapt: f32,
+    last_raise_elapsed: f32,
+    auto_raise_locked: bool,
     bluemap_available: bool,
 }
 
@@ -417,6 +419,8 @@ impl WallPortalApp {
             fps_display: 60,
             fps_avg: 60.0,
             last_adapt: 0.0,
+            last_raise_elapsed: -100.0,
+            auto_raise_locked: false,
             bluemap_available,
         }
     }
@@ -517,9 +521,13 @@ impl WallPortalApp {
         let elapsed = (now - self.start_time).as_secs_f32();
         self.render_state.time_sec = elapsed;
 
-        // FPS + Adaptive RenderTarget scaling
+        // FPS + Adaptive RenderTarget scaling.
+        // Priority: sharpness at a stable 60 fps. Steps are 1.0 -> 0.85 -> 0.8
+        // (never below 0.8 in Auto), downgrades need sustained low fps, raising
+        // needs a long stable period and is locked for the session if a raise
+        // immediately drops fps again (that was the soap/sharp oscillation).
         self.fps_frames += 1;
-        self.fps_accum += raw_dt;
+        self.fps_accum += raw_dt.min(0.25);
         if self.fps_accum >= 0.5 {
             let cur_fps = self.fps_frames as f32 / self.fps_accum;
             self.fps_avg = self.fps_avg * 0.5 + cur_fps * 0.5;
@@ -527,15 +535,41 @@ impl WallPortalApp {
             self.fps_frames = 0;
             self.fps_accum = 0.0;
 
-            if self.quality_mode == QualityMode::Auto && elapsed - self.last_adapt > 2.5 {
-                if self.fps_avg < 46.0 && self.render_scale > 0.66 {
-                    self.render_scale = (self.render_scale - 0.15).max(0.65);
+            const AUTO_WARMUP_SEC: f32 = 5.0;
+            const DOWNGRADE_COOLDOWN_SEC: f32 = 6.0;
+            const RAISE_COOLDOWN_SEC: f32 = 45.0;
+            const AUTO_MIN_SCALE: f32 = 0.8;
+            if self.quality_mode == QualityMode::Auto && elapsed > AUTO_WARMUP_SEC {
+                if self.fps_avg < 46.0
+                    && self.render_scale > AUTO_MIN_SCALE + 0.001
+                    && elapsed - self.last_adapt > DOWNGRADE_COOLDOWN_SEC
+                {
+                    // A downgrade soon after a raise means the raised step does not fit:
+                    // lock raising for the rest of the session.
+                    if elapsed - self.last_raise_elapsed < 60.0 {
+                        self.auto_raise_locked = true;
+                    }
+                    self.render_scale = if self.render_scale > 0.9 {
+                        0.85
+                    } else {
+                        AUTO_MIN_SCALE
+                    };
                     self.apply_render_scale();
                     self.last_adapt = elapsed;
-                } else if self.fps_avg > 57.0 && self.render_scale < 0.99 {
-                    self.render_scale = (self.render_scale + 0.15).min(1.0);
+                } else if !self.auto_raise_locked
+                    && self.fps_avg >= 59.0
+                    && self.fps_display >= 59
+                    && self.render_scale < 0.999
+                    && elapsed - self.last_adapt > RAISE_COOLDOWN_SEC
+                {
+                    self.render_scale = if self.render_scale < 0.82 {
+                        0.85
+                    } else {
+                        1.0
+                    };
                     self.apply_render_scale();
                     self.last_adapt = elapsed;
+                    self.last_raise_elapsed = elapsed;
                 }
             }
         }
@@ -1435,16 +1469,22 @@ impl WallPortalApp {
                                     ui.horizontal(|ui| {
                                         if ui.selectable_label(self.quality_mode == QualityMode::Auto, "Авто 60").clicked() {
                                             self.quality_mode = QualityMode::Auto;
+                                            self.auto_raise_locked = false;
+                                            self.last_raise_elapsed = -100.0;
+                                            self.render_scale = 1.0;
+                                            self.apply_render_scale();
                                             layout_changed = true;
                                         }
                                         if ui.selectable_label(self.quality_mode == QualityMode::Sharp, "Четко").clicked() {
                                             self.quality_mode = QualityMode::Sharp;
+                                            self.auto_raise_locked = false;
                                             self.render_scale = 1.0;
                                             self.apply_render_scale();
                                             layout_changed = true;
                                         }
                                         if ui.selectable_label(self.quality_mode == QualityMode::Fast, "Быстро").clicked() {
                                             self.quality_mode = QualityMode::Fast;
+                                            self.auto_raise_locked = false;
                                             self.render_scale = 0.65;
                                             self.apply_render_scale();
                                             layout_changed = true;
@@ -1947,6 +1987,16 @@ impl ApplicationHandler for WallPortalApp {
         self.renderer = Some(renderer);
         self.control_win = Some(cw);
         self.egui_state = Some(egui_state);
+
+        // BlueMap loading + renderer init took seconds; do not let that time
+        // pollute the FPS estimate (it immediately drove Auto down to minimum).
+        let now = Instant::now();
+        self.start_time = now;
+        self.last_frame = now;
+        self.fps_frames = 0;
+        self.fps_accum = 0.0;
+        self.fps_avg = 60.0;
+        self.last_adapt = 0.0;
 
         // Automatically open clean fullscreen portal on external HDMI monitor if connected
         if self.find_external_monitor(event_loop).is_some() {
