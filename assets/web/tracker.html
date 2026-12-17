@@ -889,6 +889,8 @@
     let binBuf = null;
     let visBuf = null;
     let queueBuf = null;
+    const detHist = new Uint32Array(256);
+    let detRetryAlt = 0;
 
     function ensureBuffers(w, h) {
       if (grayBuf && detH === h) return;
@@ -904,24 +906,65 @@
 
     function detectMarkers(rgba, w, h) {
       ensureBuffers(w, h);
-      // 1. Grayscale + Integral Image
+      const n = w * h;
       const iw = w + 1;
+
+      // 1. Grayscale
+      for (let y = 0; y < h; y++) {
+        const yOff = y * w;
+        for (let x = 0; x < w; x++) {
+          const i4 = (yOff + x) * 4;
+          grayBuf[yOff + x] = (rgba[i4] * 77 + rgba[i4 + 1] * 150 + rgba[i4 + 2] * 29) >> 8;
+        }
+      }
+
+      // 1b. Robust contrast stretch (1%..99% percentiles): dim rooms and bright
+      // projections otherwise lose the 4x4 code contrast before thresholding.
+      detHist.fill(0);
+      for (let i = 0; i < n; i++) detHist[grayBuf[i]]++;
+      let acc = 0, lo = 0, hi = 255;
+      const loCut = n * 0.01, hiCut = n * 0.99;
+      for (let v = 0; v < 256; v++) { acc += detHist[v]; if (acc >= loCut) { lo = v; break; } }
+      acc = 0;
+      for (let v = 0; v < 256; v++) { acc += detHist[v]; if (acc >= hiCut) { hi = v; break; } }
+      if (hi - lo >= 24 && (lo > 0 || hi < 255)) {
+        const sc = 255 / (hi - lo);
+        for (let i = 0; i < n; i++) {
+          const v = Math.round((grayBuf[i] - lo) * sc);
+          grayBuf[i] = v < 0 ? 0 : v > 255 ? 255 : v;
+        }
+      }
+
+      // 2. Integral image
       for (let y = 0; y < h; y++) {
         let rowSum = 0;
         const yOff = y * w;
         const iyOff = (y + 1) * iw;
         const iyPrev = y * iw;
         for (let x = 0; x < w; x++) {
-          const i4 = (yOff + x) * 4;
-          const g = (rgba[i4] * 77 + rgba[i4 + 1] * 150 + rgba[i4 + 2] * 29) >> 8;
-          grayBuf[yOff + x] = g;
-          rowSum += g;
+          rowSum += grayBuf[yOff + x];
           integBuf[iyOff + x + 1] = integBuf[iyPrev + x + 1] + rowSum;
         }
       }
 
-      // 2. Adaptive threshold (local mean; window must span marker cells at 640px)
-      const rad = 11;
+      // 3. Default threshold pass; retry with another window/threshold only when
+      // too few markers were found. Alternating the retry between a smaller and
+      // a larger window covers both cases across frames at bounded cost.
+      const byId = new Map();
+      for (const m of scanMarkers(w, h, 11, 10)) if (!byId.has(m.id)) byId.set(m.id, m);
+      if (byId.size < 3) {
+        const alt = (detRetryAlt++ & 1) === 0 ? [7, 6] : [17, 14];
+        for (const m of scanMarkers(w, h, alt[0], alt[1])) {
+          if (!byId.has(m.id)) byId.set(m.id, m);
+        }
+      }
+      return [...byId.values()];
+    }
+
+    // 4. Adaptive threshold (local mean; window must span marker cells at 640px)
+    //    + dark connected components + 6x6 marker sampling/decoding.
+    function scanMarkers(w, h, rad, off) {
+      const iw = w + 1;
       for (let y = 0; y < h; y++) {
         const y0 = Math.max(0, y - rad);
         const y1 = Math.min(h - 1, y + rad);
@@ -935,14 +978,14 @@
                     - integBuf[(y1 + 1) * iw + x0]
                     + integBuf[y0 * iw + x0];
           const mean = sum / area;
-          binBuf[yOff + x] = grayBuf[yOff + x] < mean - 10 ? 1 : 0;
+          binBuf[yOff + x] = grayBuf[yOff + x] < mean - off ? 1 : 0;
         }
       }
 
       // 3. Find dark connected components (representing black marker borders)
       visBuf.fill(0);
       const detected = [];
-      const minArea = 45;
+      const minArea = 36;
       const maxArea = (w * h) * 0.25;
 
       for (let sy = 2; sy < h - 2; sy++) {
