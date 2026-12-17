@@ -224,7 +224,7 @@ impl WallPortalApp {
         let layout_path = assets_dir.join("layout.json");
         let mut surfaces = vec![Surface::new_quad("surface-1".into(), "Портал 1".into())];
         let mut portal_w = 1.6;
-        let mut portal_h = 1.1;
+        let mut portal_h = 0.9;
         let show_virtual_frame = false;
         let mut tracker_gain = 1.4;
         let mut smoothing = 0.28;
@@ -1331,6 +1331,11 @@ impl WallPortalApp {
                                             layout_changed = true;
                                         }
                                     });
+                                    ui.label(
+                                        egui::RichText::new("Пропорции Ш/В должны совпадать с пропорциями окна на стене")
+                                            .size(10.0)
+                                            .color(Color32::from_rgb(133, 133, 139)),
+                                    );
                                 });
 
                             // Section 3: Phone Tracking

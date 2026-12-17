@@ -58,7 +58,7 @@
     }
   ],
   "portal_w": 1.6,
-  "portal_h": 1.1,
+  "portal_h": 0.9,
   "show_virtual_frame": false,
   "tracker_gain": 1.4,
   "smoothing": 0.28,
