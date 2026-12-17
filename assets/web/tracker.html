@@ -318,6 +318,7 @@
     <!-- Primary Marker Camera Tracker -->
     <section class="card">
       <div class="coords" id="pose-readout">X 0.00  Y 0.00  Z 2.00</div>
+      <div class="hint" id="z-live">Z: — м · меток 0/4</div>
       <div class="cam-box" id="cam-box">
         <canvas id="cam-preview"></canvas>
         <div class="cam-badge" id="marker-badge">Меток: 0/4</div>
@@ -327,7 +328,7 @@
         <button id="btn-markers-proj" class="btn">Метки на стене</button>
       </div>
       <div class="row">
-        <button id="btn-cam-zero" class="btn">Я в центре</button>
+        <button id="btn-cam-zero" class="btn">Центр тачпада</button>
         <a href="/markers" target="_blank" class="btn link-btn">Печать меток</a>
       </div>
       <label class="field">
@@ -339,13 +340,21 @@
       </label>
       <label class="field">
         <span class="field-row">
+          <span>Реальная дистанция до стены</span>
+          <span class="mono-val"><span id="cal-dist-val">2.0</span> м</span>
+        </span>
+        <input type="range" id="rng-cal-dist" min="0.5" max="6" step="0.1" value="2.0" />
+      </label>
+      <button id="btn-cal-fov" class="btn">Калибровать FOV по дистанции</button>
+      <label class="field">
+        <span class="field-row">
           <span>Ширина портала</span>
           <span class="mono-val"><span id="wall-w-val">1.6</span> м</span>
         </span>
         <input type="range" id="rng-wall-w" min="0.5" max="4.0" step="0.1" value="1.6" />
       </label>
       <p id="cam-status" class="hint">
-        Включите «Метки на стене» (или [K] на компе) и наведите камеру — вращение телефона больше не ломает перспективу
+        Включите «Метки на стене» (или [K] на компе) и наведите камеру: позиция абсолютная, от центра меток, в метрах. Дистанцию для калибровки FOV меряйте от глаз до стены.
       </p>
     </section>
 
@@ -462,6 +471,9 @@
     const fovVal = document.getElementById('fov-val');
     const rngWallW = document.getElementById('rng-wall-w');
     const wallWVal = document.getElementById('wall-w-val');
+    const rngCalDist = document.getElementById('rng-cal-dist');
+    const calDistVal = document.getElementById('cal-dist-val');
+    const zLive = document.getElementById('z-live');
     const touchpad = document.getElementById('touchpad');
     const touchDot = document.getElementById('touch-dot');
 
@@ -470,7 +482,29 @@
     let fovDeg = 62;
     let wallW = 1.6;
     let portalH = 0.9;
+    let calDist = 2.0;
     let lastSentMs = 0;
+
+    // FOV and portal width are the two values that most affect absolute Z, so
+    // keep the last good ones across page reloads.
+    const LS_FOV = 'wp.tracker.fov';
+    const LS_WALL_W = 'wp.tracker.wallW';
+    try {
+      const sf = Number(localStorage.getItem(LS_FOV));
+      if (isFinite(sf) && sf >= 45 && sf <= 85) fovDeg = sf;
+      const sw = Number(localStorage.getItem(LS_WALL_W));
+      if (isFinite(sw) && sw >= 0.5 && sw <= 4.0) wallW = sw;
+    } catch {}
+    rngFov.value = String(Math.round(fovDeg));
+    fovVal.textContent = fovDeg.toFixed(fovDeg % 1 ? 1 : 0);
+    rngWallW.value = String(wallW);
+    wallWVal.textContent = wallW.toFixed(1);
+    function saveCalib() {
+      try {
+        localStorage.setItem(LS_FOV, String(fovDeg));
+        localStorage.setItem(LS_WALL_W, String(wallW));
+      } catch {}
+    }
     // Phone-side mapping: 4 corners of the selected surface in output coords.
     let mapPoints = [[0.03, 0.03], [0.97, 0.03], [0.97, 0.97], [0.03, 0.97]];
     let mapDrag = -1;
@@ -482,10 +516,16 @@
     rngFov.addEventListener('input', () => {
       fovDeg = Number(rngFov.value);
       fovVal.textContent = String(fovDeg);
+      saveCalib();
     });
     rngWallW.addEventListener('input', () => {
       wallW = Number(rngWallW.value);
       wallWVal.textContent = wallW.toFixed(1);
+      saveCalib();
+    });
+    rngCalDist.addEventListener('input', () => {
+      calDist = Number(rngCalDist.value);
+      calDistVal.textContent = calDist.toFixed(1);
     });
 
     function setWsStatus(online) {
@@ -510,6 +550,7 @@
               wallW = msg.portalW;
               rngWallW.value = String(wallW);
               wallWVal.textContent = wallW.toFixed(1);
+              saveCalib();
             }
             if (msg.portalH > 0) portalH = msg.portalH;
             if (Array.isArray(msg.surfacePoints) && msg.surfacePoints.length === 4 && mapDrag < 0) {
@@ -649,7 +690,6 @@
     document.getElementById('btn-zero').addEventListener('click', () => {
       touchDot.style.left = '50%';
       touchDot.style.top = '50%';
-      camOriginOffset = { x: 0, y: 0 };
       sendPose(0, 0, baseZ, 'zero');
       sendCommand('zero');
       navigator.vibrate?.(15);
@@ -807,8 +847,10 @@
     const CAM_DIAG = new URLSearchParams(location.search).has('diag');
     let camDiagCount = 0;
     let camSmoothed = { x: 0, y: 0, z: 2.0 };
-    let camOriginOffset = { x: 0, y: 0 };
-    let lastRawCam = null;
+    let lastMarkers = null; // latest unique marker set, reused for FOV calibration
+    let lastMarkersH = 270;
+    // Eyes sit roughly this far behind the phone camera along its optical axis.
+    const EYE_BEHIND_PHONE_M = 0.30;
     // One Euro filter state per axis + jump gating (see camera loop below).
     let camFilt = null;
     let camPending = null;
@@ -1083,10 +1125,10 @@
       return detected;
     }
 
-    function solvePoseFromMarkers(markers, w, h) {
+    function solvePoseFromMarkers(markers, w, h, fov = fovDeg) {
       if (!markers.length) return null;
       const wallH = portalH;
-      const focal = (w * 0.5) / Math.tan((fovDeg * Math.PI) / 360);
+      const focal = (w * 0.5) / Math.tan((fov * Math.PI) / 360);
       const cx = w * 0.5;
       const cy = h * 0.5;
 
@@ -1155,11 +1197,30 @@
       // Reject only gross failures here; the caller smooths harder on high err.
       if (meanErr > 8.0) return null;
 
-      // Camera 3D position in wall coordinates: P_cam = -R^T * t
-      const camX = -dot(r1, t);
-      const camY = -dot(r2, t);
-      const camZ = Math.max(0.35, Math.min(6.0, Math.abs(-dot(r3, t))));
-      return { x: camX, y: camY, z: camZ, err: meanErr };
+      // Camera (phone) 3D position in wall coordinates: C = -R^T * t.
+      const cam = {
+        x: -dot(r1, t),
+        y: -dot(r2, t),
+        z: -dot(r3, t),
+      };
+      // The viewer's eyes are ~0.30 m behind the phone along the camera's
+      // optical axis. The camera +Z axis (towards the wall) in wall coordinates
+      // is the third row of R, i.e. [r1[2], r2[2], r3[2]]; subtract it to move
+      // back towards the viewer (same lever-arm idea as eyeCenterFromPhone).
+      const fwd = [r1[2], r2[2], r3[2]];
+      const eye = {
+        x: cam.x - fwd[0] * EYE_BEHIND_PHONE_M,
+        y: cam.y - fwd[1] * EYE_BEHIND_PHONE_M,
+        z: cam.z - fwd[2] * EYE_BEHIND_PHONE_M,
+      };
+      return {
+        x: eye.x,
+        y: eye.y,
+        z: Math.max(0.35, Math.min(8.0, eye.z)),
+        err: meanErr,
+        cam,
+        axis: fwd,
+      };
     }
 
     function stopCameraTracker() {
@@ -1173,13 +1234,44 @@
       btnCam.textContent = 'Камера по меткам';
     }
 
+    // Marker mode is absolute (relative to the marker layout centre), so there
+    // is deliberately no "I'm in the centre" offset any more: it would break
+    // the window perspective when standing off-centre. This button only
+    // recentres the touchpad, which is a relative input.
     btnCamZero.addEventListener('click', () => {
-      if (lastRawCam) {
-        camOriginOffset = { x: lastRawCam.x, y: lastRawCam.y };
-      } else {
-        camOriginOffset = { x: 0, y: 0 };
-      }
+      touchDot.style.left = '50%';
+      touchDot.style.top = '50%';
+      sendPose(0, 0, baseZ, 'touch');
       navigator.vibrate?.(15);
+    });
+
+    document.getElementById('btn-cal-fov').addEventListener('click', () => {
+      if (!lastMarkers || lastMarkers.length < 3) {
+        camStatus.textContent = 'Для калибровки нужно ≥3 метки в кадре';
+        return;
+      }
+      let bestFov = fovDeg;
+      let bestErr = Infinity;
+      let bestZ = 0;
+      // Z grows with focal length, so a coarse scan is enough and runs only on
+      // an explicit tap (never per frame).
+      for (let f = 45; f <= 85.001; f += 0.25) {
+        const p = solvePoseFromMarkers(lastMarkers, DET_W, lastMarkersH, f);
+        if (!p) continue;
+        const e = Math.abs(p.z - calDist);
+        if (e < bestErr) { bestErr = e; bestFov = f; bestZ = p.z; }
+      }
+      if (bestErr === Infinity) {
+        camStatus.textContent = 'Не удалось решить позу — наведите камеру на метки';
+        return;
+      }
+      fovDeg = Math.round(bestFov * 100) / 100;
+      rngFov.value = String(Math.round(fovDeg));
+      fovVal.textContent = fovDeg.toFixed(fovDeg % 1 ? 1 : 0);
+      saveCalib();
+      resetCamFilter();
+      camStatus.textContent = `FOV ≈ ${fovDeg.toFixed(1)}°: Z ${bestZ.toFixed(2)} м при дистанции ${calDist.toFixed(1)} м`;
+      navigator.vibrate?.(20);
     });
 
     btnCam.addEventListener('click', async () => {
@@ -1239,13 +1331,14 @@
 
           // 1-2 markers give a very noisy pose (especially Z); hold the last one.
           const pose = uniqMarkers.length >= 3 ? solvePoseFromMarkers(uniqMarkers, DET_W, dh) : null;
+          lastMarkers = uniqMarkers.length >= 3 ? uniqMarkers : null;
+          lastMarkersH = dh;
+          zLive.textContent = `Z: ${pose ? pose.z.toFixed(2) + ' м' : '—'} · меток ${uniqMarkers.length}/4` +
+            (pose && pose.err !== undefined ? ` · ${pose.err.toFixed(1)} px` : '');
           if (pose) {
-            lastRawCam = pose;
-            const raw = {
-              x: pose.x - camOriginOffset.x,
-              y: pose.y - camOriginOffset.y,
-              z: pose.z,
-            };
+            // Absolute coordinates relative to the marker layout centre: no
+            // origin offset here, the window perspective must stay anchored.
+            const raw = { x: pose.x, y: pose.y, z: pose.z };
             const nowMs = performance.now();
             const dt = camLastMs ? Math.min(0.1, Math.max(1 / 240, (nowMs - camLastMs) / 1000)) : 1 / 60;
             camLastMs = nowMs;
