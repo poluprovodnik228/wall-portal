@@ -434,19 +434,45 @@ pub fn load_bluemap_assets(dir: &Path) -> Result<BlueMapAssets, String> {
                     hires_mask[m + 2] = 255;
                     hires_mask[m + 3] = 255;
                 }
-                hires_tiles.push(LoadedTileMesh {
-                    tx: t.tx,
-                    tz: t.tz,
-                    world_pos: Vec3::new(wx, 0.0, wz),
-                    tile_min_xz: [wx, wz],
-                    tile_max_xz: [
-                        wx + settings.hires.tile_size[0],
-                        wz + settings.hires.tile_size[1],
-                    ],
-                    aabb_min,
-                    aabb_max,
-                    vertices,
-                });
+                // Split the (non-indexed) triangle soup into 4 quadrant sub-chunks
+                // by triangle centroid, so frustum culling can drop whole
+                // quadrants of edge tiles instead of drawing the full 32x32 tile.
+                let center_x = wx + settings.hires.tile_size[0] * 0.5;
+                let center_z = wz + settings.hires.tile_size[1] * 0.5;
+                let mut buckets: Vec<Vec<BlockVertex>> = vec![Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+                for tri in vertices.chunks(3) {
+                    if tri.len() < 3 {
+                        buckets[0].extend_from_slice(tri);
+                        continue;
+                    }
+                    let cx = (tri[0].position[0] + tri[1].position[0] + tri[2].position[0]) / 3.0;
+                    let cz = (tri[0].position[2] + tri[1].position[2] + tri[2].position[2]) / 3.0;
+                    let b = ((cx >= center_x) as usize) | (((cz >= center_z) as usize) << 1);
+                    buckets[b].extend_from_slice(tri);
+                }
+                for bucket in buckets {
+                    if bucket.is_empty() {
+                        continue;
+                    }
+                    let mut b_min = Vec3::splat(f32::INFINITY);
+                    let mut b_max = Vec3::splat(f32::NEG_INFINITY);
+                    for v in &bucket {
+                        let p3 = Vec3::new(v.position[0], v.position[1], v.position[2]);
+                        b_min = b_min.min(p3);
+                        b_max = b_max.max(p3);
+                    }
+                    hires_tiles.push(LoadedTileMesh {
+                        tx: t.tx,
+                        tz: t.tz,
+                        world_pos: Vec3::new(wx, 0.0, wz),
+                        tile_min_xz: [b_min.x, b_min.z],
+                        tile_max_xz: [b_max.x, b_max.z],
+                        aabb_min: b_min,
+                        aabb_max: b_max,
+                        vertices: bucket,
+                    });
+                }
+                let _ = (aabb_min, aabb_max);
             }
         }
     }
@@ -487,7 +513,9 @@ pub fn load_bluemap_assets(dir: &Path) -> Result<BlueMapAssets, String> {
             )
         };
 
-        let segs = 128usize;
+        // 256 segments over the 500-block tile (~2 blocks/cell): noticeably
+        // sharper relief than 128, still far cheaper than hires geometry.
+        let segs = 256usize;
         let mut vertices = Vec::with_capacity((segs + 1) * (segs + 1));
         let origin_x = lt.tx as f32 * lowres_size;
         let origin_z = lt.tz as f32 * lowres_size;

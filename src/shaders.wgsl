@@ -51,8 +51,8 @@ fn vs_block(v: BlockIn) -> BlockOut {
     out.clip_pos = scene.view_proj * world_pos;
 
     let dist_blocks = length(world_pos.xyz - scene.eye_pos.xyz) / max(0.04, scene.bluemap_meta.z);
-    let f_arg = max(0.0, dist_blocks - 35.0) * 0.0036;
-    out.fog_factor = clamp(1.0 - exp(-pow(f_arg, 1.45)), 0.0, 0.96);
+    let fog_t = clamp((dist_blocks - 35.0) / 260.0, 0.0, 1.0);
+    out.fog_factor = fog_t * fog_t * (3.0 - 2.0 * fog_t) * 0.96;
 
     let frames = max(1.0, v.anim_frames);
     let frame_idx = floor(scene.eye_pos.w * 8.0) % frames;
@@ -136,8 +136,8 @@ fn vs_lowres(v: LowresIn) -> LowresOut {
     out.clip_pos = scene.view_proj * world_pos;
 
     let dist_blocks = length(world_pos.xyz - scene.eye_pos.xyz) / max(0.04, scene.bluemap_meta.z);
-    let f_arg = max(0.0, dist_blocks - 35.0) * 0.0036;
-    out.fog_factor = clamp(1.0 - exp(-pow(f_arg, 1.45)), 0.0, 0.97);
+    let fog_t = clamp((dist_blocks - 35.0) / 260.0, 0.0, 1.0);
+    out.fog_factor = fog_t * fog_t * (3.0 - 2.0 * fog_t) * 0.97;
 
     out.col = v.col;
     out.shade = v.shade;

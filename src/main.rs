@@ -270,7 +270,7 @@ impl WallPortalApp {
         let mut bm_pitch_deg = -14.0_f32;
         let mut bm_height_offset = 0.0_f32;
         let mut bm_scale = 0.25_f32;
-        let mut bm_hires_radius = 48.0_f32;
+        let mut bm_hires_radius = 96.0_f32;
         let mut sun_strength = 1.0_f32;
         let mut shader_enabled = true;
         let mut auto_day_cycle = false;
@@ -316,7 +316,12 @@ impl WallPortalApp {
                     bm_scale = v.clamp(0.08, 1.0);
                 }
                 if let Some(v) = saved.bm_hires_radius {
-                    bm_hires_radius = v.clamp(16.0, 160.0);
+                    // 48 was the previous default; migrate it to the sharper 96.
+                    bm_hires_radius = if (v - 48.0).abs() < 0.001 {
+                        96.0
+                    } else {
+                        v.clamp(16.0, 160.0)
+                    };
                 }
                 if let Some(v) = saved.sun_strength {
                     sun_strength = v.clamp(0.0, 1.0);
