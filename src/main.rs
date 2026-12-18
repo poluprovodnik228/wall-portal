@@ -118,6 +118,8 @@ struct SavedLayout {
     #[serde(default)]
     window_depth: Option<f32>,
     #[serde(default)]
+    bm_fog: Option<f32>,
+    #[serde(default)]
     auto_day_cycle: Option<bool>,
     #[serde(default)]
     day_cycle_phase: Option<f32>,
@@ -260,6 +262,7 @@ impl WallPortalApp {
         let show_virtual_frame = false;
         let mut window_effect = true;
         let mut window_depth = 0.18_f32;
+        let mut bm_fog = 1.0_f32;
         let mut tracker_gain = 1.0_f32;
         let mut smoothing = 0.28;
         let mut bookmarks = default_bookmarks;
@@ -347,6 +350,9 @@ impl WallPortalApp {
                 if let Some(v) = saved.window_depth {
                     window_depth = v.clamp(0.05, 0.40);
                 }
+                if let Some(v) = saved.bm_fog {
+                    bm_fog = v.clamp(0.2, 3.0);
+                }
                 if let Some(v) = saved.auto_day_cycle {
                     auto_day_cycle = v;
                 }
@@ -406,6 +412,7 @@ impl WallPortalApp {
                 bm_height_offset,
                 bm_scale,
                 bm_hires_radius,
+                bm_fog,
                 fly_offset: Vec3::ZERO,
                 view_yaw_deg: 0.0,
                 view_pitch_deg: 0.0,
@@ -473,6 +480,7 @@ impl WallPortalApp {
             shader_enabled: Some(self.render_state.shader_enabled),
             window_effect: Some(self.render_state.window_effect),
             window_depth: Some(self.render_state.window_depth),
+            bm_fog: Some(self.render_state.bm_fog),
             auto_day_cycle: Some(self.auto_day_cycle),
             day_cycle_phase: Some(self.day_cycle_phase),
         };
@@ -1656,6 +1664,15 @@ impl WallPortalApp {
                                                 0.05..=0.40,
                                             )
                                             .text("Глубина откоса, м"),
+                                        )
+                                        .changed()
+                                    {
+                                        layout_changed = true;
+                                    }
+                                    if ui
+                                        .add(
+                                            egui::Slider::new(&mut self.render_state.bm_fog, 0.2..=3.0)
+                                                .text("Дальность тумана"),
                                         )
                                         .changed()
                                     {

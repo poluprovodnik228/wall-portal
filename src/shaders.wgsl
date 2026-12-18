@@ -8,10 +8,24 @@ struct SceneUniforms {
     horizon_color: vec4<f32>, // rgb = horizon (also fogColor), w = ambient_light
     bluemap_meta: vec4<f32>,  // xy = camera_mc_xz, z = block_scale, w = shader_enabled
     lod: vec4<f32>,           // x = hires detail radius (blocks), y = tile size, zw = tile translate xz
-    window_meta: vec4<f32>,   // x = aperture half width, y = aperture half height, z = wall depth, w = effect enabled
+    window_meta: vec4<f32>,   // x = aperture half width, y = aperture half height, z = wall depth, w = clip world at wall
+    fog_params: vec4<f32>,    // x = fog distance scale
 };
 
 @group(0) @binding(0) var<uniform> scene: SceneUniforms;
+
+// Sky-matching fog color for a world-space position (same gradient as fs_sky).
+fn fog_color_for(world_pos: vec3<f32>) -> vec3<f32> {
+    let dir = normalize(world_pos - scene.eye_pos.xyz);
+    let up = clamp(dir.y, 0.0, 1.0);
+    return mix(scene.horizon_color.rgb, scene.zenith_color.rgb, pow(up, 0.52));
+}
+
+fn fog_amount(dist_blocks: f32) -> f32 {
+    let scale = max(0.2, scene.fog_params.x);
+    let t = clamp((dist_blocks - 35.0 * scale) / (260.0 * scale), 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t) * 0.96;
+}
 
 // ==================== 1. BlueMap Hires Blocks ====================
 @group(1) @binding(0) var atlas_tex: texture_2d_array<f32>;
@@ -37,6 +51,7 @@ struct BlockOut {
     @location(5) blocklight: f32,
     @location(6) fog_factor: f32,
     @location(7) layer: f32,
+    @location(8) world_pos: vec3<f32>,
 };
 
 fn tone_map_soft(x: vec3<f32>) -> vec3<f32> {
@@ -50,8 +65,8 @@ fn vs_block(v: BlockIn) -> BlockOut {
     out.clip_pos = scene.view_proj * world_pos;
 
     let dist_blocks = length(world_pos.xyz - scene.eye_pos.xyz) / max(0.04, scene.bluemap_meta.z);
-    let fog_t = clamp((dist_blocks - 35.0) / 260.0, 0.0, 1.0);
-    out.fog_factor = fog_t * fog_t * (3.0 - 2.0 * fog_t) * 0.96;
+    out.fog_factor = fog_amount(dist_blocks);
+    out.world_pos = world_pos.xyz;
 
     let light = u32(round(v.extra.y * 255.0));
     let frames = max(1.0, f32(u32(round(v.extra.w * 255.0))));
@@ -69,6 +84,10 @@ fn vs_block(v: BlockIn) -> BlockOut {
 
 @fragment
 fn fs_block(in: BlockOut) -> @location(0) vec4<f32> {
+    // Nothing may appear between the viewer and the window plane.
+    if (scene.window_meta.w > 0.5 && in.world_pos.z > 0.0) {
+        discard;
+    }
     let layer_i = i32(round(in.layer));
     let tex = textureSample(atlas_tex, atlas_samp, in.uv, layer_i);
     if (tex.a <= 0.05) {
@@ -99,7 +118,7 @@ fn fs_block(in: BlockOut) -> @location(0) vec4<f32> {
 
         var col = albedo * mix(1.0, in.ao, 0.85) * (sun_col * direct_light + sky_lit + night_ambient + torch_col);
         col = mix(col, tone_map_soft(col * 1.15), 0.55);
-        col = mix(col, scene.horizon_color.rgb, in.fog_factor);
+        col = mix(col, fog_color_for(in.world_pos), in.fog_factor);
         return vec4<f32>(col, tex.a);
     } else {
         let light = mix(in.blocklight, max(in.sunlight, in.blocklight), sun_strength);
@@ -127,6 +146,7 @@ struct LowresOut {
     @location(2) blocklight: f32,
     @location(3) mc_xz: vec2<f32>,
     @location(4) fog_factor: f32,
+    @location(5) world_pos: vec3<f32>,
 };
 
 @vertex
@@ -136,8 +156,8 @@ fn vs_lowres(v: LowresIn) -> LowresOut {
     out.clip_pos = scene.view_proj * world_pos;
 
     let dist_blocks = length(world_pos.xyz - scene.eye_pos.xyz) / max(0.04, scene.bluemap_meta.z);
-    let fog_t = clamp((dist_blocks - 35.0) / 260.0, 0.0, 1.0);
-    out.fog_factor = fog_t * fog_t * (3.0 - 2.0 * fog_t) * 0.97;
+    out.fog_factor = fog_amount(dist_blocks);
+    out.world_pos = world_pos.xyz;
 
     out.col = v.col;
     out.shade = v.shade;
@@ -148,6 +168,9 @@ fn vs_lowres(v: LowresIn) -> LowresOut {
 
 @fragment
 fn fs_lowres(in: LowresOut) -> @location(0) vec4<f32> {
+    if (scene.window_meta.w > 0.5 && in.world_pos.z > 0.0) {
+        discard;
+    }
     let camera_xz = scene.bluemap_meta.xy;
     let tile_size = scene.lod.y;
     let tile_translate = vec2<f32>(scene.lod.z, scene.lod.w);
@@ -175,7 +198,7 @@ fn fs_lowres(in: LowresOut) -> @location(0) vec4<f32> {
             warm_block = vec3<f32>(1.25, 0.72, 0.30) * pow(in.blocklight / 15.0, 1.3);
         }
         color = color * sun_tint + color * warm_block;
-        color = mix(color, scene.horizon_color.rgb, in.fog_factor);
+        color = mix(color, fog_color_for(in.world_pos), in.fog_factor);
     } else {
         let light = mix(in.blocklight, 15.0, sun_strength);
         color *= mix(scene.horizon_color.w, 1.0, light / 15.0);
@@ -211,6 +234,9 @@ fn vs_simple(v: SimpleIn) -> SimpleOut {
 
 @fragment
 fn fs_simple(in: SimpleOut) -> @location(0) vec4<f32> {
+    if (scene.window_meta.w > 0.5 && in.world_pos.z > 0.0) {
+        discard;
+    }
     let ndl = max(0.0, dot(in.norm, normalize(vec3<f32>(0.45, 0.8, 0.38))));
     let lit = in.col * (0.42 + 0.65 * ndl);
     return vec4<f32>(lit, 1.0);

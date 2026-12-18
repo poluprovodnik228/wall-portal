@@ -24,6 +24,7 @@ pub struct SceneUniforms {
     pub bluemap_meta: [f32; 4],
     pub lod: [f32; 4],
     pub window_meta: [f32; 4],
+    pub fog_params: [f32; 4],
 }
 
 #[repr(C)]
@@ -148,6 +149,7 @@ pub struct RenderState {
     pub bm_height_offset: f32,
     pub bm_scale: f32,
     pub bm_hires_radius: f32,
+    pub bm_fog: f32,
     pub fly_offset: Vec3,
     pub view_yaw_deg: f32,
     pub view_pitch_deg: f32,
@@ -1344,11 +1346,15 @@ impl PortalRenderer {
                 state.window_depth.clamp(0.05, 0.40),
                 if state.window_effect { 1.0 } else { 0.0 },
             ],
+            fog_params: [state.bm_fog.clamp(0.2, 3.0), 0.0, 0.0, 0.0],
         };
         self.queue.write_buffer(&self.scene_uniform_buf, 0, bytemuck::bytes_of(&su));
 
         let mut frame_su = su;
         frame_su.model = Mat4::IDENTITY.to_cols_array_2d();
+        // The wall/trim/glass are the window itself, not the world: do not clip
+        // them at the wall plane.
+        frame_su.window_meta[3] = 0.0;
         self.queue.write_buffer(&self.frame_uniform_buf, 0, bytemuck::bytes_of(&frame_su));
 
         let wu = match state.weather {
