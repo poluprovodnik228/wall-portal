@@ -260,23 +260,24 @@ fn fs_wall(in: SimpleOut) -> @location(0) vec4<f32> {
         // Front wall panel: dark matte with a contact shadow around the hole.
         let d = abs(p.xy) - ap;
         let dist = length(max(d, vec2<f32>(0.0)));
-        let contact = exp(-dist * 11.0);
+        let contact = exp(-dist * 9.0);
         let grain = (fract(sin(dot(p.xy, vec2<f32>(41.3, 289.1))) * 43758.55) - 0.5) * 0.012;
         var col = vec3<f32>(0.068, 0.066, 0.062) + grain;
-        col *= 1.0 - 0.60 * contact;
+        col *= 1.0 - 0.72 * contact;
         // Faint warm bounce right at the opening edge.
         col += vec3<f32>(0.055, 0.045, 0.032) * smoothstep(0.12, 0.0, dist);
         return vec4<f32>(col, 1.0);
     }
 
-    // Reveal plane: lighter plaster, shading by normal and depth into the wall.
+    // Reveal plane: plaster, shaded by normal and darkening into the wall so it
+    // reads as a recess instead of a glowing edge.
     let zt = clamp(-p.z / depth, 0.0, 1.0);
-    let facing = 0.55 + 0.45 * max(0.0, dot(n, normalize(vec3<f32>(-0.35, 0.55, 0.45))));
-    let base = vec3<f32>(0.70, 0.66, 0.58) * facing;
-    let shade = mix(1.0, 0.28, zt * zt);
+    let facing = 0.45 + 0.55 * max(0.0, dot(n, normalize(vec3<f32>(-0.35, 0.55, 0.45))));
+    let base = vec3<f32>(0.44, 0.40, 0.34) * facing;
+    let shade = mix(1.0, 0.16, zt * zt);
     var col = base * shade;
-    // Light spilling in from the opening.
-    col += vec3<f32>(0.16, 0.135, 0.095) * (1.0 - zt) * (1.0 - zt);
+    // Soft light spilling in from the opening, only right at the front edge.
+    col += vec3<f32>(0.075, 0.062, 0.042) * (1.0 - zt) * (1.0 - zt);
     return vec4<f32>(col, 1.0);
 }
 

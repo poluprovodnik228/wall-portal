@@ -318,7 +318,7 @@ pub fn build_window_geometry(portal_w: f32, portal_h: f32, depth: f32) -> Window
     );
 
     // Reveals: four planes going into the wall (z from 0 to -d), normals inward.
-    let reveal_col = [0.66, 0.62, 0.55];
+    let reveal_col = [0.50, 0.46, 0.40];
     // Left reveal (faces +x)
     push_quad(
         &mut wall,
