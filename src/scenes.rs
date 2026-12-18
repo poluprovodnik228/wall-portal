@@ -226,8 +226,8 @@ pub fn build_neon_tunnel() -> Vec<SimpleVertex> {
 
 /// Aperture is a fixed fraction of the projected frame. Keep these in sync
 /// with `window_meta` in `src/renderer.rs` / `src/shaders.wgsl`.
-pub const APERTURE_X_FRAC: f32 = 0.86;
-pub const APERTURE_Y_FRAC: f32 = 0.80;
+pub const APERTURE_X_FRAC: f32 = 0.78;
+pub const APERTURE_Y_FRAC: f32 = 0.72;
 
 pub struct WindowGeometry {
     /// Wall panel with the aperture hole + four inner reveal planes.
@@ -368,28 +368,42 @@ pub fn build_window_geometry(portal_w: f32, portal_h: f32, depth: f32) -> Window
         reveal_col,
     );
 
-    // Frame / trim: four bars straddling the aperture edge, protruding to +z.
+    // Minecraft-style wooden frame: oak-log posts on the sides, oak-plank
+    // lintel/bottom rail between them, and a protruding slab sill. Vertex colors
+    // are material tags read by fs_trim (R = log, G = planks, B = slab).
     let mut trim = Vec::with_capacity(6 * 6 * 5);
-    let t = (w.min(h) * 0.05).clamp(0.02, 0.09);
-    let td = 0.05;
+    let side_margin = w * (1.0 - APERTURE_X_FRAC) * 0.5;
+    let vert_margin = h * (1.0 - APERTURE_Y_FRAC) * 0.5;
+    let t = (w.min(h) * 0.085)
+        .clamp(0.035, 0.085)
+        .min(side_margin * 0.5)
+        .min(vert_margin * 0.56);
+    let td = (h * 0.09).clamp(0.03, 0.085);
     let tz = td * 0.5 - 0.012;
-    let wood = [0.40, 0.33, 0.26];
-    let wood_light = [0.50, 0.42, 0.33];
-    push_box(&mut trim, 0.0, ap_hh + t * 0.5, tz, 2.0 * ap_hw + 2.0 * t, t, td, wood, None);
-    push_box(&mut trim, 0.0, -ap_hh - t * 0.5, tz, 2.0 * ap_hw + 2.0 * t, t, td, wood, None);
-    push_box(&mut trim, -ap_hw - t * 0.5, 0.0, tz, t, 2.0 * ap_hh, td, wood, None);
-    push_box(&mut trim, ap_hw + t * 0.5, 0.0, tz, t, 2.0 * ap_hh, td, wood, None);
-    // Sill: protrudes towards the viewer and sideways under the opening.
+    let log_tag = [1.0, 0.0, 0.0];
+    let plank_tag = [0.0, 1.0, 0.0];
+    let slab_tag = [0.0, 0.0, 1.0];
+    let post_h = 2.0 * ap_hh + 2.0 * t;
+    // Vertical log posts (full height, corners).
+    push_box(&mut trim, -ap_hw - t * 0.5, 0.0, tz, t, post_h, td, log_tag, None);
+    push_box(&mut trim, ap_hw + t * 0.5, 0.0, tz, t, post_h, td, log_tag, None);
+    // Horizontal plank beams between the posts (top and bottom of the opening).
+    push_box(&mut trim, 0.0, ap_hh + t * 0.5, tz, 2.0 * ap_hw, t, td, plank_tag, None);
+    push_box(&mut trim, 0.0, -ap_hh - t * 0.5, tz, 2.0 * ap_hw, t, td, plank_tag, None);
+    // Sill slab: protrudes towards the viewer and slightly sideways under the opening.
+    let sh = (h * 0.045).clamp(0.02, 0.045);
+    let sd = (h * 0.14).clamp(0.05, 0.13);
+    let sy_top = -ap_hh - t + 0.014;
     push_box(
         &mut trim,
         0.0,
-        -ap_hh - 0.012,
-        0.02,
-        2.0 * ap_hw + 0.18,
-        0.045,
-        0.14,
-        wood_light,
-        Some([0.58, 0.50, 0.40]),
+        sy_top - sh * 0.5,
+        sd * 0.5 - 0.012,
+        2.0 * ap_hw + 2.0 * t + 0.04,
+        sh,
+        sd,
+        slab_tag,
+        None,
     );
 
     // Glass: single quad just behind the opening plane.

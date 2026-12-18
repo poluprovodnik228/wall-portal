@@ -185,6 +185,7 @@ pub struct PortalRenderer {
     block_pipeline: wgpu::RenderPipeline,
     lowres_pipeline: wgpu::RenderPipeline,
     simple_pipeline: wgpu::RenderPipeline,
+    trim_pipeline: wgpu::RenderPipeline,
     wall_pipeline: wgpu::RenderPipeline,
     glass_pipeline: wgpu::RenderPipeline,
     lines_pipeline: wgpu::RenderPipeline,
@@ -744,6 +745,31 @@ impl PortalRenderer {
             cache: None,
         });
 
+        let trim_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("TrimPipeline"),
+            layout: Some(&scene_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_simple"),
+                buffers: &[simple_vbuf_layout.clone()],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_trim"),
+                targets: &rt_target_opaque,
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                cull_mode: Some(wgpu::Face::Back),
+                ..Default::default()
+            },
+            depth_stencil: depth_rw.clone(),
+            multisample: Default::default(),
+            multiview: None,
+            cache: None,
+        });
+
         let wall_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("WallPipeline"),
             layout: Some(&scene_layout),
@@ -1117,6 +1143,7 @@ impl PortalRenderer {
             block_pipeline,
             lowres_pipeline,
             simple_pipeline,
+            trim_pipeline,
             wall_pipeline,
             glass_pipeline,
             lines_pipeline,
@@ -1575,7 +1602,7 @@ impl PortalRenderer {
                 rpass.set_vertex_buffer(0, self.wall_buf.slice(..));
                 rpass.draw(0..self.wall_count, 0..1);
 
-                rpass.set_pipeline(&self.simple_pipeline);
+                rpass.set_pipeline(&self.trim_pipeline);
                 rpass.set_vertex_buffer(0, self.frame_buf.slice(..));
                 rpass.draw(0..self.frame_count, 0..1);
 

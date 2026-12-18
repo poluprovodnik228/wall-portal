@@ -295,6 +295,89 @@ fn fs_wall(in: SimpleOut) -> @location(0) vec4<f32> {
     return vec4<f32>(col, 1.0);
 }
 
+// Minecraft-style oak trim: procedural pixel textures for logs, planks and slabs.
+// Vertex color is a material tag: R = log, G = planks, B = slab.
+fn trim_hash(p: vec2<f32>) -> f32 {
+    return fract(sin(dot(p, vec2<f32>(127.1, 311.7))) * 43758.5453);
+}
+
+fn trim_pixel_uv(p: vec3<f32>, n: vec3<f32>) -> vec2<f32> {
+    let an = abs(n);
+    if (an.x >= an.y && an.x >= an.z) {
+        return vec2<f32>(p.z, p.y);
+    }
+    if (an.y >= an.z) {
+        return vec2<f32>(p.x, p.z);
+    }
+    return vec2<f32>(p.x, p.y);
+}
+
+fn trim_planks(uv: vec2<f32>) -> vec3<f32> {
+    let texel = 0.0105;
+    let q = floor(uv / texel);
+    let b = floor(q.y / 4.0);
+    let row = q.y - b * 4.0;
+    let ux16 = q.x - floor(q.x / 16.0) * 16.0;
+    let jraw = b * 7.0 + 3.0;
+    let joint = jraw - floor(jraw / 16.0) * 16.0;
+    var col = vec3<f32>(0.63, 0.50, 0.31);
+    let bt = trim_hash(vec2<f32>(b, 3.0)) * 0.08 - 0.04;
+    col += vec3<f32>(bt, bt * 0.9, bt * 0.7);
+    let gr = trim_hash(q) * 0.06 - 0.03;
+    col += vec3<f32>(gr, gr, gr);
+    if (row < 0.5 || abs(ux16 - joint) < 0.5) {
+        col = vec3<f32>(0.35, 0.26, 0.15);
+    } else if (row > 2.5) {
+        col += vec3<f32>(0.05, 0.042, 0.025);
+    }
+    return col;
+}
+
+fn trim_log(uv: vec2<f32>, n: vec3<f32>) -> vec3<f32> {
+    let texel = 0.0105;
+    let q = floor(uv / texel);
+    if (abs(n.y) > 0.5) {
+        // Cut log end: concentric pixel rings.
+        let cx = q.x - floor(q.x / 16.0) * 16.0 - 7.5;
+        let cy = q.y - floor(q.y / 16.0) * 16.0 - 7.5;
+        let ring = floor(max(abs(cx), abs(cy)));
+        var col = vec3<f32>(0.64, 0.51, 0.31);
+        if (ring > 5.0) {
+            col = vec3<f32>(0.34, 0.25, 0.15);
+        } else {
+            if (ring - 2.0 * floor(ring * 0.5) > 0.5) {
+                col *= 0.80;
+            }
+        }
+        return col;
+    }
+    // Bark: vertical pixel columns with darker grooves.
+    let ux = q.x - floor(q.x / 16.0) * 16.0;
+    let ct = trim_hash(vec2<f32>(ux, 1.0));
+    var col = vec3<f32>(0.34, 0.25, 0.15);
+    col += vec3<f32>(ct * 0.10 - 0.05, ct * 0.08 - 0.04, ct * 0.05 - 0.025);
+    let gr = trim_hash(q) * 0.08 - 0.04;
+    col += vec3<f32>(gr, gr * 0.9, gr * 0.7);
+    if (ct > 0.78) {
+        col *= 0.76;
+    }
+    return col;
+}
+
+@fragment
+fn fs_trim(in: SimpleOut) -> @location(0) vec4<f32> {
+    let n = normalize(in.norm);
+    let uv = trim_pixel_uv(in.world_pos, n);
+    var base = trim_planks(uv);
+    if (in.col.r > 0.5) {
+        base = trim_log(uv, n);
+    }
+    // Flat Minecraft-style per-face shading.
+    let ndl = max(0.0, dot(n, normalize(vec3<f32>(0.45, 0.8, 0.38))));
+    let face = 0.58 + 0.62 * ndl;
+    return vec4<f32>(base * face, 1.0);
+}
+
 // ==================== 4. Procedural Atmospheric SkyDome (Early-Z) ====================
 struct SkyOut {
     @builtin(position) clip_pos: vec4<f32>,
