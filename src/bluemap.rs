@@ -32,6 +32,7 @@ pub struct LowresVertex {
     pub shade: f32,
     pub blocklight: f32,
     pub mc_xz: [f32; 2],
+    pub uv: [f32; 2],
 }
 
 #[derive(Deserialize)]
@@ -124,6 +125,10 @@ pub struct LoadedLowresMesh {
     pub vertices: Vec<LowresVertex>,
     pub indices: Vec<u32>,
     pub chunks: Vec<LowresChunk>,
+    /// Native-resolution color map (top half RGB, blocklight in alpha) for crisp LOD1.
+    pub texture_width: u32,
+    pub texture_height: u32,
+    pub texture_rgba: Vec<u8>,
 }
 
 pub struct BlueMapAssets {
@@ -567,8 +572,24 @@ pub fn load_bluemap_assets(dir: &Path) -> Result<BlueMapAssets, String> {
             )
         };
 
-        // 256 segments over the 500-block tile (~2 blocks/cell): noticeably
-        // sharper relief than 128, still far cheaper than hires geometry.
+        // Native-resolution color map for the LOD1 mesh: top half RGB plus the
+        // 0..15 blocklight from the bottom half's red channel in alpha.
+        let tex_w = img_w as u32;
+        let tex_h = (img_h / 2) as u32;
+        let mut texture_rgba = Vec::with_capacity((tex_w * tex_h * 4) as usize);
+        for ty in 0..tex_h {
+            for tx in 0..tex_w {
+                let c = rgba.get_pixel(tx, ty);
+                let m = rgba.get_pixel(tx, ty + tex_h);
+                let bl = ((m[0] as u16) * 17).min(255) as u8;
+                texture_rgba.extend_from_slice(&[c[0], c[1], c[2], bl]);
+            }
+        }
+        let tex_wf = tex_w as f32;
+        let tex_hf = tex_h as f32;
+
+        // 256 segments over the 500-block tile (~2 blocks/cell) for relief;
+        // per-block color detail comes from the texture above.
         let segs = 256usize;
         let mut vertices = Vec::with_capacity((segs + 1) * (segs + 1));
         let origin_x = lt.tx as f32 * lowres_size;
@@ -593,6 +614,7 @@ pub fn load_bluemap_assets(dir: &Path) -> Result<BlueMapAssets, String> {
                     shade,
                     blocklight,
                     mc_xz: [mc_x, mc_z],
+                    uv: [(lx + 0.5) / tex_wf, (lz + 0.5) / tex_hf],
                 });
             }
         }
@@ -636,6 +658,9 @@ pub fn load_bluemap_assets(dir: &Path) -> Result<BlueMapAssets, String> {
             vertices,
             indices,
             chunks,
+            texture_width: tex_w,
+            texture_height: tex_h,
+            texture_rgba,
         });
     }
 

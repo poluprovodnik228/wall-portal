@@ -130,6 +130,8 @@ fn fs_block(in: BlockOut) -> @location(0) vec4<f32> {
 // ==================== 2. BlueMap Lowres LOD1 ====================
 @group(2) @binding(0) var hires_mask_tex: texture_2d<f32>;
 @group(2) @binding(1) var hires_mask_samp: sampler;
+@group(2) @binding(2) var lowres_color_tex: texture_2d<f32>;
+@group(2) @binding(3) var lowres_color_samp: sampler;
 
 struct LowresIn {
     @location(0) pos: vec3<f32>,
@@ -137,6 +139,7 @@ struct LowresIn {
     @location(2) shade: f32,
     @location(3) blocklight: f32,
     @location(4) mc_xz: vec2<f32>,
+    @location(5) uv: vec2<f32>,
 };
 
 struct LowresOut {
@@ -147,6 +150,7 @@ struct LowresOut {
     @location(3) mc_xz: vec2<f32>,
     @location(4) fog_factor: f32,
     @location(5) world_pos: vec3<f32>,
+    @location(6) uv: vec2<f32>,
 };
 
 @vertex
@@ -163,6 +167,7 @@ fn vs_lowres(v: LowresIn) -> LowresOut {
     out.shade = v.shade;
     out.blocklight = v.blocklight;
     out.mc_xz = v.mc_xz;
+    out.uv = v.uv;
     return out;
 }
 
@@ -188,19 +193,28 @@ fn fs_lowres(in: LowresOut) -> @location(0) vec4<f32> {
         }
     }
 
-    var color = in.col + in.shade;
+    // Per-block color + blocklight come from the native LOD1 map texture
+    // (RGB = top-down color map, A = blocklight 0..15 scaled to 0..255).
+    let tex_c = textureSampleLevel(
+        lowres_color_tex,
+        lowres_color_samp,
+        clamp(in.uv, vec2<f32>(0.0), vec2<f32>(1.0)),
+        0.0,
+    );
+    let bl15 = tex_c.a * 15.0;
+    var color = tex_c.rgb + in.shade;
     let sun_strength = scene.sun_dir.w;
 
     if (scene.bluemap_meta.w > 0.5) {
         let sun_tint = mix(vec3<f32>(0.20, 0.25, 0.42), vec3<f32>(1.02, 0.99, 0.94), sun_strength);
         var warm_block = vec3<f32>(0.0);
-        if (in.blocklight > 0.0) {
-            warm_block = vec3<f32>(1.25, 0.72, 0.30) * pow(in.blocklight / 15.0, 1.3);
+        if (bl15 > 0.0) {
+            warm_block = vec3<f32>(1.25, 0.72, 0.30) * pow(bl15 / 15.0, 1.3);
         }
         color = color * sun_tint + color * warm_block;
         color = mix(color, fog_color_for(in.world_pos), in.fog_factor);
     } else {
-        let light = mix(in.blocklight, 15.0, sun_strength);
+        let light = mix(bl15, 15.0, sun_strength);
         color *= mix(scene.horizon_color.w, 1.0, light / 15.0);
     }
 

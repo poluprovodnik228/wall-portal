@@ -88,6 +88,7 @@ pub struct GpuLowresTile {
     pub aabb_min: Vec3,
     pub aabb_max: Vec3,
     pub chunks: Vec<LowresChunk>,
+    pub bind_group: wgpu::BindGroup,
 }
 
 pub struct GpuSurfaceMesh {
@@ -343,6 +344,22 @@ impl PortalRenderer {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering),
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
             ],
         });
 
@@ -546,6 +563,33 @@ impl PortalRenderer {
             min_filter: wgpu::FilterMode::Nearest,
             ..Default::default()
         });
+        let scene_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        // Fallback 1x1 LOD1 color texture for the shared bind group (tiles get
+        // their own per-tile bind groups with real color maps below).
+        let default_lowres_tex = device.create_texture_with_data(
+            &queue,
+            &wgpu::TextureDescriptor {
+                label: Some("LowresColorDefault"),
+                size: wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            },
+            wgpu::util::TextureDataOrder::LayerMajor,
+            &[255u8, 255, 255, 255],
+        );
+        let default_lowres_view = default_lowres_tex.create_view(&Default::default());
         let lowres_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("LowresBG"),
             layout: &lowres_bgl,
@@ -558,13 +602,15 @@ impl PortalRenderer {
                     binding: 1,
                     resource: wgpu::BindingResource::Sampler(&mask_samp),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&default_lowres_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(&scene_sampler),
+                },
             ],
-        });
-
-        let scene_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            ..Default::default()
         });
 
         let rt_width = 1280;
@@ -645,7 +691,8 @@ impl PortalRenderer {
                     array_stride: std::mem::size_of::<LowresVertex>() as u64,
                     step_mode: wgpu::VertexStepMode::Vertex,
                     attributes: &wgpu::vertex_attr_array![
-                        0 => Float32x3, 1 => Float32x3, 2 => Float32, 3 => Float32, 4 => Float32x2
+                        0 => Float32x3, 1 => Float32x3, 2 => Float32, 3 => Float32, 4 => Float32x2,
+                        5 => Float32x2
                     ],
                 }],
                 compilation_options: Default::default(),
@@ -955,12 +1002,55 @@ impl PortalRenderer {
                     aabb_min = aabb_min.min(p);
                     aabb_max = aabb_max.max(p);
                 }
+                let color_tex = device.create_texture_with_data(
+                    &queue,
+                    &wgpu::TextureDescriptor {
+                        label: Some("LowresColor"),
+                        size: wgpu::Extent3d {
+                            width: lt.texture_width.max(1),
+                            height: lt.texture_height.max(1),
+                            depth_or_array_layers: 1,
+                        },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                        view_formats: &[],
+                    },
+                    wgpu::util::TextureDataOrder::LayerMajor,
+                    &lt.texture_rgba,
+                );
+                let color_view = color_tex.create_view(&Default::default());
+                let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("LowresTileBG"),
+                    layout: &lowres_bgl,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(&mask_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::Sampler(&mask_samp),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::TextureView(&color_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: wgpu::BindingResource::Sampler(&scene_sampler),
+                        },
+                    ],
+                });
                 lowres_tiles.push(GpuLowresTile {
                     vertex_buf: vb,
                     index_buf: ib,
                     aabb_min,
                     aabb_max,
                     chunks: lt.chunks.clone(),
+                    bind_group,
                 });
             }
         }
@@ -1459,6 +1549,7 @@ impl PortalRenderer {
                         if aabb_outside_frustum(mvp, lt.aabb_min, lt.aabb_max) {
                             continue;
                         }
+                        rpass.set_bind_group(2, &lt.bind_group, &[]);
                         rpass.set_vertex_buffer(0, lt.vertex_buf.slice(..));
                         rpass.set_index_buffer(lt.index_buf.slice(..), wgpu::IndexFormat::Uint32);
                         for ch in &lt.chunks {
@@ -1472,6 +1563,7 @@ impl PortalRenderer {
                             );
                         }
                     }
+                    rpass.set_bind_group(2, &self.lowres_bind_group, &[]);
                 }
             }
 
