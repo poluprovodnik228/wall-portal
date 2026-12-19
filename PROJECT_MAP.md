@@ -22,8 +22,9 @@ wall-portal-rs/
 ├── src/
 │   ├── main.rs                 # winit ApplicationHandler, 2 окна (macOS/Linux X11/Wayland), 3-колоночный UI (egui), рендер-цикл не зависит от окна настроек
 │   ├── renderer.rs             # wgpu-рендерер (Metal / Vulkan / GL), frustum culling + detail radius, окно-в-стене (стена/откосы/рама/стекло), RT до 1920×1080, dual-window present
-│   ├── shaders.wgsl            # Все WGSL-шейдеры (блоки BlueMap, LOD1, руины/тоннель, небо, погода, маппер и метки)
+│   ├── shaders.wgsl            # Все WGSL-шейдеры (блоки BlueMap, LOD1, руины/тоннель, GLB-модель, небо, погода, маппер и метки)
 │   ├── bluemap.rs              # Парсер бинарных .prbm тайлов BlueMap, Texture2DArray атлас, запечка LOD1 мешей
+│   ├── model.rs                # Лёгкий GLB-парсер (без новых зависимостей): вершины 24 Б, чанки 8×4×8, raycast, мип-цепочка
 │   ├── mapper.rs               # Модель поверхностей (Quad / Polygon / Mask), триангуляция earcutr, inputRect
 │   ├── math.rs                 # Off-axis проекция, 2D проективная гомография (8x8), расчёт атмосферы день/ночь
 │   ├── scenes.rs              # Процедурная геометрия: Руины, Неоновый тоннель, небесная сфера, окно в стене (стена+откосы+рама+подоконник+стекло)
@@ -33,6 +34,7 @@ wall-portal-rs/
     ├── web/
     │   ├── tracker.html        # Мобильный клиент: камера по 4 меткам (PnP), WebXR (AR), тачпад, пульт
     │   └── shared.css          # Graphite-тема для мобильной страницы
+    ├── models/                 # (опционально) village.glb — модель «Деревня» кладётся пользователем, в репозиторий не входит
     └── bluemap/
         ├── manifest.json       # Индекс 63 hires-тайлов и 4 LOD1-тайлов мира Minecraft
         ├── settings.json       # Размеры тайлов, смещения и ambientLight
@@ -53,7 +55,7 @@ wall-portal-rs/
                                              │  (1 проход в offscreen Rgba8Unorm + Depth32Float)
                                              ├─ 1. Hires .prbm тайлы (AABB frustum culling, 1 draw/тайл)
                                              ├─ 2. LOD1 террейн (4 индексных меша)
-                                             ├─ 3. Процедурные миры (Руины / Тоннель)
+                                             ├─ 3. Процедурные миры (Руины / Тоннель) / GLB-модель «Деревня» (чанки с frustum culling)
                                              ├─ 4. Небо (Early-Z сфера z/w = 1.0, облака и звёзды)
                                              └─ 5. Частицы погоды (260 instanced billboard-квадов)
                                                         │
@@ -73,11 +75,13 @@ wall-portal-rs/
   * Авто-качество (`Авто 60`) — приоритет чёткости: старт с 1.0, таймеры FPS сбрасываются после загрузки BlueMap, шаги 1.0 → 0.85 → 0.8 (минимум 0.8), понижение при устойчивом avg < 46 с кулдауном 6 с, повышение не раньше 45 с стабильных ≥59 FPS; падение вскоре после повышения блокирует повышение до конца сессии (`auto_raise_locked`).
   * `elevate_projector_above_menubar` — через `raw-window-handle` + `objc2` поднимает уровень `NSWindow` проектора до `26` (выше `NSMainMenuWindowLevel = 24`) и включает `NSWindowCollectionBehavior` (`273`), убирая верхнюю полосу macOS на HDMI.
   * `compute_stage_rects` — раскладка центрального холста в режиме `Output` или `Input + Output`.
+  * `pick_village_at` / `reset_village_camera` — выбор локации кликом по модели «Деревня» в режиме обзора (NDC → `PortalRenderer::pick_village`, камера центрируется на точку попадания) и сброс камеры деревни; после вызова `egui_ctx.run` сбрасывается фокус egui (`stop_text_input`), чтобы `Tab` не перехватывался навигацией фокуса и не «съедал» следующие горячие клавиши.
   * `build_egui_ui` — 3-колоночный интерфейс в стиле MadMapper: верхняя панель инструментов, левая панель слоёв/маппинга, правая панель 3D-мира и QR-трекинга.
   * Обработка паник (`std::panic::set_hook` -> `crash.log`) и событий окон/мониторов (`runtime.log`).
 
 * **[src/renderer.rs](file:///Users/pidop/wall-portal-rs/src/renderer.rs)**
-  * `PortalRenderer` — инициализация `wgpu` (Metal backend), загрузка WGSL-пайплайнов (`block_pipeline`, `lowres_pipeline`, `simple_pipeline`, `lines_pipeline`, `sky_pipeline`, `weather_pipeline`, `mapper_pipeline`).
+  * `PortalRenderer` — инициализация `wgpu` (Metal backend), загрузка WGSL-пайплайнов (`block_pipeline`, `lowres_pipeline`, `simple_pipeline`, `lines_pipeline`, `model_pipeline`, `sky_pipeline`, `weather_pipeline`, `mapper_pipeline`).
+  * `ensure_village_loaded` / `pick_village` / `village_model_matrix` — ленивая загрузка GLB-модели «Деревня» (`assets/models/`, `~/Downloads`, `WP_VILLAGE_MODEL`) в кэш `GpuVillage` (один VB/IB, чанки, атлас с мипами, bind group с `scene_uniform_buf`), CPU-raycast по чанкам/треугольникам для выбора локации и матрица камеры `T(0,-0.05,-0.25) · S(scale) · Rx(-pitch) · Ry(-yaw) · T(-pos)`; при отсутствии файла поиск повторяется не чаще раза в 2 с, ошибка парсинга кэшируется и показывается в UI.
   * `sync_surfaces` — пересобирает вершинные буферы только при изменении `points` (`cached_points`), считает матрицу гомографии через `compute_homography_to_unit_square` и обновляет `MapperUniforms` (`homography`, `input_rect`, `params`, `flags`, `extra`, `markers`).
   * `render_scene` — для BlueMap рисует hires-тайл, только если его XZ-прямоугольник ближе `state.bm_hires_radius` блоков к камере `bm_origin.xz`; LOD1-шейдер отбрасывает те же тайлы по `SceneUniforms::lod` и показывает дальний рельеф.
   * `render_to_window` — использует фактический размер `frame.texture` (`tex_w × tex_h`) для `set_viewport` / `set_scissor_rect` и `egui_wgpu::ScreenDescriptor`, поддерживает одновременную отрисовку Input-превью и Output-поверхностей в заданные viewport-прямоугольники.
@@ -86,11 +90,18 @@ wall-portal-rs/
   * `vs_block` / `fs_block` — рендер чанков BlueMap с `Texture2DArray`, AO, sunlight/blocklight, туманом (smoothstep-аппроксимация в вершинном шейдере) и освещением. `BlockVertex` упакован в 32 байта (snorm8 нормали, unorm8 цвет/AO, свет в полубайтах), тайлы сварены и рисуются индексными буферами.
   * `fs_wall` / `fs_trim` / `vs_glass` / `fs_glass` — стена с проёмом и контактной тенью, откосы по нормалям; рама в стиле Minecraft (`fs_trim`: процедурные пиксельные текстуры дубовых досок, брёвен и плиты-подоконника, метка материала в цвете вершины); стекло с бликами от положения глаз, грязью, каплями и потёками (усиление в дождь по `weather.velocity`).
   * `vs_lowres` / `fs_lowres` — дальний LOD1-ландшафт: `hires_mask` и расстояние до тайла определяют, где показывать LOD1 вместо hires (за пределами радиуса детализации). Цвет и blocklight сэмплятся из нативной текстуры карты LOD1 (1 пиксель/блок; top-half RGB + blocklight в альфе), а не из интерполированных вершинных цветов.
+  * `vs_model` / `fs_model` — статическая GLB-модель «Деревня»: `scene.model`, атлас из `group(0) binding(1/2)` (общий `SceneUniforms` в binding 0), отсечение `tex.a < 0.5` без сортировки, плоское Minecraft-освещение (ambient + направленный свет).
   * `vs_sky` / `fs_sky` — процедурный купол неба с солнцем, облаками fbm и ночными звёздами.
   * `vs_mapper` / `fs_mapper` — проективная коррекция, сглаживание краёв (`feather`), виньетка, теплота стены, чёрные маски (`SurfaceType::Mask`), флип/поворот UV, калибровочная сетка с диагоналями и отрисовка 4 угловых fiducial-меток (`eval_fiducial_4x4`).
 
 * **[src/bluemap.rs](file:///Users/pidop/wall-portal-rs/src/bluemap.rs)**
   * `load_bluemap_assets` — читает `manifest.json`, `settings.json`, декодирует PNG из `textures.json` в `32×32` `Texture2DArray`, парсит 63 `.prbm` файла (`parse_prbm_vertices`, по 1 вершинному буферу на тайл с готовым AABB) и запекает 4 `LOD1` PNG в `128×128` террейн-меши.
+
+* **[src/model.rs](file:///Users/pidop/wall-portal-rs/src/model.rs)**
+  * `find_village_model` — поиск GLB: `WP_VILLAGE_MODEL`, `assets/models/{village,minecraft_village,minecraft_village__aldea_de_minecraft}.glb` и любой `*.glb` в `assets/models/`, затем `~/Downloads/minecraft_village__aldea_de_minecraft.glb` и `~/Downloads/*village*.glb`.
+  * `load_glb_model` — разбор GLB (JSON + BIN чанки через `serde_json`), обход узлов с матрицами/TRS, извлечение треугольных примитивов (POSITION/NORMAL/TEXCOORD_0, индексы u8/u16/u32), декодирование base-color PNG через `image`, упаковка `ModelVertex { position: [f32;3], normal: [i8;4], uv: [f32;2] }` (24 Б).
+  * `build_chunks` / `raycast_model` — группировка треугольников по сетке 8×4×8 с AABB чанков (только переупорядочивание индексов) и Möller–Trumbore raycast с отсечением по AABB; `build_mip_chain` — 2×2 box-filter мип-цепочка для `create_texture_with_data`.
+  * Атрибуция модели: «Minecraft Village / Aldea De Minecraft» — JoepHc, CC-BY 4.0, Sketchfab (`minecraft-village-aldea-de-minecraft-56dbc334264944b780ded06f2b782917`).
 
 * **[src/mapper.rs](file:///Users/pidop/wall-portal-rs/src/mapper.rs)**
   * `Surface` (`SurfaceType::Quad`, `Polygon`, `Mask`), поля `points`, `warp_corners`, `input_rect`, `feather`, `brightness`, `vignette`, `warmth`, `opacity`, `flip_x`, `flip_y`, `uv_rot`.
