@@ -651,7 +651,8 @@ struct MapperUniforms {
     params: vec4<f32>,  // x=feather, y=brightness, z=vignette, w=warmth
     flags: vec4<f32>,   // x=show_grid, y=align_mask, z=is_selected, w=surface_is_srgb
     extra: vec4<f32>,   // x=is_mask, y=opacity, z=flip_mask (bit0=X, bit1=Y), w=rot_quadrants (0..3)
-    markers: vec4<f32>, // x=show_markers, y=mw_uv, z=mh_uv, w=pad_v
+    markers: vec4<f32>, // x=show_markers, y=half_u, z=half_v, w=centre_x
+    markers2: vec4<f32>,// x=centre_y
 };
 
 fn eval_fiducial_4x4(lu: f32, lv: f32, code: u32) -> f32 {
@@ -786,27 +787,31 @@ fn fs_mapper(in: MapperOut) -> @location(0) vec4<f32> {
         }
 
         if (mp.markers.x > 0.5) {
-            let pu = 0.015;
-            let pv = mp.markers.w;
-            let mw = mp.markers.y;
-            let mh = mp.markers.z;
+            // Four 24 cm fiducials centred at (+-36, +-15) cm from the portal
+            // centre (layout shared with renderer.rs marker_layout_uv,
+            // tracker.html getMarkerWallCorners and /markers). Corner markers
+            // left the phone's frame on ordinary movement.
+            let hu = mp.markers.y;
+            let hv = mp.markers.z;
+            let cu = mp.markers.w;
+            let cv = mp.markers2.x;
             let u = clamped_uv.x;
             let v = clamped_uv.y;
-
-            if (u >= pu && u <= pu + mw && v >= pv && v <= pv + mh) {
-                let m = eval_fiducial_4x4((u - pu) / mw, (v - pv) / mh, 0x103fu);
-                color = vec3<f32>(m);
-                alpha = 1.0;
-            } else if (u >= 1.0 - pu - mw && u <= 1.0 - pu && v >= pv && v <= pv + mh) {
-                let m = eval_fiducial_4x4((u - (1.0 - pu - mw)) / mw, (v - pv) / mh, 0x11c7u);
-                color = vec3<f32>(m);
-                alpha = 1.0;
-            } else if (u >= 1.0 - pu - mw && u <= 1.0 - pu && v >= 1.0 - pv - mh && v <= 1.0 - pv) {
-                let m = eval_fiducial_4x4((u - (1.0 - pu - mw)) / mw, (v - (1.0 - pv - mh)) / mh, 0x11f8u);
-                color = vec3<f32>(m);
-                alpha = 1.0;
-            } else if (u >= pu && u <= pu + mw && v >= 1.0 - pv - mh && v <= 1.0 - pv) {
-                let m = eval_fiducial_4x4((u - pu) / mw, (v - (1.0 - pv - mh)) / mh, 0x164bu);
+            // v grows downwards: the top row is at 0.5 - cv.
+            var code = 0u;
+            var u0 = 0.0;
+            var v0 = 0.0;
+            if (u >= 0.5 - cu - hu && u <= 0.5 - cu + hu && v >= 0.5 - cv - hv && v <= 0.5 - cv + hv) {
+                code = 0x103fu; u0 = 0.5 - cu - hu; v0 = 0.5 - cv - hv;
+            } else if (u >= 0.5 + cu - hu && u <= 0.5 + cu + hu && v >= 0.5 - cv - hv && v <= 0.5 - cv + hv) {
+                code = 0x11c7u; u0 = 0.5 + cu - hu; v0 = 0.5 - cv - hv;
+            } else if (u >= 0.5 + cu - hu && u <= 0.5 + cu + hu && v >= 0.5 + cv - hv && v <= 0.5 + cv + hv) {
+                code = 0x11f8u; u0 = 0.5 + cu - hu; v0 = 0.5 + cv - hv;
+            } else if (u >= 0.5 - cu - hu && u <= 0.5 - cu + hu && v >= 0.5 + cv - hv && v <= 0.5 + cv + hv) {
+                code = 0x164bu; u0 = 0.5 - cu - hu; v0 = 0.5 + cv - hv;
+            }
+            if (code != 0u) {
+                let m = eval_fiducial_4x4((u - u0) / (2.0 * hu), (v - v0) / (2.0 * hv), code);
                 color = vec3<f32>(m);
                 alpha = 1.0;
             }
