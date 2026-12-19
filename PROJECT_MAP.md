@@ -117,7 +117,7 @@ wall-portal-rs/
   * `TrackerServerInfo::set_portal_dims` / `set_surface` — broadcast-сообщение `{type:"config", portalW, portalH, surfaceIndex, surfaceCount, surfacePoints}` всем подключённым трекерам; последнее значение хранится в `ConfigState` и отправляется новому клиенту сразу при подключении.
   * Входящее `{type:"mapping", points:[[x,y]×4]}` → `TrackerEvent::Mapping` (точки клампятся в 0..1 на сервере).
   * Маршруты: `/tracker`, `/markers` (страница печати 4 SVG-меток `0x103f, 0x11c7, 0x11f8, 0x164b`), `/shared.css`, `/ws`.
-  * Раскладка меток: 4 квадратные метки 24 см, центры ±36 см (X) и ±15 см (Y) от центра портала (`marker_layout_uv` в `renderer.rs`, `fs_mapper` в `shaders.wgsl`, `getMarkerWallCorners` в `tracker.html`, инструкция на `/markers`).
+  * Раскладка меток: 4 квадратные метки ~21 см в углах рамки, центры ±67 см (X) и ±32 см (Y) от центра портала (`marker_layout_uv` в `renderer.rs`, `fs_mapper` в `shaders.wgsl`, `getMarkerWallCorners` в `tracker.html`, инструкция на `/markers`).
   * В `tracker.html`: три режима ввода позы — **Камера по меткам** (детектор 640 px: адаптивный порог + поиск 4 углов с субпиксельным уточнением + планарный PnP `solvePoseFromMarkers` с отсечкой по ошибке репроекции; дедупликация по id, нужно ≥3 меток, One Euro-фильтр с усиленным сглаживанием Z и гейтингом скачков; размеры портала приходят по WebSocket), **AR без меток (WebXR)** с компенсацией рычага кисти, и **Тачпад**.
 
 ---

@@ -2152,9 +2152,9 @@ pub fn village_model_matrix(state: &RenderState) -> Mat4 {
 /// for four square fiducials of `MARKER_SIZE_M` centred at (+-cx, +-cy) metres.
 /// Must match `getMarkerWallCorners` in assets/web/tracker.html and the
 /// `mp.markers`/`mp.markers2` checks in shaders.wgsl.
-pub const MARKER_SIZE_M: f32 = 0.24;
-pub const MARKER_CX_M: f32 = 0.36;
-pub const MARKER_CY_M: f32 = 0.15;
+pub const MARKER_SIZE_M: f32 = 0.208;
+pub const MARKER_CX_M: f32 = 0.672;
+pub const MARKER_CY_M: f32 = 0.322;
 
 pub fn marker_layout_uv(portal_w: f32, portal_h: f32) -> (f32, f32, f32, f32) {
     let pw = portal_w.max(0.2);
@@ -2313,12 +2313,13 @@ mod tests {
             let sh = 2.0 * hv * h;
             assert!((sm - sh).abs() < 1e-3, "not square {sm} vs {sh} for {w}x{h}");
         }
-        // Default 1.6x0.9 window: 24 cm markers at +-36/+-15 cm.
+        // Default 1.6x0.9 window: frame-corner markers (as before the inset
+        // experiment) so they stay outside the visible picture.
         let (hu, hv, cu, cv) = marker_layout_uv(1.6, 0.9);
-        assert!((hu - 0.075).abs() < 1e-5);
-        assert!((hv - 0.13333334).abs() < 1e-5);
-        assert!((cu - 0.225).abs() < 1e-5);
-        assert!((cv - 0.16666667).abs() < 1e-5);
+        assert!((hu - 0.065).abs() < 1e-5);
+        assert!((hv - 0.11555556).abs() < 1e-5);
+        assert!((cu - 0.42).abs() < 1e-5);
+        assert!((cv - 0.35777777).abs() < 1e-5);
     }
 
     #[test]
