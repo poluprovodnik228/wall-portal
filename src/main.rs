@@ -639,16 +639,19 @@ impl WallPortalApp {
         let Some(hit) = renderer.pick_village(&self.render_state, ndc_x, ndc_y) else {
             return;
         };
-        let yaw = self.render_state.village_yaw_deg.to_radians();
-        let pitch = self.render_state.village_pitch_deg.to_radians();
-        let rot = Mat4::from_rotation_x(-pitch) * Mat4::from_rotation_y(-yaw);
-        let fwd = rot.inverse().transform_vector3(Vec3::NEG_Z).normalize_or_zero();
         let dist = (hit - self.render_state.village_pos).length();
-        if dist < 1e-4 || fwd.length_squared() < 0.5 {
+        if dist < 1e-4 {
             return;
         }
         let focus = (dist * 0.55).clamp(5.0, 26.0);
-        self.render_state.village_pos = hit - fwd * focus;
+        self.render_state.village_pos = renderer::village_focus_pos(
+            hit,
+            self.render_state.village_yaw_deg,
+            self.render_state.village_pitch_deg,
+            self.render_state.eye,
+            self.render_state.village_scale,
+            focus,
+        );
         self.save_layout();
     }
 
@@ -2539,7 +2542,6 @@ impl ApplicationHandler for WallPortalApp {
                 }
 
                 if self.mouse_sim
-                    && self.render_state.world != WorldKind::Village
                     && (!self.render_state.edit_mode || self.alt_held)
                     && !consumed_by_egui
                     && preview_rect.contains(pos)

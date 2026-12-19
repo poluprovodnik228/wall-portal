@@ -2092,6 +2092,45 @@ pub fn village_model_matrix(state: &RenderState) -> Mat4 {
     scale_pos * r_pitch * r_yaw * t_origin
 }
 
+/// Computes the camera position (`village_pos`) that places `hit` exactly in
+/// the middle of the window for the current off-axis eye and yaw/pitch, at
+/// roughly `focus` model units of scaled viewing distance.
+///
+/// The window's center ray in world space is the line through the portal
+/// center and the eye (`w = mu * eye`), so with an eye offset from mouse/phone
+/// tracking the picked point stays centered instead of drifting sideways.
+pub fn village_focus_pos(
+    hit: Vec3,
+    yaw_deg: f32,
+    pitch_deg: f32,
+    eye: Vec3,
+    scale: f32,
+    focus: f32,
+) -> Vec3 {
+    let yaw = yaw_deg.to_radians();
+    let pitch = pitch_deg.to_radians();
+    let rot = Mat4::from_rotation_x(-pitch) * Mat4::from_rotation_y(-yaw);
+    let scale = scale.max(0.01);
+    let ez = eye.z.max(0.2);
+    let eye_len = Vec3::new(eye.x, eye.y, ez).length().max(0.2);
+    // Pick mu so the hit lands `focus` model units behind the portal plane
+    // (world z = -0.25 - scale * focus), matching the previous zoom level.
+    // With mu < 0 the point w = mu * eye stays behind the wall plane, so no
+    // geometry can poke in front of the window frame.
+    let mu = 1.0 - (ez + 0.25 + scale * focus) / eye_len;
+    // Must match the translation in `village_model_matrix`.
+    let t0 = Vec3::new(0.0, -0.05, -0.25);
+    let target = mu * eye - t0;
+    let dir_model = rot
+        .inverse()
+        .transform_vector3(target.normalize_or_zero())
+        .normalize_or_zero();
+    if dir_model.length_squared() < 0.5 {
+        return hit - rot.inverse().transform_vector3(Vec3::NEG_Z) * focus;
+    }
+    hit - dir_model * (target.length() / scale)
+}
+
 fn aabb_outside_frustum(mvp: Mat4, min: Vec3, max: Vec3) -> bool {
     let corners = [
         Vec4::new(min.x, min.y, min.z, 1.0),
@@ -2127,4 +2166,59 @@ fn aabb_outside_frustum(mvp: Mat4, min: Vec3, max: Vec3) -> bool {
         || out_top == 8
         || out_near == 8
         || out_far == 8
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::math::off_axis_view_proj;
+
+    #[test]
+    fn village_focus_pos_centers_picked_point_for_any_eye_offset() {
+        // With tracking-driven eye offsets, the old `hit - (-Z) * focus`
+        // recentering left the picked point far off-center (up to ~0.4 NDC).
+        // `village_focus_pos` must land it exactly at NDC (0, 0).
+        let cases: [(f32, f32, Vec3, Vec3); 5] = [
+            // yaw, pitch, eye, pos
+            (0.0, 0.0, Vec3::new(0.0, 0.0, 2.0), Vec3::new(0.0, 30.0, 80.0)),
+            (30.0, -12.0, Vec3::new(0.6, -0.3, 2.0), Vec3::new(-10.0, 20.0, 55.0)),
+            (-75.0, 25.0, Vec3::new(-0.7, 0.4, 1.4), Vec3::new(40.0, 12.0, -30.0)),
+            (140.0, -60.0, Vec3::new(0.8, 0.45, 2.0), Vec3::new(5.0, 40.0, 10.0)),
+            (0.0, -12.0, Vec3::new(0.0, 0.0, 2.0), Vec3::new(0.0, 30.0, 80.0)),
+        ];
+        let scale = 0.2_f32;
+        let portal_w = 1.6_f32;
+        let portal_h = 0.9_f32;
+        for (yaw, pitch, eye, start_pos) in cases {
+            let rot = Mat4::from_rotation_x(-pitch.to_radians())
+                * Mat4::from_rotation_y(-yaw.to_radians());
+            let model_of = |pos: Vec3| {
+                Mat4::from_translation(Vec3::new(0.0, -0.05, -0.25))
+                    * Mat4::from_scale(Vec3::splat(scale))
+                    * rot
+                    * Mat4::from_translation(-pos)
+            };
+            // A point roughly 20 model units ahead of the current camera.
+            let ahead = rot.inverse().transform_vector3(Vec3::NEG_Z);
+            let hit = start_pos + ahead * 20.0;
+            let focus = 12.0_f32;
+            let new_pos = village_focus_pos(hit, yaw, pitch, eye, scale, focus);
+            let vp = off_axis_view_proj(eye, portal_w, portal_h, 0.05, 600.0);
+            let clip = vp * model_of(new_pos) * hit.extend(1.0);
+            assert!(clip.w > 0.0, "point must stay in front of the camera");
+            let ndc = clip.truncate() / clip.w;
+            assert!(
+                ndc.x.abs() < 1e-3 && ndc.y.abs() < 1e-3,
+                "picked point off-center: ndc={ndc:?} for yaw={yaw} pitch={pitch} eye={eye:?}"
+            );
+            // The picked point must stay behind the wall plane (z < 0), never
+            // in front of the portal where it would cover the window frame.
+            let world = model_of(new_pos) * hit.extend(1.0);
+            assert!(
+                world.z < -0.05,
+                "picked point in front of wall: z={} (focus={focus})",
+                world.z
+            );
+        }
+    }
 }
