@@ -1536,6 +1536,7 @@ impl PortalRenderer {
         };
 
         let world_mvp = vp * model;
+        let frustum = Frustum::from_view_proj(world_mvp);
         let su = SceneUniforms {
             view_proj: vp.to_cols_array_2d(),
             model: model.to_cols_array_2d(),
@@ -1661,7 +1662,6 @@ impl PortalRenderer {
                 }
                 WorldKind::BlueMap => {
                     // 1. Batched hires tiles with CPU frustum culling (1 draw call per tile!)
-                    let mvp = world_mvp;
                     let cam_x = state.bm_origin.x;
                     let cam_z = state.bm_origin.z;
                     // Draw hires slightly past the LOD1 cutoff radius so the two
@@ -1669,7 +1669,7 @@ impl PortalRenderer {
                     let radius = state.bm_hires_radius.max(1.0) + 8.0;
                     rpass.set_pipeline(&self.block_pipeline);
                     for tile in &self.hires_tiles {
-                        if aabb_outside_frustum(mvp, tile.aabb_min, tile.aabb_max) {
+                        if frustum.is_aabb_outside(tile.aabb_min, tile.aabb_max) {
                             continue;
                         }
                         if !tile_within_radius(tile, cam_x, cam_z, radius) {
@@ -1682,14 +1682,14 @@ impl PortalRenderer {
                     // 2. Distant 60-chunk LOD1 terrain
                     rpass.set_pipeline(&self.lowres_pipeline);
                     for lt in &self.lowres_tiles {
-                        if aabb_outside_frustum(mvp, lt.aabb_min, lt.aabb_max) {
+                        if frustum.is_aabb_outside(lt.aabb_min, lt.aabb_max) {
                             continue;
                         }
                         rpass.set_bind_group(2, &lt.bind_group, &[]);
                         rpass.set_vertex_buffer(0, lt.vertex_buf.slice(..));
                         rpass.set_index_buffer(lt.index_buf.slice(..), wgpu::IndexFormat::Uint32);
                         for ch in &lt.chunks {
-                            if aabb_outside_frustum(mvp, ch.aabb_min, ch.aabb_max) {
+                            if frustum.is_aabb_outside(ch.aabb_min, ch.aabb_max) {
                                 continue;
                             }
                             rpass.draw_indexed(
@@ -1703,13 +1703,12 @@ impl PortalRenderer {
                 }
                 WorldKind::Village => {
                     if let Some(ref vm) = self.village_gpu {
-                        let mvp = world_mvp;
-                        rpass.set_pipeline(&self.model_pipeline);
+                            rpass.set_pipeline(&self.model_pipeline);
                         rpass.set_bind_group(0, &vm.bind_group, &[]);
                         rpass.set_vertex_buffer(0, vm.vertex_buf.slice(..));
                         rpass.set_index_buffer(vm.index_buf.slice(..), wgpu::IndexFormat::Uint16);
                         for ch in &vm.chunks {
-                            if aabb_outside_frustum(mvp, ch.aabb_min, ch.aabb_max) {
+                            if frustum.is_aabb_outside(ch.aabb_min, ch.aabb_max) {
                                 continue;
                             }
                             rpass.draw_indexed(
@@ -2135,47 +2134,102 @@ pub fn village_focus_pos(
     hit - dir_model * (target.length() / scale)
 }
 
-fn aabb_outside_frustum(mvp: Mat4, min: Vec3, max: Vec3) -> bool {
-    let corners = [
-        Vec4::new(min.x, min.y, min.z, 1.0),
-        Vec4::new(max.x, min.y, min.z, 1.0),
-        Vec4::new(min.x, max.y, min.z, 1.0),
-        Vec4::new(max.x, max.y, min.z, 1.0),
-        Vec4::new(min.x, min.y, max.z, 1.0),
-        Vec4::new(max.x, min.y, max.z, 1.0),
-        Vec4::new(min.x, max.y, max.z, 1.0),
-        Vec4::new(max.x, max.y, max.z, 1.0),
-    ];
+/// Six clip-space frustum planes extracted once per frame (WebGPU clip volume:
+/// -w <= x,y <= w, 0 <= z <= w). Culling an AABB is 6 dot products with the
+/// p-vertex instead of transforming all 8 corners by the matrix.
+#[derive(Clone, Copy)]
+pub struct Frustum {
+    planes: [[f32; 4]; 6],
+}
 
-    let mut out_left = 0;
-    let mut out_right = 0;
-    let mut out_bottom = 0;
-    let mut out_top = 0;
-    let mut out_near = 0;
-    let mut out_far = 0;
-
-    for c in corners {
-        let p = mvp * c;
-        if p.x < -p.w { out_left += 1; }
-        if p.x > p.w { out_right += 1; }
-        if p.y < -p.w { out_bottom += 1; }
-        if p.y > p.w { out_top += 1; }
-        if p.z < 0.0 { out_near += 1; }
-        if p.z > p.w { out_far += 1; }
+impl Frustum {
+    pub fn from_view_proj(m: Mat4) -> Self {
+        let r0 = m.row(0);
+        let r1 = m.row(1);
+        let r2 = m.row(2);
+        let r3 = m.row(3);
+        let p = |v: Vec4| [v.x, v.y, v.z, v.w];
+        Self {
+            planes: [
+                p(r3 + r0), // left:   x >= -w
+                p(r3 - r0), // right:  x <=  w
+                p(r3 + r1), // bottom: y >= -w
+                p(r3 - r1), // top:    y <=  w
+                p(r2),      // near:   z >= 0
+                p(r3 - r2), // far:    z <=  w
+            ],
+        }
     }
 
-    out_left == 8
-        || out_right == 8
-        || out_bottom == 8
-        || out_top == 8
-        || out_near == 8
-        || out_far == 8
+    /// True if all 8 corners of the AABB are outside one common plane.
+    #[inline]
+    pub fn is_aabb_outside(&self, min: Vec3, max: Vec3) -> bool {
+        for pl in &self.planes {
+            let x = if pl[0] >= 0.0 { max.x } else { min.x };
+            let y = if pl[1] >= 0.0 { max.y } else { min.y };
+            let z = if pl[2] >= 0.0 { max.z } else { min.z };
+            if pl[0] * x + pl[1] * y + pl[2] * z + pl[3] < 0.0 {
+                return true;
+            }
+        }
+        false
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::math::off_axis_view_proj;
+
+    #[test]
+    fn frustum_planes_match_corner_test() {
+        // Reference: per-corner test (outside only if one plane excludes all 8).
+        fn corner_test(mvp: Mat4, min: Vec3, max: Vec3) -> bool {
+            let corners = [
+                Vec4::new(min.x, min.y, min.z, 1.0),
+                Vec4::new(max.x, min.y, min.z, 1.0),
+                Vec4::new(min.x, max.y, min.z, 1.0),
+                Vec4::new(max.x, max.y, min.z, 1.0),
+                Vec4::new(min.x, min.y, max.z, 1.0),
+                Vec4::new(max.x, min.y, max.z, 1.0),
+                Vec4::new(min.x, max.y, max.z, 1.0),
+                Vec4::new(max.x, max.y, max.z, 1.0),
+            ];
+            let mut counts = [0u8; 6];
+            for c in corners {
+                let p = mvp * c;
+                counts[0] += (p.x < -p.w) as u8;
+                counts[1] += (p.x > p.w) as u8;
+                counts[2] += (p.y < -p.w) as u8;
+                counts[3] += (p.y > p.w) as u8;
+                counts[4] += (p.z < 0.0) as u8;
+                counts[5] += (p.z > p.w) as u8;
+            }
+            counts.iter().any(|&n| n == 8)
+        }
+        let vp = off_axis_view_proj(Vec3::new(0.0, 0.0, 2.0), 1.6, 0.9, 0.05, 600.0);
+        let model = Mat4::from_translation(Vec3::new(0.0, -0.05, -0.25))
+            * Mat4::from_scale(Vec3::splat(0.25))
+            * Mat4::from_rotation_x(0.21)
+            * Mat4::from_translation(Vec3::new(0.0, -30.0, -80.0));
+        let mvp = vp * model;
+        let frustum = Frustum::from_view_proj(mvp);
+        let mut outside = 0;
+        let mut inside = 0;
+        for ix in 0..7 {
+            for iy in 0..7 {
+                for iz in 0..7 {
+                    let min = Vec3::new(-160.0 + ix as f32 * 46.0, -5.0 + iy as f32 * 17.0, -180.0 + iz as f32 * 50.0);
+                    let max = min + Vec3::new(35.0, 12.0, 30.0);
+                    let a = corner_test(mvp, min, max);
+                    let b = frustum.is_aabb_outside(min, max);
+                    assert_eq!(a, b, "mismatch for box {min:?}..{max:?}");
+                    if b { outside += 1; } else { inside += 1; }
+                }
+            }
+        }
+        assert!(outside > 10 && inside > 10, "outside={outside} inside={inside}");
+    }
 
     #[test]
     fn village_focus_pos_centers_picked_point_for_any_eye_offset() {
