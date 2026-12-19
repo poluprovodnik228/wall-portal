@@ -13,6 +13,10 @@ struct SceneUniforms {
     village_mvp: mat4x4<f32>, // precomputed view_proj * model for the Village GLB
     village_light: vec4<f32>, // world sun direction rotated into model space
     village_up: vec4<f32>,    // world up rotated into model space
+    bm_sun_col: vec4<f32>,    // BlueMap sun_col * sun_strength
+    bm_sky_col: vec4<f32>,    // BlueMap sky_col * mix(0.25, 1, sun_strength)
+    bm_night: vec4<f32>,      // BlueMap night ambient
+    bm_sun_tint: vec4<f32>,   // BlueMap LOD1 sun tint
 };
 
 @group(0) @binding(0) var<uniform> scene: SceneUniforms;
@@ -59,6 +63,7 @@ struct BlockOut {
     @location(6) fog_factor: f32,
     @location(7) layer: f32,
     @location(8) world_pos: vec3<f32>,
+    @location(9) fog_col: vec3<f32>,
 };
 
 fn tone_map_soft(x: vec3<f32>) -> vec3<f32> {
@@ -74,6 +79,9 @@ fn vs_block(v: BlockIn) -> BlockOut {
     let dist_blocks = length(world_pos.xyz - scene.eye_pos.xyz) / max(0.04, scene.bluemap_meta.z);
     out.fog_factor = fog_amount(dist_blocks);
     out.world_pos = world_pos.xyz;
+    // Sample the sky-matching fog gradient per vertex (viewport rays vary
+    // smoothly across a block face) instead of normalize+pow per pixel.
+    out.fog_col = fog_color_for(world_pos.xyz);
 
     let light = u32(round(v.extra.y * 255.0));
     let frames = max(1.0, f32(u32(round(v.extra.w * 255.0))));
@@ -109,12 +117,9 @@ fn fs_block(in: BlockOut) -> @location(0) vec4<f32> {
         let ndl = max(0.0, dot(in.norm, scene.sun_dir.xyz));
         let sky_bounce = 0.5 + 0.5 * in.norm.y;
 
-        let sun_col = mix(vec3<f32>(1.18, 0.72, 0.42), vec3<f32>(1.12, 1.04, 0.92), smoothstep(0.15, 0.75, sun_strength));
-        let sky_col = mix(vec3<f32>(0.24, 0.30, 0.48), vec3<f32>(0.56, 0.68, 0.88), sun_strength);
-
-        let direct_light = (0.38 + 0.68 * ndl) * sun_norm * sun_strength;
-        let sky_lit = sky_col * (0.28 + 0.28 * sky_bounce) * mix(0.35, 1.0, sun_norm) * mix(0.25, 1.0, sun_strength);
-        let night_ambient = vec3<f32>(0.09, 0.12, 0.20) * (1.0 - sun_strength * 0.8);
+        // Per-frame lighting constants come from the CPU (bm_* uniforms).
+        let direct_light = (0.38 + 0.68 * ndl) * sun_norm;
+        let sky_lit = scene.bm_sky_col.rgb * (0.28 + 0.28 * sky_bounce) * mix(0.35, 1.0, sun_norm);
 
         var torch_col = vec3<f32>(0.0);
         if (in.blocklight > 0.0) {
@@ -123,9 +128,9 @@ fn fs_block(in: BlockOut) -> @location(0) vec4<f32> {
             torch_col = vec3<f32>(1.35, 0.78, 0.32) * pow(block_norm, 1.35) * flicker;
         }
 
-        var col = albedo * mix(1.0, in.ao, 0.85) * (sun_col * direct_light + sky_lit + night_ambient + torch_col);
+        var col = albedo * mix(1.0, in.ao, 0.85) * (scene.bm_sun_col.rgb * direct_light + sky_lit + scene.bm_night.rgb + torch_col);
         col = mix(col, tone_map_soft(col * 1.15), 0.55);
-        col = mix(col, fog_color_for(in.world_pos), in.fog_factor);
+        col = mix(col, in.fog_col, in.fog_factor);
         return vec4<f32>(col, tex.a);
     } else {
         let light = mix(in.blocklight, max(in.sunlight, in.blocklight), sun_strength);
@@ -158,6 +163,7 @@ struct LowresOut {
     @location(4) fog_factor: f32,
     @location(5) world_pos: vec3<f32>,
     @location(6) uv: vec2<f32>,
+    @location(7) fog_col: vec3<f32>,
 };
 
 @vertex
@@ -169,6 +175,7 @@ fn vs_lowres(v: LowresIn) -> LowresOut {
     let dist_blocks = length(world_pos.xyz - scene.eye_pos.xyz) / max(0.04, scene.bluemap_meta.z);
     out.fog_factor = fog_amount(dist_blocks);
     out.world_pos = world_pos.xyz;
+    out.fog_col = fog_color_for(world_pos.xyz);
 
     out.col = v.col;
     out.shade = v.shade;
@@ -213,13 +220,12 @@ fn fs_lowres(in: LowresOut) -> @location(0) vec4<f32> {
     let sun_strength = scene.sun_dir.w;
 
     if (scene.bluemap_meta.w > 0.5) {
-        let sun_tint = mix(vec3<f32>(0.20, 0.25, 0.42), vec3<f32>(1.02, 0.99, 0.94), sun_strength);
         var warm_block = vec3<f32>(0.0);
         if (bl15 > 0.0) {
             warm_block = vec3<f32>(1.25, 0.72, 0.30) * pow(bl15 / 15.0, 1.3);
         }
-        color = color * sun_tint + color * warm_block;
-        color = mix(color, fog_color_for(in.world_pos), in.fog_factor);
+        color = color * (scene.bm_sun_tint.rgb + warm_block);
+        color = mix(color, in.fog_col, in.fog_factor);
     } else {
         let light = mix(bl15, 15.0, sun_strength);
         color *= mix(scene.horizon_color.w, 1.0, light / 15.0);

@@ -32,6 +32,11 @@ pub struct SceneUniforms {
     pub village_light: [f32; 4],
     /// World up rotated into model space (sky-bounce term).
     pub village_up: [f32; 4],
+    /// Precomputed BlueMap block-lighting constants for this frame.
+    pub bm_sun_col: [f32; 4],
+    pub bm_sky_col: [f32; 4],
+    pub bm_night: [f32; 4],
+    pub bm_sun_tint: [f32; 4],
 }
 
 #[repr(C)]
@@ -1542,6 +1547,8 @@ impl PortalRenderer {
         let world_mvp = vp * model;
         let frustum = Frustum::from_view_proj(world_mvp);
         let (v_light, v_up) = village_light_uniforms(state.village_yaw_deg, state.village_pitch_deg);
+        let (bm_sun_col, bm_sky_col, bm_night, bm_sun_tint) =
+            bluemap_lighting_uniforms(state.sun_strength);
         let su = SceneUniforms {
             view_proj: vp.to_cols_array_2d(),
             model: model.to_cols_array_2d(),
@@ -1581,6 +1588,10 @@ impl PortalRenderer {
             village_mvp: world_mvp.to_cols_array_2d(),
             village_light: [v_light.x, v_light.y, v_light.z, 0.0],
             village_up: [v_up.x, v_up.y, v_up.z, 0.0],
+            bm_sun_col: [bm_sun_col.x, bm_sun_col.y, bm_sun_col.z, 0.0],
+            bm_sky_col: [bm_sky_col.x, bm_sky_col.y, bm_sky_col.z, 0.0],
+            bm_night: [bm_night.x, bm_night.y, bm_night.z, 0.0],
+            bm_sun_tint: [bm_sun_tint.x, bm_sun_tint.y, bm_sun_tint.z, 0.0],
         };
         self.queue.write_buffer(&self.scene_uniform_buf, 0, bytemuck::bytes_of(&su));
 
@@ -2090,6 +2101,21 @@ fn tile_within_radius(tile: &GpuHiresTile, cam_x: f32, cam_z: f32, radius: f32) 
     dx * dx + dz * dz <= radius * radius
 }
 
+/// Per-frame BlueMap lighting constants derived from `sun_strength` once on
+/// the CPU instead of per fragment in `fs_block`/`fs_lowres`:
+/// (bm_sun_col = sun_col * sun_strength, bm_sky_col = sky_col * mix(0.25,1,s),
+///  bm_night = night_ambient, bm_sun_tint = LOD1 sun tint).
+pub fn bluemap_lighting_uniforms(sun_strength: f32) -> (Vec3, Vec3, Vec3, Vec3) {
+    let ss = sun_strength;
+    let t = ((ss - 0.15) / (0.75 - 0.15)).clamp(0.0, 1.0);
+    let t = t * t * (3.0 - 2.0 * t);
+    let sun_col = Vec3::new(1.18, 0.72, 0.42).lerp(Vec3::new(1.12, 1.04, 0.92), t);
+    let sky_col = Vec3::new(0.24, 0.30, 0.48).lerp(Vec3::new(0.56, 0.68, 0.88), ss);
+    let night = Vec3::new(0.09, 0.12, 0.20) * (1.0 - ss * 0.8);
+    let tint = Vec3::new(0.20, 0.25, 0.42).lerp(Vec3::new(1.02, 0.99, 0.94), ss);
+    (sun_col * ss, sky_col * (0.25 + 0.75 * ss), night, tint)
+}
+
 /// Rotates the world-space sun direction and up vector into Village model
 /// space (inverse of the camera yaw/pitch rotation in `village_model_matrix`)
 /// so the vertex shader can light each vertex with two dot products instead of
@@ -2201,6 +2227,22 @@ impl Frustum {
 mod tests {
     use super::*;
     use crate::math::off_axis_view_proj;
+
+    #[test]
+    fn bluemap_lighting_uniforms_match_shader_formulas() {
+        // Day: smoothstep -> 1, sky/tint fully lit, no night ambient, no dimming.
+        let (sun, sky, night, tint) = bluemap_lighting_uniforms(1.0);
+        assert!((sun - Vec3::new(1.12, 1.04, 0.92)).length() < 1e-5);
+        assert!((sky - Vec3::new(0.56, 0.68, 0.88)).length() < 1e-5);
+        assert!((night - Vec3::new(0.09, 0.12, 0.20) * 0.2).length() < 1e-5);
+        assert!((tint - Vec3::new(1.02, 0.99, 0.94)).length() < 1e-5);
+        // Night: smoothstep -> 0, sun contribution zero, sky dimmed to 1/4.
+        let (sun, sky, night, tint) = bluemap_lighting_uniforms(0.0);
+        assert!(sun.length() < 1e-6);
+        assert!((sky - Vec3::new(0.24, 0.30, 0.48) * 0.25).length() < 1e-5);
+        assert!((night - Vec3::new(0.09, 0.12, 0.20)).length() < 1e-5);
+        assert!((tint - Vec3::new(0.20, 0.25, 0.42)).length() < 1e-5);
+    }
 
     #[test]
     fn village_vertex_lighting_matches_normal_matrix_lighting() {
