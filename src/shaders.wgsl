@@ -10,6 +10,7 @@ struct SceneUniforms {
     lod: vec4<f32>,           // x = hires detail radius (blocks), y = tile size, zw = tile translate xz
     window_meta: vec4<f32>,   // x = aperture half width, y = aperture half height, z = wall depth, w = clip world at wall
     fog_params: vec4<f32>,    // x = fog distance scale
+    village_mvp: mat4x4<f32>, // precomputed view_proj * model for the Village GLB
 };
 
 @group(0) @binding(0) var<uniform> scene: SceneUniforms;
@@ -385,7 +386,7 @@ fn fs_trim(in: SimpleOut) -> @location(0) vec4<f32> {
 // ==================== 3b. Static GLB Model (Minecraft Village) ====================
 struct ModelIn {
     @location(0) pos: vec3<f32>,
-    @location(1) norm: vec4<f32>,
+    @location(1) norm: vec4<f32>,  // snorm8 normal
     @location(2) uv: vec2<f32>,
 };
 
@@ -393,16 +394,15 @@ struct ModelOut {
     @builtin(position) clip_pos: vec4<f32>,
     @location(0) uv: vec2<f32>,
     @location(1) norm: vec3<f32>,
-    @location(2) world_pos: vec3<f32>,
 };
 
 @vertex
 fn vs_model(v: ModelIn) -> ModelOut {
     var out: ModelOut;
-    let world_pos = scene.model * vec4<f32>(v.pos, 1.0);
-    out.clip_pos = scene.view_proj * world_pos;
-    out.world_pos = world_pos.xyz;
-    out.norm = normalize((scene.model * vec4<f32>(v.norm.xyz, 0.0)).xyz);
+    // One precomputed MVP multiply instead of two mat4 multiplies per vertex
+    // (no world_pos varying is needed by the fragment shader).
+    out.clip_pos = scene.village_mvp * vec4<f32>(v.pos, 1.0);
+    out.norm = (scene.model * vec4<f32>(v.norm.xyz, 0.0)).xyz;
     out.uv = v.uv;
     return out;
 }

@@ -24,7 +24,7 @@ wall-portal-rs/
 │   ├── renderer.rs             # wgpu-рендерер (Metal / Vulkan / GL), frustum culling + detail radius, окно-в-стене (стена/откосы/рама/стекло), RT до 1920×1080, dual-window present
 │   ├── shaders.wgsl            # Все WGSL-шейдеры (блоки BlueMap, LOD1, руины/тоннель, GLB-модель, небо, погода, маппер и метки)
 │   ├── bluemap.rs              # Парсер бинарных .prbm тайлов BlueMap, Texture2DArray атлас, запечка LOD1 мешей
-│   ├── model.rs                # Лёгкий GLB-парсер (без новых зависимостей): вершины 24 Б, чанки 8×4×8, raycast, мип-цепочка
+│   ├── model.rs                # Лёгкий GLB-парсер (без новых зависимостей): вершины 24 Б, чанки 16×8×16 (u16 + base_vertex), raycast, мип-цепочка
 │   ├── mapper.rs               # Модель поверхностей (Quad / Polygon / Mask), триангуляция earcutr, inputRect
 │   ├── math.rs                 # Off-axis проекция, 2D проективная гомография (8x8), расчёт атмосферы день/ночь
 │   ├── scenes.rs              # Процедурная геометрия: Руины, Неоновый тоннель, небесная сфера, окно в стене (стена+откосы+рама+подоконник+стекло)
@@ -90,7 +90,7 @@ wall-portal-rs/
   * `vs_block` / `fs_block` — рендер чанков BlueMap с `Texture2DArray`, AO, sunlight/blocklight, туманом (smoothstep-аппроксимация в вершинном шейдере) и освещением. `BlockVertex` упакован в 32 байта (snorm8 нормали, unorm8 цвет/AO, свет в полубайтах), тайлы сварены и рисуются индексными буферами.
   * `fs_wall` / `fs_trim` / `vs_glass` / `fs_glass` — стена с проёмом и контактной тенью, откосы по нормалям; рама в стиле Minecraft (`fs_trim`: процедурные пиксельные текстуры дубовых досок, брёвен и плиты-подоконника, метка материала в цвете вершины); стекло с бликами от положения глаз, грязью, каплями и потёками (усиление в дождь по `weather.velocity`).
   * `vs_lowres` / `fs_lowres` — дальний LOD1-ландшафт: `hires_mask` и расстояние до тайла определяют, где показывать LOD1 вместо hires (за пределами радиуса детализации). Цвет и blocklight сэмплятся из нативной текстуры карты LOD1 (1 пиксель/блок; top-half RGB + blocklight в альфе), а не из интерполированных вершинных цветов.
-  * `vs_model` / `fs_model` — статическая GLB-модель «Деревня»: `scene.model`, атлас из `group(0) binding(1/2)` (общий `SceneUniforms` в binding 0), отсечение `tex.a < 0.5` без сортировки, плоское Minecraft-освещение (ambient + направленный свет).
+  * `vs_model` / `fs_model` — статическая GLB-модель «Деревня»: готовая `scene.village_mvp` (одно умножение mat4 вместо двух, без лишнего varying `world_pos`), `scene.model` для нормалей, атлас из `group(0) binding(1/2)` (общий `SceneUniforms` в binding 0), отсечение `tex.a < 0.5` без сортировки, плоское Minecraft-освещение (ambient + направленный свет).
   * `vs_sky` / `fs_sky` — процедурный купол неба с солнцем, облаками fbm и ночными звёздами.
   * `vs_mapper` / `fs_mapper` — проективная коррекция, сглаживание краёв (`feather`), виньетка, теплота стены, чёрные маски (`SurfaceType::Mask`), флип/поворот UV, калибровочная сетка с диагоналями и отрисовка 4 угловых fiducial-меток (`eval_fiducial_4x4`).
 
@@ -100,7 +100,7 @@ wall-portal-rs/
 * **[src/model.rs](file:///Users/pidop/wall-portal-rs/src/model.rs)**
   * `find_village_model` — поиск GLB: `WP_VILLAGE_MODEL`, `assets/models/{village,minecraft_village,minecraft_village__aldea_de_minecraft}.glb` и любой `*.glb` в `assets/models/`, затем `~/Downloads/minecraft_village__aldea_de_minecraft.glb` и `~/Downloads/*village*.glb`.
   * `load_glb_model` — разбор GLB (JSON + BIN чанки через `serde_json`), обход узлов с матрицами/TRS, извлечение треугольных примитивов (POSITION/NORMAL/TEXCOORD_0, индексы u8/u16/u32), декодирование base-color PNG через `image`, упаковка `ModelVertex { position: [f32;3], normal: [i8;4], uv: [f32;2] }` (24 Б).
-  * `build_chunks` / `raycast_model` — группировка треугольников по сетке 8×4×8 с AABB чанков (только переупорядочивание индексов) и Möller–Trumbore raycast с отсечением по AABB; `build_mip_chain` — 2×2 box-filter мип-цепочка для `create_texture_with_data`.
+  * `build_chunks` / `raycast_model` — группировка треугольников по сетке 16×8×16, компактизация вершин чанка в порядке первого использования (24 Б: f32-позиция, snorm8-нормаль, f32-UV; snorm16/unorm16 форматы вершин на Intel Metal не рендерятся), локальные `u16`-индексы с `vertex_start` (чанки >65535 вершин дробятся), AABB чанков; Möller–Trumbore raycast с отсечением по AABB; `build_mip_chain` — 2×2 box-filter мип-цепочка для `create_texture_with_data`.
   * Атрибуция модели: «Minecraft Village / Aldea De Minecraft» — JoepHc, CC-BY 4.0, Sketchfab (`minecraft-village-aldea-de-minecraft-56dbc334264944b780ded06f2b782917`).
 
 * **[src/mapper.rs](file:///Users/pidop/wall-portal-rs/src/mapper.rs)**

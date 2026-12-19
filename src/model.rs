@@ -10,6 +10,9 @@ use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+/// Compact 24-byte vertex: f32 position, snorm8 normal, f32 UV.
+/// (Position/UV stay f32: snorm16/unorm16 vertex formats rendered nothing on
+/// the Intel Metal driver, while u16 indices + chunk vertex compaction work.)
 #[repr(C)]
 #[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct ModelVertex {
@@ -19,19 +22,24 @@ pub struct ModelVertex {
     pub uv: [f32; 2],
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct ModelChunk {
+    /// Range in the chunk-local u16 index buffer.
     pub index_start: u32,
     pub index_count: u32,
+    /// Base vertex added to local indices (draw_indexed base_vertex / picking).
+    pub vertex_start: u32,
     pub aabb_min: Vec3,
     pub aabb_max: Vec3,
 }
 
 pub struct ModelAssets {
+    /// Chunk-ordered 16-byte vertices (first-use order inside each chunk).
     pub vertices: Vec<ModelVertex>,
-    /// Indices reordered into spatial chunks (global vertex indices).
-    pub indices: Vec<u32>,
+    /// Chunk-local u16 indices (values relative to `ModelChunk::vertex_start`).
+    pub indices: Vec<u16>,
     pub chunks: Vec<ModelChunk>,
+    /// Chunk-ordered f32 positions for CPU ray picking (same order as `vertices`).
     pub positions: Vec<[f32; 3]>,
     pub texture_size: u32,
     pub texture_rgba: Vec<u8>,
@@ -325,8 +333,9 @@ fn node_local_matrix(node: &Value) -> Mat4 {
 }
 
 struct Accum {
-    vertices: Vec<ModelVertex>,
     positions: Vec<[f32; 3]>,
+    normals: Vec<[i8; 4]>,
+    uvs: Vec<[f32; 2]>,
     indices: Vec<u32>,
 }
 
@@ -368,7 +377,7 @@ fn load_mesh(
             Some(ii) => Some(accessor_view(json, bin, ii as usize)?.indices()?),
             None => None,
         };
-        let vbase = acc.vertices.len() as u32;
+        let vbase = acc.positions.len() as u32;
         for i in 0..pos.len() {
             let p = world.transform_point3(pos[i]);
             let n = normals
@@ -378,17 +387,14 @@ fn load_mesh(
                 .filter(|n| n.length_squared() > 0.25)
                 .unwrap_or(Vec3::Z);
             let uv = uvs.as_ref().and_then(|v| v.get(i)).copied().unwrap_or([0.0, 0.0]);
-            acc.vertices.push(ModelVertex {
-                position: [p.x, p.y, p.z],
-                normal: [
-                    (n.x * 127.0).round().clamp(-127.0, 127.0) as i8,
-                    (n.y * 127.0).round().clamp(-127.0, 127.0) as i8,
-                    (n.z * 127.0).round().clamp(-127.0, 127.0) as i8,
-                    0,
-                ],
-                uv,
-            });
             acc.positions.push([p.x, p.y, p.z]);
+            acc.normals.push([
+                (n.x * 127.0).round().clamp(-127.0, 127.0) as i8,
+                (n.y * 127.0).round().clamp(-127.0, 127.0) as i8,
+                (n.z * 127.0).round().clamp(-127.0, 127.0) as i8,
+                0,
+            ]);
+            acc.uvs.push(uv);
         }
         let vlen = pos.len() as u32;
         if let Some(ri) = raw_indices {
@@ -497,28 +503,121 @@ fn decode_texture(json: &Value, bin: &[u8]) -> Result<(u32, Vec<u8>), String> {
     }
 }
 
-/// Groups triangles into a spatial grid so the renderer can frustum-cull parts
-/// of the model and the ray picker can skip chunks. Vertex order is kept; only
-/// the index buffer is reordered.
+pub struct BuiltMesh {
+    /// 16-byte packed vertices, ordered by chunk with first-use vertex order.
+    pub vertices: Vec<ModelVertex>,
+    /// Chunk-ordered f32 positions for CPU ray picking (same order as `vertices`).
+    pub positions: Vec<[f32; 3]>,
+    /// Chunk-local u16 indices (use `ModelChunk::vertex_start` as base).
+    pub indices: Vec<u16>,
+    pub chunks: Vec<ModelChunk>,
+}
+
+struct ChunkWriter {
+    vertices: Vec<ModelVertex>,
+    positions: Vec<[f32; 3]>,
+    indices: Vec<u16>,
+    chunks: Vec<ModelChunk>,
+    /// `stamp[v] == chunk_id` marks vertices already emitted for this chunk.
+    stamp: Vec<u32>,
+    slot: Vec<u32>,
+    chunk_id: u32,
+    vertex_start: u32,
+    index_start: u32,
+    aabb_min: Vec3,
+    aabb_max: Vec3,
+}
+
+impl ChunkWriter {
+    fn new(n_verts: usize, n_indices: usize) -> Self {
+        Self {
+            vertices: Vec::with_capacity(n_verts),
+            positions: Vec::with_capacity(n_verts),
+            indices: Vec::with_capacity(n_indices),
+            chunks: Vec::new(),
+            stamp: vec![u32::MAX; n_verts],
+            slot: vec![0; n_verts],
+            chunk_id: 0,
+            vertex_start: 0,
+            index_start: 0,
+            aabb_min: Vec3::splat(f32::INFINITY),
+            aabb_max: Vec3::splat(f32::NEG_INFINITY),
+        }
+    }
+
+    fn flush(&mut self) {
+        let count = self.indices.len() as u32 - self.index_start;
+        if count > 0 {
+            self.chunks.push(ModelChunk {
+                index_start: self.index_start,
+                index_count: count,
+                vertex_start: self.vertex_start,
+                aabb_min: self.aabb_min,
+                aabb_max: self.aabb_max,
+            });
+        }
+        self.chunk_id = self.chunk_id.wrapping_add(1);
+        self.vertex_start = self.vertices.len() as u32;
+        self.index_start = self.indices.len() as u32;
+        self.aabb_min = Vec3::splat(f32::INFINITY);
+        self.aabb_max = Vec3::splat(f32::NEG_INFINITY);
+    }
+
+    fn add_triangle(
+        &mut self,
+        gv: [u32; 3],
+        positions: &[[f32; 3]],
+        normals: &[[i8; 4]],
+        uvs: &[[f32; 2]],
+    ) {
+        let mut new_count = 0u32;
+        for &v in &gv {
+            if self.stamp[v as usize] != self.chunk_id {
+                new_count += 1;
+            }
+        }
+        // Keep every chunk within u16 index range; split if it would overflow.
+        if self.vertices.len() as u32 - self.vertex_start + new_count > u16::MAX as u32 {
+            self.flush();
+        }
+        for &v in &gv {
+            let vi = v as usize;
+            let p = Vec3::from_array(positions[vi]);
+            if self.stamp[vi] != self.chunk_id {
+                self.stamp[vi] = self.chunk_id;
+                self.slot[vi] = self.vertices.len() as u32 - self.vertex_start;
+                self.vertices.push(ModelVertex {
+                    position: positions[vi],
+                    normal: normals[vi],
+                    uv: uvs[vi],
+                });
+                self.positions.push(positions[vi]);
+            }
+            self.indices.push(self.slot[vi] as u16);
+            self.aabb_min = self.aabb_min.min(p);
+            self.aabb_max = self.aabb_max.max(p);
+        }
+    }
+}
+
+/// Groups triangles into a 16×8×16 spatial grid so the renderer can frustum-cull
+/// parts of the model, then compacts vertices per chunk (first-use order) and
+/// emits chunk-local u16 indices. Chunks whose referenced vertex count would
+/// exceed 65535 are split into sub-chunks.
 fn build_chunks(
     positions: &[[f32; 3]],
-    indices: Vec<u32>,
+    normals: &[[i8; 4]],
+    uvs: &[[f32; 2]],
+    indices: &[u32],
     bounds_min: Vec3,
     bounds_max: Vec3,
-) -> (Vec<u32>, Vec<ModelChunk>) {
-    const NX: usize = 8;
-    const NY: usize = 4;
-    const NZ: usize = 8;
+) -> BuiltMesh {
+    const NX: usize = 16;
+    const NY: usize = 8;
+    const NZ: usize = 16;
     let size = (bounds_max - bounds_min).max(Vec3::splat(1e-4));
     let ncells = NX * NY * NZ;
     let mut buckets: Vec<Vec<u32>> = (0..ncells).map(|_| Vec::new()).collect();
-    let mut bounds: Vec<[Vec3; 2]> = vec![
-        [
-            Vec3::splat(f32::INFINITY),
-            Vec3::splat(f32::NEG_INFINITY),
-        ];
-        ncells
-    ];
     let cell_of = |p: Vec3| -> usize {
         let ix = (((p.x - bounds_min.x) / size.x) * NX as f32)
             .floor()
@@ -531,36 +630,36 @@ fn build_chunks(
             .clamp(0.0, (NZ - 1) as f32) as usize;
         (iz * NY + iy) * NX + ix
     };
-    for tri in indices.chunks_exact(3) {
-        let (ia, ib, ic) = (tri[0], tri[1], tri[2]);
-        let a = Vec3::from_array(positions[ia as usize]);
-        let b = Vec3::from_array(positions[ib as usize]);
-        let c = Vec3::from_array(positions[ic as usize]);
-        let cen = (a + b + c) / 3.0;
-        let cell = cell_of(cen);
-        buckets[cell].extend_from_slice(tri);
-        let lo = a.min(b).min(c);
-        let hi = a.max(b).max(c);
-        bounds[cell][0] = bounds[cell][0].min(lo);
-        bounds[cell][1] = bounds[cell][1].max(hi);
+    for (ti, tri) in indices.chunks_exact(3).enumerate() {
+        let a = Vec3::from_array(positions[tri[0] as usize]);
+        let b = Vec3::from_array(positions[tri[1] as usize]);
+        let c = Vec3::from_array(positions[tri[2] as usize]);
+        let cell = cell_of((a + b + c) / 3.0);
+        buckets[cell].push(ti as u32);
     }
-    let mut out_indices = Vec::with_capacity(indices.len());
-    let mut chunks = Vec::new();
+
+    let mut writer = ChunkWriter::new(positions.len(), indices.len());
     for cell in 0..ncells {
         if buckets[cell].is_empty() {
             continue;
         }
-        let start = out_indices.len() as u32;
-        let count = buckets[cell].len() as u32;
-        out_indices.extend_from_slice(&buckets[cell]);
-        chunks.push(ModelChunk {
-            index_start: start,
-            index_count: count,
-            aabb_min: bounds[cell][0],
-            aabb_max: bounds[cell][1],
-        });
+        for &ti in &buckets[cell] {
+            let base = ti as usize * 3;
+            writer.add_triangle(
+                [indices[base], indices[base + 1], indices[base + 2]],
+                positions,
+                normals,
+                uvs,
+            );
+        }
+        writer.flush();
     }
-    (out_indices, chunks)
+    BuiltMesh {
+        vertices: writer.vertices,
+        positions: writer.positions,
+        indices: writer.indices,
+        chunks: writer.chunks,
+    }
 }
 
 pub fn load_glb_model(path: &Path) -> Result<ModelAssets, String> {
@@ -568,8 +667,9 @@ pub fn load_glb_model(path: &Path) -> Result<ModelAssets, String> {
     let json = &glb.json;
     let bin = &glb.bin;
     let mut acc = Accum {
-        vertices: Vec::new(),
         positions: Vec::new(),
+        normals: Vec::new(),
+        uvs: Vec::new(),
         indices: Vec::new(),
     };
 
@@ -587,7 +687,7 @@ pub fn load_glb_model(path: &Path) -> Result<ModelAssets, String> {
             }
         }
     }
-    if acc.vertices.is_empty() {
+    if acc.positions.is_empty() {
         if let Some(nodes) = json["nodes"].as_array() {
             for node in nodes {
                 if let Some(mi) = node.get("mesh").and_then(|v| v.as_u64()) {
@@ -599,7 +699,7 @@ pub fn load_glb_model(path: &Path) -> Result<ModelAssets, String> {
             }
         }
     }
-    if acc.vertices.is_empty() {
+    if acc.positions.is_empty() {
         return Err("model has no triangle geometry".into());
     }
     let mut bounds_min = Vec3::splat(f32::INFINITY);
@@ -610,13 +710,19 @@ pub fn load_glb_model(path: &Path) -> Result<ModelAssets, String> {
         bounds_max = bounds_max.max(v);
     }
     let (texture_size, texture_rgba) = decode_texture(json, bin)?;
-    let raw_indices = std::mem::take(&mut acc.indices);
-    let (indices, chunks) = build_chunks(&acc.positions, raw_indices, bounds_min, bounds_max);
+    let built = build_chunks(
+        &acc.positions,
+        &acc.normals,
+        &acc.uvs,
+        &acc.indices,
+        bounds_min,
+        bounds_max,
+    );
     Ok(ModelAssets {
-        vertices: acc.vertices,
-        indices,
-        chunks,
-        positions: acc.positions,
+        vertices: built.vertices,
+        indices: built.indices,
+        chunks: built.chunks,
+        positions: built.positions,
         texture_size,
         texture_rgba,
     })
@@ -729,7 +835,7 @@ fn ray_tri(origin: Vec3, dir: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Option<f32> {
 /// Returns the nearest triangle hit point along the ray (model-local coords).
 pub fn raycast_model(
     positions: &[[f32; 3]],
-    indices: &[u32],
+    indices: &[u16],
     chunks: &[ModelChunk],
     origin: Vec3,
     dir: Vec3,
@@ -740,11 +846,12 @@ pub fn raycast_model(
             continue;
         }
         let s = ch.index_start as usize;
-        let e = s + ch.index_count as usize;
+        let e = s.saturating_add(ch.index_count as usize).min(indices.len());
+        let vs = ch.vertex_start as usize;
         for tri in indices[s..e].chunks_exact(3) {
-            let a = Vec3::from_array(positions[tri[0] as usize]);
-            let b = Vec3::from_array(positions[tri[1] as usize]);
-            let c = Vec3::from_array(positions[tri[2] as usize]);
+            let a = Vec3::from_array(positions[vs + tri[0] as usize]);
+            let b = Vec3::from_array(positions[vs + tri[1] as usize]);
+            let c = Vec3::from_array(positions[vs + tri[2] as usize]);
             if let Some(t) = ray_tri(origin, dir, a, b, c) {
                 if t < best_t {
                     best_t = t;
@@ -773,22 +880,23 @@ mod tests {
 
     #[test]
     fn raycast_hits_nearest_triangle() {
-        // Two triangles in one chunk: near quad at z = 5, far triangle at z = -5.
+        // Two triangles in one chunk: near quad at z = 5.02, far triangle at z = -5.
         let positions: Vec<[f32; 3]> = vec![
-            [-1.0, -1.0, 5.0],
-            [1.0, -1.0, 5.0],
-            [1.0, 1.0, 5.0],
-            [-1.0, 1.0, 5.0],
+            [-1.0, -1.08001, 5.02],
+            [1.0, -1.08001, 5.02],
+            [1.0, 1.08, 5.02],
+            [-1.0, 1.08, 5.02],
             [-5.0, -5.0, -5.0],
             [5.0, -5.0, -5.0],
             [5.0, 5.0, -5.0],
         ];
-        let indices: Vec<u32> = vec![0, 1, 2, 0, 2, 3, 4, 5, 6];
+        let indices: Vec<u16> = vec![0, 1, 2, 0, 2, 3, 4, 5, 6];
         let chunks = vec![ModelChunk {
             index_start: 0,
             index_count: indices.len() as u32,
+            vertex_start: 0,
             aabb_min: Vec3::new(-5.0, -5.0, -5.0),
-            aabb_max: Vec3::new(5.0, 5.0, 5.0),
+            aabb_max: Vec3::new(5.0, 5.0, 5.1),
         }];
         let hit = raycast_model(
             &positions,
@@ -798,7 +906,7 @@ mod tests {
             Vec3::new(0.0, 0.0, -1.0),
         )
         .expect("ray should hit");
-        assert!((hit.z - 5.0).abs() < 1e-4, "hit = {hit:?}");
+        assert!((hit.z - 5.02).abs() < 1e-4, "hit = {hit:?}");
         // Miss above the geometry.
         assert!(raycast_model(
             &positions,
@@ -811,27 +919,236 @@ mod tests {
     }
 
     #[test]
-    fn build_chunks_preserves_triangle_count() {
+    fn raycast_respects_chunk_vertex_start() {
+        // Prefix vertices so the real triangle starts at vertex_start = 3.
         let positions: Vec<[f32; 3]> = vec![
-            [0.0, 0.0, 0.0],
-            [1.0, 0.0, 0.0],
-            [0.0, 1.0, 0.0],
-            [10.0, 10.0, 10.0],
-            [11.0, 10.0, 10.0],
-            [10.0, 11.0, 10.0],
+            [0.0, 0.0, 100.0],
+            [0.0, 0.0, 100.0],
+            [0.0, 0.0, 100.0],
+            [-1.0, -1.0, 5.0],
+            [1.0, -1.0, 5.0],
+            [1.0, 1.0, 5.0],
         ];
-        let indices = vec![0u32, 1, 2, 3, 4, 5];
-        let (out, chunks) = build_chunks(
+        let indices: Vec<u16> = vec![0, 1, 2];
+        let chunks = vec![ModelChunk {
+            index_start: 0,
+            index_count: 3,
+            vertex_start: 3,
+            aabb_min: Vec3::new(-2.0, -2.0, 4.0),
+            aabb_max: Vec3::new(2.0, 2.0, 6.0),
+        }];
+        let hit = raycast_model(
             &positions,
-            indices,
+            &indices,
+            &chunks,
+            Vec3::new(0.0, 0.0, 10.0),
+            Vec3::new(0.0, 0.0, -1.0),
+        )
+        .expect("ray should hit triangle at vertex_start");
+        assert!((hit.z - 5.0).abs() < 1e-4, "hit = {hit:?}");
+    }
+
+    fn tri_key(a: Vec3, b: Vec3, c: Vec3) -> Vec<(i32, i32, i32)> {
+        let mut pts: Vec<(i32, i32, i32)> = [a, b, c]
+            .iter()
+            .map(|p| {
+                (
+                    (p.x * 10.0).round() as i32,
+                    (p.y * 10.0).round() as i32,
+                    (p.z * 10.0).round() as i32,
+                )
+            })
+            .collect();
+        pts.sort();
+        pts
+    }
+
+    /// Extracts chunk vertex spans: (vertex_start, vertex_end).
+    fn spans(built: &BuiltMesh) -> Vec<(u32, u32)> {
+        let total = built.vertices.len() as u32;
+        built
+            .chunks
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                let end = built
+                    .chunks
+                    .get(i + 1)
+                    .map(|n| n.vertex_start)
+                    .unwrap_or(total);
+                (c.vertex_start, end)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn build_chunks_compacts_vertices_and_preserves_triangles() {
+        // Two spatially separated clusters, each with two triangles.
+        let mut positions = Vec::new();
+        let mut normals = Vec::new();
+        let mut uvs = Vec::new();
+        let mut indices: Vec<u32> = Vec::new();
+        for (ci, base) in [Vec3::new(-100.0, 0.0, -100.0), Vec3::new(100.0, 50.0, 100.0)]
+            .into_iter()
+            .enumerate()
+        {
+            let v0 = positions.len() as u32;
+            for (k, off) in [
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(4.0, 0.0, 0.0),
+                Vec3::new(4.0, 2.0, 0.0),
+                Vec3::new(0.0, 2.0, 0.0),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                positions.push((base + off).to_array());
+                normals.push([0, 0, 127, 0]);
+                uvs.push([0.25 * k as f32 + 0.01 * ci as f32, 0.5]);
+            }
+            indices.extend_from_slice(&[v0, v0 + 1, v0 + 2, v0, v0 + 2, v0 + 3]);
+        }
+        let bounds_min = Vec3::new(-104.0, -1.0, -104.0);
+        let bounds_max = Vec3::new(104.0, 53.0, 104.0);
+        let built = build_chunks(&positions, &normals, &uvs, &indices, bounds_min, bounds_max);
+        assert_eq!(built.vertices.len(), 8);
+        assert_eq!(built.positions.len(), built.vertices.len());
+        assert_eq!(built.indices.len(), indices.len());
+        assert_eq!(built.chunks.len(), 2);
+        let spans = spans(&built);
+        let mut out_tris: Vec<Vec<(i32, i32, i32)>> = Vec::new();
+        for (ci, ch) in built.chunks.iter().enumerate() {
+            let (v_start, v_end) = spans[ci];
+            assert_eq!(ch.vertex_start, v_start);
+            assert!(v_end - v_start <= u16::MAX as u32);
+            let s = ch.index_start as usize;
+            let e = s + ch.index_count as usize;
+            for t in built.indices[s..e].chunks_exact(3) {
+                let mut pts = [Vec3::ZERO; 3];
+                for (k, &li) in t.iter().enumerate() {
+                    assert!(li as u32 + ch.vertex_start < v_end);
+                    let gv = ch.vertex_start as usize + li as usize;
+                    let v = built.vertices[gv];
+                    let stored = Vec3::from_array(built.positions[gv]);
+                    assert_eq!(v.position, built.positions[gv]);
+                    assert_eq!(v.normal, [0, 0, 127, 0]);
+                    assert!(v.uv[0] >= 0.0 && v.uv[0] <= 1.0 && v.uv[1] == 0.5);
+                    pts[k] = stored;
+                    assert!(stored.x >= ch.aabb_min.x && stored.x <= ch.aabb_max.x);
+                    assert!(stored.y >= ch.aabb_min.y && stored.y <= ch.aabb_max.y);
+                    assert!(stored.z >= ch.aabb_min.z && stored.z <= ch.aabb_max.z);
+                }
+                out_tris.push(tri_key(pts[0], pts[1], pts[2]));
+            }
+        }
+        let src_tris: Vec<Vec<(i32, i32, i32)>> = indices
+            .chunks_exact(3)
+            .map(|t| {
+                let p = |i: u32| Vec3::from_array(positions[i as usize]);
+                tri_key(p(t[0]), p(t[1]), p(t[2]))
+            })
+            .collect();
+        let mut a = out_tris;
+        let mut b = src_tris;
+        a.sort();
+        b.sort();
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn build_chunks_splits_overfull_cells_to_u16() {
+        // 69000 unique vertices in one spatial cell must split into several
+        // u16-indexed sub-chunks without losing triangles.
+        let n_tris = 23000usize;
+        let mut positions = Vec::with_capacity(n_tris * 3);
+        let mut normals = Vec::with_capacity(n_tris * 3);
+        let mut uvs = Vec::with_capacity(n_tris * 3);
+        let mut indices: Vec<u32> = Vec::with_capacity(n_tris * 3);
+        for t in 0..n_tris {
+            for k in 0..3 {
+                positions.push([1.0, 1.0, 1.0]);
+                normals.push([0, 0, 127, 0]);
+                uvs.push([0.5, 0.5]);
+                indices.push((t * 3 + k) as u32);
+            }
+        }
+        let built = build_chunks(
+            &positions,
+            &normals,
+            &uvs,
+            &indices,
             Vec3::ZERO,
-            Vec3::splat(12.0),
+            Vec3::splat(2.0),
         );
-        assert_eq!(out.len(), 6);
-        assert_eq!(chunks.iter().map(|c| c.index_count).sum::<u32>(), 6);
-        for ch in &chunks {
-            assert!(ch.index_count > 0);
-            assert!(ch.aabb_min.x <= ch.aabb_max.x);
+        assert!(built.chunks.len() >= 2, "chunks={}", built.chunks.len());
+        assert_eq!(built.indices.len(), indices.len());
+        let spans = spans(&built);
+        let mut total_idx = 0u32;
+        for (ci, ch) in built.chunks.iter().enumerate() {
+            let (v_start, v_end) = spans[ci];
+            assert_eq!(ch.vertex_start, v_start);
+            assert!(v_end - v_start <= u16::MAX as u32);
+            assert_eq!(
+                ch.index_start,
+                built.chunks[..ci].iter().map(|c| c.index_count).sum::<u32>()
+            );
+            total_idx += ch.index_count;
+        }
+        assert_eq!(total_idx as usize, indices.len());
+        assert_eq!(built.vertices.len(), n_tris * 3);
+    }
+
+    #[test]
+    fn real_village_asset_chunks_are_consistent() {
+        // Loads the optional 120 MB Sketchfab GLB if present (assets/models or
+        // ~/Downloads) and verifies chunk compaction/indexing on the real mesh.
+        let Some(path) = find_village_model(Path::new(env!("CARGO_MANIFEST_DIR")).join("assets").as_path()) else {
+            return;
+        };
+        let a = load_glb_model(&path).expect("village GLB must load");
+        assert_eq!(a.vertices.len(), a.positions.len());
+        assert!(a.vertices.len() > 65536 && a.chunks.len() > 16);
+        let total_indices: u32 = a.chunks.iter().map(|c| c.index_count).sum();
+        assert_eq!(total_indices as usize, a.indices.len());
+        let mut spans = Vec::with_capacity(a.chunks.len());
+        for c in &a.chunks {
+            assert!(c.index_count > 0);
+            assert_eq!(c.index_count % 3, 0);
+            spans.push(c.vertex_start);
+        }
+        // Vertex ranges are contiguous and each chunk fits u16 with a valid base.
+        let mut prev_start = 0u32;
+        for (i, c) in a.chunks.iter().enumerate() {
+            let end = a.chunks.get(i + 1).map(|n| n.vertex_start).unwrap_or(a.vertices.len() as u32);
+            assert!(c.vertex_start >= prev_start);
+            assert!(c.vertex_start < end && end as usize <= a.vertices.len());
+            assert!(end - c.vertex_start <= u16::MAX as u32);
+            if i > 0 {
+                // Chunks are emitted in cell order; vertex_start equals previous end.
+                assert_eq!(c.vertex_start, prev_start);
+            }
+            prev_start = end;
+            assert!(c.index_start as usize + c.index_count as usize <= a.indices.len());
+            let s = c.index_start as usize;
+            let e = s + c.index_count as usize;
+            let mut max_local = 0u16;
+            for &li in &a.indices[s..e] {
+                max_local = max_local.max(li);
+            }
+            assert!((c.vertex_start + max_local as u32) < end);
+        }
+        // Positions of every chunk stay inside its AABB (sampled).
+        for (i, c) in a.chunks.iter().enumerate() {
+            let end = a.chunks.get(i + 1).map(|n| n.vertex_start).unwrap_or(a.vertices.len() as u32);
+            let step = ((end - c.vertex_start) / 17).max(1) as usize;
+            let mut k = c.vertex_start as usize;
+            while (k as u32) < end {
+                let p = Vec3::from_array(a.positions[k]);
+                assert!(p.x >= c.aabb_min.x - 1e-4 && p.x <= c.aabb_max.x + 1e-4, "chunk {i} x");
+                assert!(p.y >= c.aabb_min.y - 1e-4 && p.y <= c.aabb_max.y + 1e-4, "chunk {i} y");
+                assert!(p.z >= c.aabb_min.z - 1e-4 && p.z <= c.aabb_max.z + 1e-4, "chunk {i} z");
+                k += step;
+            }
         }
     }
 }

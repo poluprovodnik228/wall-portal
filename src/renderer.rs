@@ -26,6 +26,8 @@ pub struct SceneUniforms {
     pub lod: [f32; 4],
     pub window_meta: [f32; 4],
     pub fog_params: [f32; 4],
+    /// Precomputed `view_proj * model` for the Village model pipeline.
+    pub village_mvp: [[f32; 4]; 4],
 }
 
 #[repr(C)]
@@ -99,7 +101,7 @@ pub struct GpuVillage {
     pub bind_group: wgpu::BindGroup,
     pub chunks: Vec<ModelChunk>,
     pub positions: Vec<[f32; 3]>,
-    pub indices: Vec<u32>,
+    pub indices: Vec<u16>,
 }
 
 pub struct GpuSurfaceMesh {
@@ -1533,6 +1535,7 @@ impl PortalRenderer {
             }
         };
 
+        let world_mvp = vp * model;
         let su = SceneUniforms {
             view_proj: vp.to_cols_array_2d(),
             model: model.to_cols_array_2d(),
@@ -1569,6 +1572,7 @@ impl PortalRenderer {
                 if state.window_effect { 1.0 } else { 0.0 },
             ],
             fog_params: [state.bm_fog.clamp(0.2, 3.0), 0.0, 0.0, 0.0],
+            village_mvp: world_mvp.to_cols_array_2d(),
         };
         self.queue.write_buffer(&self.scene_uniform_buf, 0, bytemuck::bytes_of(&su));
 
@@ -1657,7 +1661,7 @@ impl PortalRenderer {
                 }
                 WorldKind::BlueMap => {
                     // 1. Batched hires tiles with CPU frustum culling (1 draw call per tile!)
-                    let mvp = vp * model;
+                    let mvp = world_mvp;
                     let cam_x = state.bm_origin.x;
                     let cam_z = state.bm_origin.z;
                     // Draw hires slightly past the LOD1 cutoff radius so the two
@@ -1699,18 +1703,18 @@ impl PortalRenderer {
                 }
                 WorldKind::Village => {
                     if let Some(ref vm) = self.village_gpu {
-                        let mvp = vp * model;
+                        let mvp = world_mvp;
                         rpass.set_pipeline(&self.model_pipeline);
                         rpass.set_bind_group(0, &vm.bind_group, &[]);
                         rpass.set_vertex_buffer(0, vm.vertex_buf.slice(..));
-                        rpass.set_index_buffer(vm.index_buf.slice(..), wgpu::IndexFormat::Uint32);
+                        rpass.set_index_buffer(vm.index_buf.slice(..), wgpu::IndexFormat::Uint16);
                         for ch in &vm.chunks {
                             if aabb_outside_frustum(mvp, ch.aabb_min, ch.aabb_max) {
                                 continue;
                             }
                             rpass.draw_indexed(
                                 ch.index_start..ch.index_start + ch.index_count,
-                                0,
+                                ch.vertex_start as i32,
                                 0..1,
                             );
                         }
