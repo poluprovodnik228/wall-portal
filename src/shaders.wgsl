@@ -11,6 +11,8 @@ struct SceneUniforms {
     window_meta: vec4<f32>,   // x = aperture half width, y = aperture half height, z = wall depth, w = clip world at wall
     fog_params: vec4<f32>,    // x = fog distance scale
     village_mvp: mat4x4<f32>, // precomputed view_proj * model for the Village GLB
+    village_light: vec4<f32>, // world sun direction rotated into model space
+    village_up: vec4<f32>,    // world up rotated into model space
 };
 
 @group(0) @binding(0) var<uniform> scene: SceneUniforms;
@@ -393,16 +395,22 @@ struct ModelIn {
 struct ModelOut {
     @builtin(position) clip_pos: vec4<f32>,
     @location(0) uv: vec2<f32>,
-    @location(1) norm: vec3<f32>,
+    @location(1) shade: f32,
 };
 
 @vertex
 fn vs_model(v: ModelIn) -> ModelOut {
     var out: ModelOut;
-    // One precomputed MVP multiply instead of two mat4 multiplies per vertex
-    // (no world_pos varying is needed by the fragment shader).
+    // One precomputed MVP multiply per vertex, no world_pos varying needed.
     out.clip_pos = scene.village_mvp * vec4<f32>(v.pos, 1.0);
-    out.norm = (scene.model * vec4<f32>(v.norm.xyz, 0.0)).xyz;
+    // Lighting is computed per-vertex in model space: the constant world-space
+    // sun/up vectors are rotated back into model space on the CPU each frame.
+    // This drops a normal mat4 multiply per vertex (Village is vertex-bound on
+    // UHD 620) and replaces the interpolated normal with a single shade float.
+    let n = v.norm.xyz;
+    let ndl = abs(dot(n, scene.village_light.xyz));
+    let up = clamp(dot(n, scene.village_up.xyz), 0.0, 1.0);
+    out.shade = 0.58 + 0.16 * up + 0.42 * ndl;
     out.uv = v.uv;
     return out;
 }
@@ -415,13 +423,7 @@ fn fs_model(in: ModelOut) -> @location(0) vec4<f32> {
     if (tex.a < 0.5) {
         discard;
     }
-    let n = normalize(in.norm);
-    let light = normalize(vec3<f32>(0.38, 0.82, 0.42));
-    let ndl = abs(dot(n, light));
-    // Flat Minecraft-ish daylight: strong ambient + soft directional term.
-    let sky = 0.58 + 0.16 * clamp(n.y, 0.0, 1.0);
-    let col = tex.rgb * (sky + 0.42 * ndl);
-    return vec4<f32>(col, 1.0);
+    return vec4<f32>(tex.rgb * in.shade, 1.0);
 }
 
 // ==================== 4. Procedural Atmospheric SkyDome (Early-Z) ====================

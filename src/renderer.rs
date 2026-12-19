@@ -28,6 +28,10 @@ pub struct SceneUniforms {
     pub fog_params: [f32; 4],
     /// Precomputed `view_proj * model` for the Village model pipeline.
     pub village_mvp: [[f32; 4]; 4],
+    /// Sun direction rotated into model space (per-vertex lighting).
+    pub village_light: [f32; 4],
+    /// World up rotated into model space (sky-bounce term).
+    pub village_up: [f32; 4],
 }
 
 #[repr(C)]
@@ -1537,6 +1541,7 @@ impl PortalRenderer {
 
         let world_mvp = vp * model;
         let frustum = Frustum::from_view_proj(world_mvp);
+        let (v_light, v_up) = village_light_uniforms(state.village_yaw_deg, state.village_pitch_deg);
         let su = SceneUniforms {
             view_proj: vp.to_cols_array_2d(),
             model: model.to_cols_array_2d(),
@@ -1574,6 +1579,8 @@ impl PortalRenderer {
             ],
             fog_params: [state.bm_fog.clamp(0.2, 3.0), 0.0, 0.0, 0.0],
             village_mvp: world_mvp.to_cols_array_2d(),
+            village_light: [v_light.x, v_light.y, v_light.z, 0.0],
+            village_up: [v_up.x, v_up.y, v_up.z, 0.0],
         };
         self.queue.write_buffer(&self.scene_uniform_buf, 0, bytemuck::bytes_of(&su));
 
@@ -2083,6 +2090,20 @@ fn tile_within_radius(tile: &GpuHiresTile, cam_x: f32, cam_z: f32, radius: f32) 
     dx * dx + dz * dz <= radius * radius
 }
 
+/// Rotates the world-space sun direction and up vector into Village model
+/// space (inverse of the camera yaw/pitch rotation in `village_model_matrix`)
+/// so the vertex shader can light each vertex with two dot products instead of
+/// transforming every normal by a mat4.
+pub fn village_light_uniforms(yaw_deg: f32, pitch_deg: f32) -> (Vec3, Vec3) {
+    let rot = Mat4::from_rotation_x(-pitch_deg.to_radians())
+        * Mat4::from_rotation_y(-yaw_deg.to_radians());
+    let inv = Mat3::from_mat4(rot).transpose();
+    let light_world = Vec3::new(0.38, 0.82, 0.42).normalize();
+    let light = (inv * light_world).normalize_or_zero();
+    let up = inv * Vec3::Y;
+    (light, up)
+}
+
 /// Camera transform for the Village world: the camera sits at `village_pos`
 /// (model units) looking along yaw/pitch, and the model is scaled/placed behind
 /// the portal plane exactly like the BlueMap world (so head parallax applies).
@@ -2180,6 +2201,36 @@ impl Frustum {
 mod tests {
     use super::*;
     use crate::math::off_axis_view_proj;
+
+    #[test]
+    fn village_vertex_lighting_matches_normal_matrix_lighting() {
+        // The vertex shader lights normals in model space using `village_light`
+        // and `village_up`; it must match transforming normals by the model
+        // rotation and lighting them in world space.
+        let light_world = Vec3::new(0.38, 0.82, 0.42).normalize();
+        for &(yaw, pitch) in &[(0.0_f32, 0.0_f32), (30.0, -12.0), (-75.0, 25.0), (140.0, -60.0)] {
+            let rot = Mat4::from_rotation_x(-pitch.to_radians())
+                * Mat4::from_rotation_y(-yaw.to_radians());
+            let (light_m, up_m) = village_light_uniforms(yaw, pitch);
+            for normal in [
+                Vec3::new(0.0, 0.0, 1.0),
+                Vec3::new(0.0, 1.0, 0.0),
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.3, -0.7, 0.648).normalize(),
+            ] {
+                let world = (Mat3::from_mat4(rot) * normal).normalize();
+                let world_shade =
+                    0.58 + 0.16 * world.y.clamp(0.0, 1.0) + 0.42 * world.dot(light_world).abs();
+                let model_shade = 0.58
+                    + 0.16 * normal.dot(up_m).clamp(0.0, 1.0)
+                    + 0.42 * normal.dot(light_m).abs();
+                assert!(
+                    (world_shade - model_shade).abs() < 1e-4,
+                    "shade mismatch {world_shade} vs {model_shade} yaw={yaw} pitch={pitch} n={normal:?}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn frustum_planes_match_corner_test() {
