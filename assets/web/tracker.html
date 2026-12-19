@@ -334,7 +334,7 @@
       </div>
       <label class="field">
         <span class="field-row">
-          <span>Угол камеры (FOV)</span>
+          <span>Угол камеры (FOV, по длинной стороне)</span>
           <span class="mono-val"><span id="fov-val">62</span>°</span>
         </span>
         <input type="range" id="rng-fov" min="45" max="85" step="1" value="62" />
@@ -1203,7 +1203,11 @@
     function solvePoseFromMarkers(markers, w, h, fov = fovDeg) {
       if (!markers.length) return null;
       const wallH = portalH;
-      const focal = (w * 0.5) / Math.tan((fov * Math.PI) / 360);
+      // FOV is the angle across the LONG side of the frame (horizontal in
+      // landscape, vertical in portrait). A phone keeps the same focal length
+      // in pixels when rotated, so deriving it from the long side keeps Z
+      // correct in portrait instead of assuming a 62 deg horizontal FOV.
+      const focal = (Math.max(w, h) * 0.5) / Math.tan((fov * Math.PI) / 360);
       const cx = w * 0.5;
       const cy = h * 0.5;
 
@@ -1421,6 +1425,7 @@
             // detectMarkers already returns at most one entry per marker id.
             const uniqMarkers = detectMarkers(frame.data, detW, detH);
             const detectMs = performance.now() - tDetect;
+
 
             markerBadge.textContent = `Меток: ${uniqMarkers.length}/4`;
             for (const m of uniqMarkers) {
