@@ -13,6 +13,10 @@ struct SceneUniforms {
 };
 
 @group(0) @binding(0) var<uniform> scene: SceneUniforms;
+// Village model pipeline binds its texture/sampler into group 0 (bindings 1/2),
+// sharing the scene uniform at binding 0.
+@group(0) @binding(1) var model_tex: texture_2d<f32>;
+@group(0) @binding(2) var model_samp: sampler;
 
 // Sky-matching fog color for a world-space position (same gradient as fs_sky).
 fn fog_color_for(world_pos: vec3<f32>) -> vec3<f32> {
@@ -376,6 +380,48 @@ fn fs_trim(in: SimpleOut) -> @location(0) vec4<f32> {
     let ndl = max(0.0, dot(n, normalize(vec3<f32>(0.45, 0.8, 0.38))));
     let face = 0.58 + 0.62 * ndl;
     return vec4<f32>(base * face, 1.0);
+}
+
+// ==================== 3b. Static GLB Model (Minecraft Village) ====================
+struct ModelIn {
+    @location(0) pos: vec3<f32>,
+    @location(1) norm: vec4<f32>,
+    @location(2) uv: vec2<f32>,
+};
+
+struct ModelOut {
+    @builtin(position) clip_pos: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) norm: vec3<f32>,
+    @location(2) world_pos: vec3<f32>,
+};
+
+@vertex
+fn vs_model(v: ModelIn) -> ModelOut {
+    var out: ModelOut;
+    let world_pos = scene.model * vec4<f32>(v.pos, 1.0);
+    out.clip_pos = scene.view_proj * world_pos;
+    out.world_pos = world_pos.xyz;
+    out.norm = normalize((scene.model * vec4<f32>(v.norm.xyz, 0.0)).xyz);
+    out.uv = v.uv;
+    return out;
+}
+
+@fragment
+fn fs_model(in: ModelOut) -> @location(0) vec4<f32> {
+    let tex = textureSample(model_tex, model_samp, in.uv);
+    // The atlas uses alpha as a cutout (leaves, plants, windows): discard fully
+    // transparent texels and render the rest opaque so no sorting is needed.
+    if (tex.a < 0.5) {
+        discard;
+    }
+    let n = normalize(in.norm);
+    let light = normalize(vec3<f32>(0.38, 0.82, 0.42));
+    let ndl = abs(dot(n, light));
+    // Flat Minecraft-ish daylight: strong ambient + soft directional term.
+    let sky = 0.58 + 0.16 * clamp(n.y, 0.0, 1.0);
+    let col = tex.rgb * (sky + 0.42 * ndl);
+    return vec4<f32>(col, 1.0);
 }
 
 // ==================== 4. Procedural Atmospheric SkyDome (Early-Z) ====================

@@ -1,5 +1,6 @@
 mod bluemap;
 mod mapper;
+mod model;
 mod math;
 mod renderer;
 mod scenes;
@@ -7,7 +8,7 @@ mod tracker_server;
 
 use bluemap::load_bluemap_assets;
 use egui::{Color32, FontId, Pos2, Rect, Stroke, Vec2 as EguiVec2};
-use glam::{Vec2, Vec3};
+use glam::{Mat4, Vec2, Vec3};
 use mapper::{point_in_polygon, Point2, Surface, SurfaceType};
 use renderer::{
     PortalRenderer, RenderState, WeatherKind, WindowRenderOpts, WindowSurface, WorldKind,
@@ -120,6 +121,14 @@ struct SavedLayout {
     #[serde(default)]
     bm_fog: Option<f32>,
     #[serde(default)]
+    village_pos: Option<[f32; 3]>,
+    #[serde(default)]
+    village_yaw_deg: Option<f32>,
+    #[serde(default)]
+    village_pitch_deg: Option<f32>,
+    #[serde(default)]
+    village_scale: Option<f32>,
+    #[serde(default)]
     auto_day_cycle: Option<bool>,
     #[serde(default)]
     day_cycle_phase: Option<f32>,
@@ -212,6 +221,8 @@ struct WallPortalApp {
     drag: Option<DragState>,
     selected_point: Option<(usize, HandleKind, usize)>,
     look_drag_last: Option<Pos2>,
+    look_press_start: Option<Pos2>,
+    look_dragged: bool,
     last_cursor: Pos2,
     alt_held: bool,
     shift_held: bool,
@@ -263,6 +274,10 @@ impl WallPortalApp {
         let mut window_effect = true;
         let mut window_depth = 0.18_f32;
         let mut bm_fog = 1.0_f32;
+        let mut village_pos = Vec3::new(0.0, 30.0, 80.0);
+        let mut village_yaw_deg = 0.0_f32;
+        let mut village_pitch_deg = -12.0_f32;
+        let mut village_scale = 0.25_f32;
         let mut tracker_gain = 1.0_f32;
         let mut smoothing = 0.28;
         let mut bookmarks = default_bookmarks;
@@ -353,6 +368,18 @@ impl WallPortalApp {
                 if let Some(v) = saved.bm_fog {
                     bm_fog = v.clamp(0.2, 3.0);
                 }
+                if let Some(v) = saved.village_pos {
+                    village_pos = Vec3::from_array(v);
+                }
+                if let Some(v) = saved.village_yaw_deg {
+                    village_yaw_deg = v;
+                }
+                if let Some(v) = saved.village_pitch_deg {
+                    village_pitch_deg = v;
+                }
+                if let Some(v) = saved.village_scale {
+                    village_scale = v.clamp(0.05, 1.0);
+                }
                 if let Some(v) = saved.auto_day_cycle {
                     auto_day_cycle = v;
                 }
@@ -413,6 +440,10 @@ impl WallPortalApp {
                 bm_scale,
                 bm_hires_radius,
                 bm_fog,
+                village_pos,
+                village_yaw_deg,
+                village_pitch_deg,
+                village_scale,
                 fly_offset: Vec3::ZERO,
                 view_yaw_deg: 0.0,
                 view_pitch_deg: 0.0,
@@ -439,6 +470,8 @@ impl WallPortalApp {
             drag: None,
             selected_point: None,
             look_drag_last: None,
+            look_press_start: None,
+            look_dragged: false,
             last_cursor: Pos2::ZERO,
             alt_held: false,
             shift_held: false,
@@ -481,6 +514,10 @@ impl WallPortalApp {
             window_effect: Some(self.render_state.window_effect),
             window_depth: Some(self.render_state.window_depth),
             bm_fog: Some(self.render_state.bm_fog),
+            village_pos: Some(self.render_state.village_pos.to_array()),
+            village_yaw_deg: Some(self.render_state.village_yaw_deg),
+            village_pitch_deg: Some(self.render_state.village_pitch_deg),
+            village_scale: Some(self.render_state.village_scale),
             auto_day_cycle: Some(self.auto_day_cycle),
             day_cycle_phase: Some(self.day_cycle_phase),
         };
@@ -538,10 +575,11 @@ impl WallPortalApp {
                                 if self.bluemap_available {
                                     WorldKind::BlueMap
                                 } else {
-                                    WorldKind::Voxel
+                                    WorldKind::Village
                                 }
                             }
-                            WorldKind::BlueMap => WorldKind::Voxel,
+                            WorldKind::BlueMap => WorldKind::Village,
+                            WorldKind::Village => WorldKind::Voxel,
                         };
                         save_after = true;
                     }
@@ -584,6 +622,34 @@ impl WallPortalApp {
                 self.save_layout();
             }
         }
+    }
+
+    /// Left click on the village model in look mode: center the clicked spot
+    /// (and move a bit closer) so it becomes the window view location.
+    fn pick_village_at(&mut self, preview_rect: Rect) {
+        let Some(ref renderer) = self.renderer else {
+            return;
+        };
+        let nx = ((self.last_cursor.x - preview_rect.min.x) / preview_rect.width().max(1.0))
+            .clamp(0.0, 1.0);
+        let ny = ((self.last_cursor.y - preview_rect.min.y) / preview_rect.height().max(1.0))
+            .clamp(0.0, 1.0);
+        let ndc_x = nx * 2.0 - 1.0;
+        let ndc_y = 1.0 - ny * 2.0;
+        let Some(hit) = renderer.pick_village(&self.render_state, ndc_x, ndc_y) else {
+            return;
+        };
+        let yaw = self.render_state.village_yaw_deg.to_radians();
+        let pitch = self.render_state.village_pitch_deg.to_radians();
+        let rot = Mat4::from_rotation_x(-pitch) * Mat4::from_rotation_y(-yaw);
+        let fwd = rot.inverse().transform_vector3(Vec3::NEG_Z).normalize_or_zero();
+        let dist = (hit - self.render_state.village_pos).length();
+        if dist < 1e-4 || fwd.length_squared() < 0.5 {
+            return;
+        }
+        let focus = (dist * 0.55).clamp(5.0, 26.0);
+        self.render_state.village_pos = hit - fwd * focus;
+        self.save_layout();
     }
 
     fn tick_simulation(&mut self) {
@@ -706,6 +772,16 @@ impl WallPortalApp {
                 self.render_state.bm_origin.x += (fx * fwd + rx * right) * speed;
                 self.render_state.bm_origin.z += (fz * fwd + rz * right) * speed;
                 self.render_state.bm_origin.y += up * speed;
+            } else if self.render_state.world == WorldKind::Village {
+                let yaw = self.render_state.village_yaw_deg.to_radians();
+                let pitch = self.render_state.village_pitch_deg.to_radians();
+                let rot = Mat4::from_rotation_x(-pitch) * Mat4::from_rotation_y(-yaw);
+                let inv = rot.inverse();
+                let fwd_v = inv.transform_vector3(Vec3::NEG_Z);
+                let right_v = inv.transform_vector3(Vec3::X);
+                let vspeed = 18.0 * dt / self.render_state.village_scale.max(0.15);
+                self.render_state.village_pos += (fwd_v * fwd + right_v * right) * vspeed;
+                self.render_state.village_pos.y += up * vspeed;
             } else {
                 let yaw = self.render_state.view_yaw_deg.to_radians();
                 let fx = -yaw.sin();
@@ -1502,6 +1578,7 @@ impl WallPortalApp {
                                         if self.bluemap_available {
                                             ui.selectable_value(&mut self.render_state.world, WorldKind::BlueMap, "Мой мир");
                                         }
+                                        ui.selectable_value(&mut self.render_state.world, WorldKind::Village, "Деревня");
                                     });
                                     if self.render_state.world != prev_world {
                                         layout_changed = true;
@@ -1566,6 +1643,63 @@ impl WallPortalApp {
                                                 }
                                             }
                                         });
+                                    }
+
+                                    if self.render_state.world == WorldKind::Village {
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "Поз: {:.0}, {:.0}, {:.0}",
+                                                self.render_state.village_pos.x,
+                                                self.render_state.village_pos.y,
+                                                self.render_state.village_pos.z
+                                            ))
+                                            .monospace()
+                                            .size(11.0)
+                                            .color(Color32::from_rgb(161, 161, 166)),
+                                        );
+                                        let verr = self
+                                            .renderer
+                                            .as_ref()
+                                            .and_then(|r| r.village_error())
+                                            .map(|s| s.to_string());
+                                        if let Some(err) = verr {
+                                            ui.label(
+                                                egui::RichText::new(err)
+                                                    .size(11.0)
+                                                    .color(Color32::from_rgb(235, 87, 87)),
+                                            );
+                                        } else {
+                                            ui.label(
+                                                egui::RichText::new(
+                                                    "Minecraft Village · JoepHc · CC-BY 4.0",
+                                                )
+                                                .size(10.5)
+                                                .color(Color32::from_rgb(161, 161, 166)),
+                                            );
+                                            if ui
+                                                .add(
+                                                    egui::Slider::new(
+                                                        &mut self.render_state.village_scale,
+                                                        0.05..=1.0,
+                                                    )
+                                                    .text("Масштаб"),
+                                                )
+                                                .changed()
+                                            {
+                                                layout_changed = true;
+                                            }
+                                            ui.label(
+                                                egui::RichText::new(
+                                                    "Обзор: ЛКМ/ПКМ-перетаскивание · полёт: WASD/Space/Shift · клик по модели — выбрать локацию · R — сброс",
+                                                )
+                                                .size(10.0)
+                                                .color(Color32::from_rgb(133, 133, 139)),
+                                            );
+                                            if ui.button("Сбросить камеру").clicked() {
+                                                reset_village_camera(&mut self.render_state);
+                                                layout_changed = true;
+                                            }
+                                        }
                                     }
 
                                     let prev_weather = self.render_state.weather;
@@ -1754,6 +1888,12 @@ impl WallPortalApp {
                     });
             }
         });
+
+        // Global hotkeys (Tab, WASD, Space, arrows, R, ...) are handled outside
+        // egui. Its Tab focus navigation would otherwise leave keyboard focus on
+        // a widget and swallow every following hotkey (Tab would work only once
+        // until the focus is cleared by a click).
+        egui_ctx.memory_mut(|m| m.stop_text_input());
 
         if layout_changed {
             self.save_layout();
@@ -1954,6 +2094,7 @@ impl WallPortalApp {
                 self.render_state.fly_offset = Vec3::ZERO;
                 self.render_state.view_yaw_deg = 0.0;
                 self.render_state.view_pitch_deg = 0.0;
+                reset_village_camera(&mut self.render_state);
             }
             KeyCode::ArrowUp
             | KeyCode::ArrowDown
@@ -2036,6 +2177,9 @@ impl WallPortalApp {
             };
 
             if let Some(ref mut r) = self.renderer {
+                if self.render_state.world == WorldKind::Village {
+                    r.ensure_village_loaded(&self.assets_dir);
+                }
                 if self.show_laptop_preview || self.projector_win.is_some() {
                     r.render_scene(&self.render_state);
                 }
@@ -2089,6 +2233,12 @@ impl WallPortalApp {
                 }
             }
 }
+}
+
+fn reset_village_camera(state: &mut RenderState) {
+    state.village_pos = Vec3::new(0.0, 30.0, 80.0);
+    state.village_yaw_deg = 0.0;
+    state.village_pitch_deg = -12.0;
 }
 
 fn configure_graphite_theme(ctx: &egui::Context) {
@@ -2274,12 +2424,23 @@ impl ApplicationHandler for WallPortalApp {
                     let dx = pos.x - last.x;
                     let dy = pos.y - last.y;
                     self.look_drag_last = Some(pos);
+                    if let Some(start) = self.look_press_start {
+                        if pos.distance(start) > 3.0 {
+                            self.look_dragged = true;
+                        }
+                    }
                     if self.render_state.world == WorldKind::BlueMap {
                         self.render_state.bm_yaw_deg =
                             ((self.render_state.bm_yaw_deg - dx * 0.25 + 180.0).rem_euclid(360.0))
                                 - 180.0;
                         self.render_state.bm_pitch_deg =
                             (self.render_state.bm_pitch_deg - dy * 0.22).clamp(-75.0, 65.0);
+                    } else if self.render_state.world == WorldKind::Village {
+                        self.render_state.village_yaw_deg =
+                            ((self.render_state.village_yaw_deg - dx * 0.25 + 180.0).rem_euclid(360.0))
+                                - 180.0;
+                        self.render_state.village_pitch_deg =
+                            (self.render_state.village_pitch_deg - dy * 0.22).clamp(-89.0, 89.0);
                     } else {
                         self.render_state.view_yaw_deg =
                             ((self.render_state.view_yaw_deg - dx * 0.25 + 180.0).rem_euclid(360.0))
@@ -2378,6 +2539,7 @@ impl ApplicationHandler for WallPortalApp {
                 }
 
                 if self.mouse_sim
+                    && self.render_state.world != WorldKind::Village
                     && (!self.render_state.edit_mode || self.alt_held)
                     && !consumed_by_egui
                     && preview_rect.contains(pos)
@@ -2404,6 +2566,8 @@ impl ApplicationHandler for WallPortalApp {
                     if state == ElementState::Released {
                         self.drag = None;
                         self.look_drag_last = None;
+                        self.look_press_start = None;
+                        self.look_dragged = false;
                     }
                     return;
                 }
@@ -2417,10 +2581,21 @@ impl ApplicationHandler for WallPortalApp {
                 let (input_stage_rect, preview_rect) = self.compute_stage_rects(win_logical);
 
                 if state == ElementState::Released {
+                    if button == MouseButton::Left
+                        && !self.render_state.edit_mode
+                        && self.render_state.world == WorldKind::Village
+                        && self.look_press_start.is_some()
+                        && !self.look_dragged
+                        && preview_rect.contains(self.last_cursor)
+                    {
+                        self.pick_village_at(preview_rect);
+                    }
                     if self.drag.is_some() {
                         self.drag = None;
                         self.save_layout();
                     }
+                    self.look_press_start = None;
+                    self.look_dragged = false;
                     self.look_drag_last = None;
                     return;
                 }
@@ -2448,6 +2623,8 @@ impl ApplicationHandler for WallPortalApp {
                     if !self.render_state.edit_mode {
                         if preview_rect.contains(self.last_cursor) {
                             self.look_drag_last = Some(self.last_cursor);
+                            self.look_press_start = Some(self.last_cursor);
+                            self.look_dragged = false;
                         }
                         return;
                     }

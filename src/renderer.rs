@@ -1,6 +1,7 @@
 use crate::bluemap::{BlockVertex, BlueMapAssets, LowresChunk, LowresVertex};
 use crate::mapper::{Point2, Surface, SurfaceType};
 use crate::math::{compute_atmosphere, compute_homography_to_unit_square, off_axis_view_proj};
+use crate::model::{self, ModelChunk, ModelVertex};
 use crate::scenes::{
     build_neon_tunnel, build_sky_sphere, build_voxel_ruins, build_window_geometry, SimpleVertex,
     APERTURE_X_FRAC, APERTURE_Y_FRAC,
@@ -60,6 +61,7 @@ pub enum WorldKind {
     Voxel,
     Neon,
     BlueMap,
+    Village,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -89,6 +91,15 @@ pub struct GpuLowresTile {
     pub aabb_max: Vec3,
     pub chunks: Vec<LowresChunk>,
     pub bind_group: wgpu::BindGroup,
+}
+
+pub struct GpuVillage {
+    pub vertex_buf: wgpu::Buffer,
+    pub index_buf: wgpu::Buffer,
+    pub bind_group: wgpu::BindGroup,
+    pub chunks: Vec<ModelChunk>,
+    pub positions: Vec<[f32; 3]>,
+    pub indices: Vec<u32>,
 }
 
 pub struct GpuSurfaceMesh {
@@ -151,6 +162,10 @@ pub struct RenderState {
     pub bm_scale: f32,
     pub bm_hires_radius: f32,
     pub bm_fog: f32,
+    pub village_pos: Vec3,
+    pub village_yaw_deg: f32,
+    pub village_pitch_deg: f32,
+    pub village_scale: f32,
     pub fly_offset: Vec3,
     pub view_yaw_deg: f32,
     pub view_pitch_deg: f32,
@@ -186,6 +201,12 @@ pub struct PortalRenderer {
     lowres_pipeline: wgpu::RenderPipeline,
     simple_pipeline: wgpu::RenderPipeline,
     trim_pipeline: wgpu::RenderPipeline,
+    model_pipeline: wgpu::RenderPipeline,
+    model_bgl: wgpu::BindGroupLayout,
+    village_gpu: Option<GpuVillage>,
+    village_error: Option<String>,
+    village_attempted: bool,
+    village_last_try: Option<std::time::Instant>,
     wall_pipeline: wgpu::RenderPipeline,
     glass_pipeline: wgpu::RenderPipeline,
     lines_pipeline: wgpu::RenderPipeline,
@@ -302,6 +323,41 @@ impl PortalRenderer {
                 },
                 count: None,
             }],
+        });
+
+        // Model pipeline binds the scene uniform together with the model texture
+        // and sampler in group 0 (bindings 1/2), so it does not collide with the
+        // texture bindings of the BlueMap/window pipelines.
+        let model_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("ModelBGL"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
         });
 
         let atlas_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -935,6 +991,48 @@ impl PortalRenderer {
             cache: None,
         });
 
+        let model_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("ModelLayout"),
+            bind_group_layouts: &[&model_bgl],
+            push_constant_ranges: &[],
+        });
+        let model_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("ModelPipeline"),
+            layout: Some(&model_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs_model"),
+                buffers: &[wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<ModelVertex>() as u64,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &wgpu::vertex_attr_array![
+                        0 => Float32x3, 1 => Snorm8x4, 2 => Float32x2
+                    ],
+                }],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs_model"),
+                targets: &rt_target_opaque,
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: true,
+                depth_compare: wgpu::CompareFunction::Less,
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview: None,
+            cache: None,
+        });
+
         // Static scene meshes
         let voxel_verts = build_voxel_ruins();
         let voxel_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -1144,6 +1242,12 @@ impl PortalRenderer {
             lowres_pipeline,
             simple_pipeline,
             trim_pipeline,
+            model_pipeline,
+            model_bgl,
+            village_gpu: None,
+            village_error: None,
+            village_attempted: false,
+            village_last_try: None,
             wall_pipeline,
             glass_pipeline,
             lines_pipeline,
@@ -1417,6 +1521,7 @@ impl PortalRenderer {
                     * Mat4::from_scale(Vec3::splat(state.bm_scale));
                 scale_pos * r_pitch * r_yaw * t_origin
             }
+            WorldKind::Village => village_model_matrix(state),
             _ => {
                 let rot = Mat4::from_euler(
                     glam::EulerRot::YXZ,
@@ -1592,6 +1697,26 @@ impl PortalRenderer {
                     }
                     rpass.set_bind_group(2, &self.lowres_bind_group, &[]);
                 }
+                WorldKind::Village => {
+                    if let Some(ref vm) = self.village_gpu {
+                        let mvp = vp * model;
+                        rpass.set_pipeline(&self.model_pipeline);
+                        rpass.set_bind_group(0, &vm.bind_group, &[]);
+                        rpass.set_vertex_buffer(0, vm.vertex_buf.slice(..));
+                        rpass.set_index_buffer(vm.index_buf.slice(..), wgpu::IndexFormat::Uint32);
+                        for ch in &vm.chunks {
+                            if aabb_outside_frustum(mvp, ch.aabb_min, ch.aabb_max) {
+                                continue;
+                            }
+                            rpass.draw_indexed(
+                                ch.index_start..ch.index_start + ch.index_count,
+                                0,
+                                0..1,
+                            );
+                        }
+                        rpass.set_bind_group(0, &self.scene_bind_group, &[]);
+                    }
+                }
             }
 
             // Window surround: wall with aperture + reveals, then protruding trim/sill.
@@ -1632,6 +1757,136 @@ impl PortalRenderer {
         }
 
         self.queue.submit(std::iter::once(encoder.finish()));
+    }
+
+    /// Lazily loads the Minecraft Village GLB on first use and keeps it cached
+    /// in GPU/CPU memory so switching worlds or mapping modes never reloads it.
+    pub fn ensure_village_loaded(&mut self, assets_dir: &std::path::Path) {
+        if self.village_gpu.is_some() || self.village_attempted {
+            return;
+        }
+        // Missing file is retried (user may drop it in later), but not on every
+        // frame — scanning the models/Downloads dirs at 60 Hz is wasteful.
+        if let Some(t) = self.village_last_try {
+            if t.elapsed().as_secs_f32() < 2.0 {
+                return;
+            }
+        }
+        let Some(path) = model::find_village_model(assets_dir) else {
+            self.village_last_try = Some(std::time::Instant::now());
+            self.village_error = Some(
+                "Модель не найдена: положите village.glb в assets/models/ или в ~/Downloads"
+                    .to_string(),
+            );
+            return;
+        };
+        self.village_attempted = true;
+        match model::load_glb_model(&path) {
+            Ok(asset) => {
+                let (mip_data, mip_levels) = model::build_mip_chain(
+                    &asset.texture_rgba,
+                    asset.texture_size,
+                    asset.texture_size,
+                );
+                let vertex_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("VillageVB"),
+                    contents: bytemuck::cast_slice(&asset.vertices),
+                    usage: wgpu::BufferUsages::VERTEX,
+                });
+                let index_buf = self.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("VillageIB"),
+                    contents: bytemuck::cast_slice(&asset.indices),
+                    usage: wgpu::BufferUsages::INDEX,
+                });
+                let tex = self.device.create_texture_with_data(
+                    &self.queue,
+                    &wgpu::TextureDescriptor {
+                        label: Some("VillageTexture"),
+                        size: wgpu::Extent3d {
+                            width: asset.texture_size.max(1),
+                            height: asset.texture_size.max(1),
+                            depth_or_array_layers: 1,
+                        },
+                        mip_level_count: mip_levels.max(1),
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        usage: wgpu::TextureUsages::TEXTURE_BINDING
+                            | wgpu::TextureUsages::COPY_DST,
+                        view_formats: &[],
+                    },
+                    wgpu::util::TextureDataOrder::LayerMajor,
+                    &mip_data,
+                );
+                let tex_view = tex.create_view(&Default::default());
+                let sampler = self.device.create_sampler(&wgpu::SamplerDescriptor {
+                    label: Some("VillageSampler"),
+                    address_mode_u: wgpu::AddressMode::Repeat,
+                    address_mode_v: wgpu::AddressMode::Repeat,
+                    address_mode_w: wgpu::AddressMode::Repeat,
+                    mag_filter: wgpu::FilterMode::Nearest,
+                    min_filter: wgpu::FilterMode::Linear,
+                    mipmap_filter: wgpu::FilterMode::Linear,
+                    ..Default::default()
+                });
+                let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("VillageBG"),
+                    layout: &self.model_bgl,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: self.scene_uniform_buf.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(&tex_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::Sampler(&sampler),
+                        },
+                    ],
+                });
+                self.village_gpu = Some(GpuVillage {
+                    vertex_buf,
+                    index_buf,
+                    bind_group,
+                    chunks: asset.chunks,
+                    positions: asset.positions,
+                    indices: asset.indices,
+                });
+                self.village_error = None;
+            }
+            Err(e) => {
+                self.village_error = Some(format!("Ошибка загрузки модели: {e}"));
+            }
+        }
+    }
+
+    pub fn village_error(&self) -> Option<&str> {
+        self.village_error.as_deref()
+    }
+
+    /// Unprojects a preview-relative NDC point into the village model and
+    /// returns the nearest triangle hit point in model coordinates.
+    pub fn pick_village(&self, state: &RenderState, ndc_x: f32, ndc_y: f32) -> Option<Vec3> {
+        let gpu = self.village_gpu.as_ref()?;
+        let vp = off_axis_view_proj(state.eye, state.portal_w, state.portal_h, 0.05, 600.0);
+        let model = village_model_matrix(state);
+        let inv = (vp * model).inverse();
+        let mut p0 = inv * Vec4::new(ndc_x, ndc_y, 0.0, 1.0);
+        let mut p1 = inv * Vec4::new(ndc_x, ndc_y, 1.0, 1.0);
+        if p0.w.abs() < 1e-9 || p1.w.abs() < 1e-9 {
+            return None;
+        }
+        p0 /= p0.w;
+        p1 /= p1.w;
+        let origin = p0.truncate();
+        let dir = (p1.truncate() - origin).normalize_or_zero();
+        if dir.length_squared() < 1e-12 {
+            return None;
+        }
+        model::raycast_model(&gpu.positions, &gpu.indices, &gpu.chunks, origin, dir)
     }
 
     pub fn render_to_window(
@@ -1823,6 +2078,18 @@ fn tile_within_radius(tile: &GpuHiresTile, cam_x: f32, cam_z: f32, radius: f32) 
     let dx = cam_x - nx;
     let dz = cam_z - nz;
     dx * dx + dz * dz <= radius * radius
+}
+
+/// Camera transform for the Village world: the camera sits at `village_pos`
+/// (model units) looking along yaw/pitch, and the model is scaled/placed behind
+/// the portal plane exactly like the BlueMap world (so head parallax applies).
+pub fn village_model_matrix(state: &RenderState) -> Mat4 {
+    let t_origin = Mat4::from_translation(-state.village_pos);
+    let r_yaw = Mat4::from_rotation_y(-state.village_yaw_deg.to_radians());
+    let r_pitch = Mat4::from_rotation_x((-state.village_pitch_deg).to_radians());
+    let scale_pos = Mat4::from_translation(Vec3::new(0.0, -0.05, -0.25))
+        * Mat4::from_scale(Vec3::splat(state.village_scale.max(0.01)));
+    scale_pos * r_pitch * r_yaw * t_origin
 }
 
 fn aabb_outside_frustum(mvp: Mat4, min: Vec3, max: Vec3) -> bool {
