@@ -175,6 +175,15 @@ struct Flight {
     to_pitch: f32,
 }
 
+/// Cached selected-surface geometry pushed to phones; fixed-size so the
+/// per-frame sync check in `tick_simulation` does not allocate.
+struct SurfaceSyncCache {
+    idx: usize,
+    count: usize,
+    len: usize,
+    pts: [[f32; 2]; 4],
+}
+
 struct WallPortalApp {
     assets_dir: PathBuf,
     layout_path: PathBuf,
@@ -240,7 +249,8 @@ struct WallPortalApp {
     last_raise_elapsed: f32,
     auto_raise_locked: bool,
     bluemap_available: bool,
-    surface_sync_cache: Option<(usize, usize, Vec<[f32; 2]>)>,
+    surface_sync_cache: Option<SurfaceSyncCache>,
+    qr_tex: Option<egui::TextureHandle>,
 }
 
 impl WallPortalApp {
@@ -398,6 +408,29 @@ impl WallPortalApp {
 
         let egui_ctx = egui::Context::default();
         configure_graphite_theme(&egui_ctx);
+        // QR code as a tiny nearest-filtered egui texture (uploaded once) instead
+        // of re-emitting ~625 rect shapes through the tessellator every frame.
+        let qr_tex = if tracker_info.qr_modules.is_empty() {
+            None
+        } else {
+            let n = tracker_info.qr_modules.len();
+            let mut rgba = vec![0u8; n * n * 4];
+            for (y, row) in tracker_info.qr_modules.iter().enumerate() {
+                for (x, &dark) in row.iter().enumerate() {
+                    let o = (y * n + x) * 4;
+                    let (r, g, b) = if dark { (237, 237, 237) } else { (25, 25, 27) };
+                    rgba[o] = r;
+                    rgba[o + 1] = g;
+                    rgba[o + 2] = b;
+                    rgba[o + 3] = 255;
+                }
+            }
+            Some(egui_ctx.load_texture(
+                "qr-tracking",
+                egui::ColorImage::from_rgba_unmultiplied([n, n], &rgba),
+                egui::TextureOptions::NEAREST,
+            ))
+        };
 
         Self {
             assets_dir,
@@ -488,6 +521,7 @@ impl WallPortalApp {
             auto_raise_locked: false,
             bluemap_available,
             surface_sync_cache: None,
+            qr_tex,
         }
     }
 
@@ -824,22 +858,22 @@ impl WallPortalApp {
         // echoes phone-side mapping edits back as the new canonical state).
         let idx = self.render_state.selected_idx;
         let count = self.surfaces.len();
-        let points: Vec<[f32; 2]> = self
-            .surfaces
-            .get(idx)
-            .map(|surf| {
-                surf.points
-                    .iter()
-                    .take(4)
-                    .map(|p| [p.x, p.y])
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        let current = (idx, count, points);
-        if self.surface_sync_cache.as_ref() != Some(&current) {
-            self.surface_sync_cache = Some(current.clone());
+        let mut pts = [[0.0_f32; 2]; 4];
+        let mut len = 0usize;
+        if let Some(surf) = self.surfaces.get(idx) {
+            for (i, p) in surf.points.iter().take(4).enumerate() {
+                pts[i] = [p.x, p.y];
+                len += 1;
+            }
+        }
+        let unchanged = match &self.surface_sync_cache {
+            Some(c) => c.idx == idx && c.count == count && c.len == len && c.pts == pts,
+            None => false,
+        };
+        if !unchanged {
+            self.surface_sync_cache = Some(SurfaceSyncCache { idx, count, len, pts });
             self.tracker_info
-                .set_surface(current.0, current.1, current.2);
+                .set_surface(idx, count, pts[..len].to_vec());
         }
     }
 
@@ -1828,31 +1862,19 @@ impl WallPortalApp {
                             egui::CollapsingHeader::new("Трекинг с телефона")
                                 .default_open(true)
                                 .show(ui, |ui| {
-                                    let mods = &self.tracker_info.qr_modules;
-                                    if !mods.is_empty() {
+                                    if let Some(qr) = &self.qr_tex {
                                         let qr_px = 88.0;
                                         let (rect, _) = ui.allocate_exact_size(
                                             EguiVec2::splat(qr_px),
                                             egui::Sense::hover(),
                                         );
                                         ui.painter().rect_filled(rect, 4.0, Color32::from_rgb(25, 25, 27));
-                                        let n = mods.len() as f32;
-                                        let cell = (qr_px - 8.0) / n;
-                                        for (ry, row) in mods.iter().enumerate() {
-                                            for (rx, &dark) in row.iter().enumerate() {
-                                                if dark {
-                                                    let p = Pos2::new(
-                                                        rect.min.x + 4.0 + rx as f32 * cell,
-                                                        rect.min.y + 4.0 + ry as f32 * cell,
-                                                    );
-                                                    ui.painter().rect_filled(
-                                                        Rect::from_min_size(p, EguiVec2::splat(cell.ceil())),
-                                                        0.0,
-                                                        Color32::from_rgb(237, 237, 237),
-                                                    );
-                                                }
-                                            }
-                                        }
+                                        ui.painter().image(
+                                            qr.id(),
+                                            rect.shrink(4.0),
+                                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                            Color32::WHITE,
+                                        );
                                     }
                                     ui.label(
                                         egui::RichText::new(&self.tracker_info.url)
