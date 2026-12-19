@@ -240,7 +240,11 @@ async fn serve_tracker_html(State(state): State<Arc<ServerState>>) -> impl IntoR
     match tokio::fs::read_to_string(state.web_dir.join("tracker.html")).await {
         Ok(html) => (
             StatusCode::OK,
-            [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+            [
+                (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+                (header::CACHE_CONTROL, "no-store"),
+                (header::PRAGMA, "no-cache"),
+            ],
             html,
         )
             .into_response(),
@@ -278,7 +282,11 @@ async fn serve_markers_html() -> impl IntoResponse {
     );
     (
         StatusCode::OK,
-        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+            (header::PRAGMA, "no-cache"),
+        ],
         html,
     )
 }
@@ -287,7 +295,11 @@ async fn serve_shared_css(State(state): State<Arc<ServerState>>) -> impl IntoRes
     match tokio::fs::read_to_string(state.web_dir.join("shared.css")).await {
         Ok(css) => (
             StatusCode::OK,
-            [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+            [
+                (header::CONTENT_TYPE, "text/css; charset=utf-8"),
+                (header::CACHE_CONTROL, "no-store"),
+                (header::PRAGMA, "no-cache"),
+            ],
             css,
         )
             .into_response(),
@@ -332,8 +344,14 @@ async fn handle_ws(socket: WebSocket, state: Arc<ServerState>) {
         let Message::Text(txt) = msg else {
             continue;
         };
-        let Ok(parsed) = serde_json::from_str::<WsIncoming>(&txt) else {
-            continue;
+        let parsed = match serde_json::from_str::<WsIncoming>(&txt) {
+            Ok(p) => p,
+            Err(e) => {
+                if std::env::var_os("WP_DIAG").is_some() {
+                    eprintln!("[tracker] ignored ws message: {e}");
+                }
+                continue;
+            }
         };
         match parsed {
             WsIncoming::Hello { role } => {
@@ -344,7 +362,13 @@ async fn handle_ws(socket: WebSocket, state: Arc<ServerState>) {
                 }
             }
             WsIncoming::Pose { x, y, z, source } => {
-                let _ = state.tx.send(TrackerEvent::Pose { x, y, z, source });
+                // NaN/Infinity would poison the eye smoothing; serde also maps
+                // JSON null to a parse error, so drop anything non-finite.
+                if x.is_finite() && y.is_finite() && z.is_finite() {
+                    let _ = state.tx.send(TrackerEvent::Pose { x, y, z, source });
+                } else if std::env::var_os("WP_DIAG").is_some() {
+                    eprintln!("[tracker] dropped non-finite pose ({x}, {y}, {z})");
+                }
             }
             WsIncoming::Command { command } => {
                 let _ = state.tx.send(TrackerEvent::Command(command));

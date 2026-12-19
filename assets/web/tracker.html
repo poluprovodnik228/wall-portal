@@ -319,6 +319,7 @@
     <section class="card">
       <div class="coords" id="pose-readout">X 0.00  Y 0.00  Z 2.00</div>
       <div class="hint" id="z-live">Z: — м · меток 0/4</div>
+      <div class="hint" id="cam-diag"></div>
       <div class="cam-box" id="cam-box">
         <canvas id="cam-preview"></canvas>
         <div class="cam-badge" id="marker-badge">Меток: 0/4</div>
@@ -474,6 +475,7 @@
     const rngCalDist = document.getElementById('rng-cal-dist');
     const calDistVal = document.getElementById('cal-dist-val');
     const zLive = document.getElementById('z-live');
+    const camDiag = document.getElementById('cam-diag');
     const touchpad = document.getElementById('touchpad');
     const touchDot = document.getElementById('touch-dot');
 
@@ -574,6 +576,9 @@
     function sendPose(x, y, z, source) {
       const now = performance.now();
       if (now - lastSentMs < 15) return;
+      // NaN/Infinity serialize to null in JSON and the server silently drops
+      // the message, so never send them.
+      if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) return;
       lastSentMs = now;
 
       const text = `X ${x.toFixed(2)}  Y ${y.toFixed(2)}  Z ${z.toFixed(2)}`;
@@ -844,10 +849,14 @@
 
     let camStream = null;
     let camRaf = 0;
+    let camUseVfc = false;
+    let camWakeLock = null;
     const CAM_DIAG = new URLSearchParams(location.search).has('diag');
     let camDiagCount = 0;
     let camSmoothed = { x: 0, y: 0, z: 2.0 };
+    let camVel = { x: 0, y: 0, z: 0 };
     let lastMarkers = null; // latest unique marker set, reused for FOV calibration
+    let lastMarkersW = 640;
     let lastMarkersH = 270;
     // Eyes sit roughly this far behind the phone camera along its optical axis.
     const EYE_BEHIND_PHONE_M = 0.30;
@@ -855,7 +864,12 @@
     let camFilt = null;
     let camPending = null;
     let camPendingCount = 0;
+    let camJumpFrames = 0;
     let camLastMs = 0;
+    let camLastGoodMs = 0;
+    let camSentCount = 0;
+    let camSentPerSec = 0;
+    let camSentClock = 0;
 
     function oneEuroAxis(st, x, dt, minCutoff, beta) {
       const alpha = (cutoff) => {
@@ -875,13 +889,17 @@
       camFilt = null;
       camPending = null;
       camPendingCount = 0;
+      camJumpFrames = 0;
+      camVel = { x: 0, y: 0, z: 0 };
       camLastMs = 0;
+      camLastGoodMs = 0;
     }
 
     // Reusable typed buffers for the marker detector. 640px keeps marker cells
     // readable with camera blur up to ~4 m instead of ~2.5 m at 360px.
-    const DET_W = 640;
+    const DET_MAX_SIDE = 640;
     let detH = 270;
+    let detBufW = 0;
     const offCanvas = document.createElement('canvas');
     const offCtx = offCanvas.getContext('2d', { willReadFrequently: true });
     let grayBuf = null;
@@ -893,8 +911,9 @@
     let detRetryAlt = 0;
 
     function ensureBuffers(w, h) {
-      if (grayBuf && detH === h) return;
+      if (grayBuf && detH === h && detBufW === w) return;
       detH = h;
+      detBufW = w;
       offCanvas.width = w;
       offCanvas.height = h;
       grayBuf = new Uint8Array(w * h);
@@ -1011,17 +1030,29 @@
             if (py < minY) minY = py;
             if (py > maxY) maxY = py;
 
-            let isEdge = false;
-            const nb = [p - 1, p + 1, p - w, p + w];
-            for (let k = 0; k < 4; k++) {
-              const np = nb[k];
-              if (np < 0 || np >= w * h) { isEdge = true; continue; }
-              if (binBuf[np] === 0) {
-                isEdge = true;
-              } else if (!visBuf[np]) {
-                visBuf[np] = 1;
-                queueBuf[tail++] = np;
-              }
+            let isEdge = px === 0 || px === w - 1 || py === 0 || py === h - 1;
+            // Explicit bounds per neighbour: p-1 at x=0 used to wrap onto the
+            // end of the previous row (and p+1 onto the next), merging
+            // unrelated components along the frame border.
+            if (px > 0) {
+              const np = p - 1;
+              if (binBuf[np] === 0) isEdge = true;
+              else if (!visBuf[np]) { visBuf[np] = 1; queueBuf[tail++] = np; }
+            }
+            if (px < w - 1) {
+              const np = p + 1;
+              if (binBuf[np] === 0) isEdge = true;
+              else if (!visBuf[np]) { visBuf[np] = 1; queueBuf[tail++] = np; }
+            }
+            if (py > 0) {
+              const np = p - w;
+              if (binBuf[np] === 0) isEdge = true;
+              else if (!visBuf[np]) { visBuf[np] = 1; queueBuf[tail++] = np; }
+            }
+            if (py < h - 1) {
+              const np = p + w;
+              if (binBuf[np] === 0) isEdge = true;
+              else if (!visBuf[np]) { visBuf[np] = 1; queueBuf[tail++] = np; }
             }
             if (isEdge) borderPts.push([px, py]);
           }
@@ -1235,10 +1266,11 @@
         errSum += Math.hypot(pu - ou, pv - ov);
       }
       const meanErr = errSum / srcPts.length;
-      // Real projector/camera footage routinely reprojcts at 3-6px (model aspect
-      // mismatch, detector noise); rejecting >3.5px killed tracking entirely.
-      // Reject only gross failures here; the caller smooths harder on high err.
-      if (meanErr > 8.0) return null;
+      // Real footage reprojects at 3-8 px (aspect mismatch, detector noise,
+      // lens distortion). Only reject gross failures; the camera loop smooths
+      // harder on high error instead of silently dropping the frame.
+      const maxErr = markers.length >= 3 ? 25.0 : 18.0;
+      if (!Number.isFinite(meanErr) || meanErr > maxErr) return null;
 
       // Camera (phone) 3D position in wall coordinates: C = -R^T * t.
       const cam = {
@@ -1256,11 +1288,14 @@
         y: cam.y - fwd[1] * EYE_BEHIND_PHONE_M,
         z: cam.z - fwd[2] * EYE_BEHIND_PHONE_M,
       };
+      const z = Math.max(0.35, Math.min(8.0, eye.z));
+      if (!Number.isFinite(eye.x) || !Number.isFinite(eye.y) || !Number.isFinite(z)) return null;
       return {
         x: eye.x,
         y: eye.y,
-        z: Math.max(0.35, Math.min(8.0, eye.z)),
+        z,
         err: meanErr,
+        nMarkers: markers.length,
         cam,
         axis: fwd,
       };
@@ -1268,13 +1303,21 @@
 
     function stopCameraTracker() {
       resetCamFilter();
-      if (camRaf) { cancelAnimationFrame(camRaf); camRaf = 0; }
+      if (camRaf) {
+        if (camUseVfc) camVideo.cancelVideoFrameCallback?.(camRaf);
+        else cancelAnimationFrame(camRaf);
+        camRaf = 0;
+      }
       if (camStream) {
         camStream.getTracks().forEach((t) => t.stop());
         camStream = null;
       }
+      const rel = camWakeLock?.release?.();
+      if (rel && rel.catch) rel.catch(() => {});
+      camWakeLock = null;
       camBox.classList.remove('active');
       btnCam.textContent = 'Камера по меткам';
+      camDiag.textContent = '';
     }
 
     // Marker mode is absolute (relative to the marker layout centre), so there
@@ -1299,7 +1342,7 @@
       // Z grows with focal length, so a coarse scan is enough and runs only on
       // an explicit tap (never per frame).
       for (let f = 45; f <= 85.001; f += 0.25) {
-        const p = solvePoseFromMarkers(lastMarkers, DET_W, lastMarkersH, f);
+        const p = solvePoseFromMarkers(lastMarkers, lastMarkersW, lastMarkersH, f);
         if (!p) continue;
         const e = Math.abs(p.z - calDist);
         if (e < bestErr) { bestErr = e; bestFov = f; bestZ = p.z; }
@@ -1328,116 +1371,193 @@
       }
       try {
         camStream = await navigator.mediaDevices.getUserMedia({
-          video: { facingMode: { ideal: 'environment' }, width: { ideal: 640 }, height: { ideal: 480 } },
+          video: {
+            facingMode: { ideal: 'environment' },
+            width: { ideal: 1280 },
+            height: { ideal: 720 },
+            frameRate: { ideal: 30 },
+          },
           audio: false,
         });
         camVideo.srcObject = camStream;
         await camVideo.play();
         camBox.classList.add('active');
         btnCam.textContent = 'Остановить камеру';
-        camStatus.textContent = 'Наведите камеру на 4 угловые метки на стене';
+        camStatus.textContent = 'Наведите камеру на метки на стене';
+        // Without a wake lock the phone screen sleeps, rAF stops, the WS stays
+        // connected ("Телефон (1)") and no more poses arrive.
+        try { camWakeLock = await navigator.wakeLock?.request('screen'); } catch {}
 
+        camUseVfc = typeof camVideo.requestVideoFrameCallback === 'function';
         const pCtx = camPreview.getContext('2d');
+        const schedule = () => {
+          if (!camStream) return;
+          camRaf = camUseVfc ? camVideo.requestVideoFrameCallback(step) : requestAnimationFrame(step);
+        };
         const step = () => {
           if (!camStream) return;
-          camRaf = requestAnimationFrame(step);
-          const vw = camVideo.videoWidth || 640;
-          const vh = camVideo.videoHeight || 480;
-          const dh = Math.max(120, Math.round(DET_W * (vh / vw)));
-          if (camPreview.width !== DET_W || camPreview.height !== dh) {
-            camPreview.width = DET_W;
-            camPreview.height = dh;
-          }
-          pCtx.drawImage(camVideo, 0, 0, DET_W, dh);
-          const frame = pCtx.getImageData(0, 0, DET_W, dh);
-          const markers = detectMarkers(frame.data, DET_W, dh);
-          // Deduplicate by id (a false extra detection must not bend the pose).
-          const byId = new Map();
-          for (const m of markers) {
-            if (!byId.has(m.id)) byId.set(m.id, m);
-          }
-          const uniqMarkers = [...byId.values()];
-
-          markerBadge.textContent = `Меток: ${uniqMarkers.length}/4`;
-          for (const m of markers) {
-            pCtx.strokeStyle = '#4cc38a';
-            pCtx.lineWidth = 2;
-            pCtx.beginPath();
-            pCtx.moveTo(m.corners[0][0], m.corners[0][1]);
-            for (let k = 1; k < 4; k++) pCtx.lineTo(m.corners[k][0], m.corners[k][1]);
-            pCtx.closePath();
-            pCtx.stroke();
-            pCtx.fillStyle = '#e5a040';
-            pCtx.font = 'bold 12px monospace';
-            pCtx.fillText(`#${m.id}`, m.corners[0][0] + 4, m.corners[0][1] + 14);
-          }
-
-          // 1-2 markers give a very noisy pose (especially Z); hold the last one.
-          const pose = uniqMarkers.length >= 3 ? solvePoseFromMarkers(uniqMarkers, DET_W, dh) : null;
-          lastMarkers = uniqMarkers.length >= 3 ? uniqMarkers : null;
-          lastMarkersH = dh;
-          zLive.textContent = `Z: ${pose ? pose.z.toFixed(2) + ' м' : '—'} · меток ${uniqMarkers.length}/4` +
-            (pose && pose.err !== undefined ? ` · ${pose.err.toFixed(1)} px` : '');
-          if (pose) {
-            // Absolute coordinates relative to the marker layout centre: no
-            // origin offset here, the window perspective must stay anchored.
-            const raw = { x: pose.x, y: pose.y, z: pose.z };
-            const nowMs = performance.now();
-            const dt = camLastMs ? Math.min(0.1, Math.max(1 / 240, (nowMs - camLastMs) / 1000)) : 1 / 60;
-            camLastMs = nowMs;
-
-            if (!camFilt) {
-              camFilt = {
-                x: { v: raw.x, d: 0 },
-                y: { v: raw.y, d: 0 },
-                z: { v: raw.z, d: 0 },
-              };
-              camSmoothed = { ...raw };
+          schedule();
+          try {
+            const vw = camVideo.videoWidth || 640;
+            const vh = camVideo.videoHeight || 480;
+            // Keep the long side at DET_MAX_SIDE in any orientation: the old
+            // `dh = 640*vh/vw` made portrait frames 640x853 (1.8x the pixels).
+            let detW, detH;
+            if (vw >= vh) {
+              detW = DET_MAX_SIDE;
+              detH = Math.max(120, Math.round(DET_MAX_SIDE * vh / vw));
             } else {
-              const distPrev = Math.hypot(raw.x - camSmoothed.x, raw.y - camSmoothed.y, raw.z - camSmoothed.z);
-              if (distPrev > 0.35) {
-                // Possible jump/outlier: accept only if 3 consecutive poses agree
-                // within 0.15 m; until then hold the previous smoothed pose.
-                if (camPending && Math.hypot(raw.x - camPending.x, raw.y - camPending.y, raw.z - camPending.z) < 0.15) {
-                  camPendingCount++;
+              detH = DET_MAX_SIDE;
+              detW = Math.max(120, Math.round(DET_MAX_SIDE * vw / vh));
+            }
+            if (camPreview.width !== detW || camPreview.height !== detH) {
+              camPreview.width = detW;
+              camPreview.height = detH;
+            }
+            pCtx.drawImage(camVideo, 0, 0, detW, detH);
+            const frame = pCtx.getImageData(0, 0, detW, detH);
+            const tDetect = performance.now();
+            // detectMarkers already returns at most one entry per marker id.
+            const uniqMarkers = detectMarkers(frame.data, detW, detH);
+            const detectMs = performance.now() - tDetect;
+
+            markerBadge.textContent = `Меток: ${uniqMarkers.length}/4`;
+            for (const m of uniqMarkers) {
+              pCtx.strokeStyle = '#4cc38a';
+              pCtx.lineWidth = 2;
+              pCtx.beginPath();
+              pCtx.moveTo(m.corners[0][0], m.corners[0][1]);
+              for (let k = 1; k < 4; k++) pCtx.lineTo(m.corners[k][0], m.corners[k][1]);
+              pCtx.closePath();
+              pCtx.stroke();
+              pCtx.fillStyle = '#e5a040';
+              pCtx.font = 'bold 12px monospace';
+              pCtx.fillText(`#${m.id}`, m.corners[0][0] + 4, m.corners[0][1] + 14);
+            }
+
+            // Two markers are enough for a usable planar pose (the homography LS
+            // needs >= 4 points); three are kept for FOV calibration.
+            const pose = uniqMarkers.length >= 2 ? solvePoseFromMarkers(uniqMarkers, detW, detH, fovDeg) : null;
+            lastMarkers = uniqMarkers.length >= 3 ? uniqMarkers : null;
+            lastMarkersW = detW;
+            lastMarkersH = detH;
+
+            const reason = uniqMarkers.length < 2
+              ? 'мало меток'
+              : !pose
+                ? 'поза отклонена'
+                : '';
+            zLive.textContent = `Z: ${pose ? pose.z.toFixed(2) + ' м' : '—'} · меток ${uniqMarkers.length}/4` +
+              (pose && pose.err !== undefined ? ` · ${pose.err.toFixed(1)} px` : reason ? ` · ${reason}` : '');
+            const nowMs = performance.now();
+            if (pose) {
+              // Absolute coordinates relative to the marker layout centre: no
+              // origin offset here, the window perspective must stay anchored.
+              const raw = { x: pose.x, y: pose.y, z: pose.z };
+              const dt = camLastMs ? Math.min(0.1, Math.max(1 / 240, (nowMs - camLastMs) / 1000)) : 1 / 60;
+              camLastMs = nowMs;
+
+              if (!camFilt) {
+                camFilt = {
+                  x: { v: raw.x, d: 0 },
+                  y: { v: raw.y, d: 0 },
+                  z: { v: raw.z, d: 0 },
+                };
+                camSmoothed = { ...raw };
+                camVel = { x: 0, y: 0, z: 0 };
+              } else {
+                // Compare with a velocity-predicted pose and a dt-scaled gate: the
+                // old fixed 0.35 m threshold held still during normal movement.
+                const pred = {
+                  x: camSmoothed.x + camVel.x * dt,
+                  y: camSmoothed.y + camVel.y * dt,
+                  z: camSmoothed.z + camVel.z * dt,
+                };
+                const gate = Math.max(0.22, 2.2 * dt);
+                const jump = Math.hypot(raw.x - pred.x, raw.y - pred.y, raw.z - pred.z);
+                if (jump > gate) {
+                  camJumpFrames++;
+                  if (camPending && Math.hypot(raw.x - camPending.x, raw.y - camPending.y, raw.z - camPending.z) < 0.15) {
+                    camPendingCount++;
+                  } else {
+                    camPending = { ...raw };
+                    camPendingCount = 1;
+                  }
+                  // Accept after 3 agreeing frames, but never hold forever: a
+                  // real teleport must get through after ~6 frames.
+                  if (camPendingCount >= 3 || camJumpFrames > 6) {
+                    camFilt = {
+                      x: { v: raw.x, d: 0 },
+                      y: { v: raw.y, d: 0 },
+                      z: { v: raw.z, d: 0 },
+                    };
+                    camSmoothed = { ...raw };
+                    camVel = { x: 0, y: 0, z: 0 };
+                    camPending = null;
+                    camPendingCount = 0;
+                    camJumpFrames = 0;
+                  }
                 } else {
-                  camPending = { ...raw };
-                  camPendingCount = 1;
-                }
-                if (camPendingCount >= 3) {
-                  camFilt.x = { v: raw.x, d: 0 };
-                  camFilt.y = { v: raw.y, d: 0 };
-                  camFilt.z = { v: raw.z, d: 0 };
-                  camSmoothed = { ...raw };
                   camPending = null;
                   camPendingCount = 0;
+                  camJumpFrames = 0;
+                  const prev = { ...camSmoothed };
+                  // One Euro: X/Y responsive, Z smoothed harder (marker noise hits Z most).
+                  // High reprojection error -> trust the pose less, smooth more.
+                  const trust = pose.err !== undefined && pose.err > 3.5 ? 0.6 : 1.0;
+                  camSmoothed.x = oneEuroAxis(camFilt.x, raw.x, dt, 1.5 * trust, 0.1);
+                  camSmoothed.y = oneEuroAxis(camFilt.y, raw.y, dt, 1.5 * trust, 0.1);
+                  camSmoothed.z = oneEuroAxis(camFilt.z, raw.z, dt, 1.0 * trust, 0.06);
+                  const vk = 1 - Math.exp(-12 * dt);
+                  camVel = {
+                    x: camVel.x + ((camSmoothed.x - prev.x) / dt - camVel.x) * vk,
+                    y: camVel.y + ((camSmoothed.y - prev.y) / dt - camVel.y) * vk,
+                    z: camVel.z + ((camSmoothed.z - prev.z) / dt - camVel.z) * vk,
+                  };
                 }
-              } else {
-                camPending = null;
-                camPendingCount = 0;
-                // One Euro: X/Y responsive, Z smoothed harder (marker noise hits Z most).
-                // High reprojection error -> trust the pose less, smooth more.
-                const trust = pose.err !== undefined && pose.err > 3.5 ? 0.6 : 1.0;
-                camSmoothed.x = oneEuroAxis(camFilt.x, raw.x, dt, 1.5 * trust, 0.1);
-                camSmoothed.y = oneEuroAxis(camFilt.y, raw.y, dt, 1.5 * trust, 0.1);
-                camSmoothed.z = oneEuroAxis(camFilt.z, raw.z, dt, 1.0 * trust, 0.06);
               }
+              camLastGoodMs = nowMs;
+              camSentCount++;
+              sendPose(camSmoothed.x, camSmoothed.y, camSmoothed.z, 'markers');
+              if (CAM_DIAG && ++camDiagCount % 30 === 0) {
+                console.log(
+                  '[diag] markers=' + uniqMarkers.length +
+                  ' errPx=' + (pose.err !== undefined ? pose.err.toFixed(2) : '?') +
+                  ' raw=' + raw.x.toFixed(3) + ',' + raw.y.toFixed(3) + ',' + raw.z.toFixed(3) +
+                  ' filt=' + camSmoothed.x.toFixed(3) + ',' + camSmoothed.y.toFixed(3) + ',' + camSmoothed.z.toFixed(3)
+                );
+              }
+            } else if (camFilt && nowMs - camLastGoodMs < 500) {
+              // Short gaps: keep the last pose instead of freezing the
+              // projection; after 0.5 s stop sending stale data.
+              sendPose(camSmoothed.x, camSmoothed.y, camSmoothed.z, 'markers');
             }
-            sendPose(camSmoothed.x, camSmoothed.y, camSmoothed.z, 'markers');
-            if (CAM_DIAG && ++camDiagCount % 30 === 0) {
-              console.log(
-                '[diag] markers=' + uniqMarkers.length +
-                ' errPx=' + (pose.err !== undefined ? pose.err.toFixed(2) : '?') +
-                ' raw=' + raw.x.toFixed(3) + ',' + raw.y.toFixed(3) + ',' + raw.z.toFixed(3) +
-                ' filt=' + camSmoothed.x.toFixed(3) + ',' + camSmoothed.y.toFixed(3) + ',' + camSmoothed.z.toFixed(3)
-              );
+
+            if (nowMs - camSentClock > 1000) {
+              camSentPerSec = camSentCount;
+              camSentCount = 0;
+              camSentClock = nowMs;
             }
+            camDiag.textContent =
+              `cam ${vw}×${vh}→${detW}×${detH} · детект ${detectMs.toFixed(0)} мс` +
+              ` · поз ${camSentPerSec}/с · wake ${camWakeLock ? 'вкл' : 'выкл'}` +
+              (reason ? ` · ${reason}` : '');
+          } catch (err) {
+            camStatus.textContent = 'Ошибка трекинга: ' + (err && err.message ? err.message : err);
           }
         };
-        camRaf = requestAnimationFrame(step);
+        schedule();
       } catch (err) {
         camStatus.textContent = 'Нет доступа к камере: ' + err.message;
         stopCameraTracker();
+      }
+    });
+
+    // The browser releases the wake lock whenever the page is hidden.
+    document.addEventListener('visibilitychange', async () => {
+      if (document.visibilityState === 'visible' && camStream) {
+        try { camWakeLock = await navigator.wakeLock?.request('screen'); } catch {}
+        camVideo.play().catch(() => {});
       }
     });
 
