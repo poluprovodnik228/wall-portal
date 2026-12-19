@@ -129,6 +129,8 @@ struct SavedLayout {
     #[serde(default)]
     village_scale: Option<f32>,
     #[serde(default)]
+    fov_scale: Option<f32>,
+    #[serde(default)]
     auto_day_cycle: Option<bool>,
     #[serde(default)]
     day_cycle_phase: Option<f32>,
@@ -288,6 +290,7 @@ impl WallPortalApp {
         let mut village_yaw_deg = 0.0_f32;
         let mut village_pitch_deg = -12.0_f32;
         let mut village_scale = 0.25_f32;
+        let mut fov_scale = 1.0_f32;
         let mut tracker_gain = 1.0_f32;
         let mut smoothing = 0.28;
         let mut bookmarks = default_bookmarks;
@@ -390,6 +393,9 @@ impl WallPortalApp {
                 if let Some(v) = saved.village_scale {
                     village_scale = v.clamp(0.05, 1.0);
                 }
+                if let Some(v) = saved.fov_scale {
+                    fov_scale = v.clamp(0.3, 3.0);
+                }
                 if let Some(v) = saved.auto_day_cycle {
                     auto_day_cycle = v;
                 }
@@ -477,6 +483,7 @@ impl WallPortalApp {
                 village_yaw_deg,
                 village_pitch_deg,
                 village_scale,
+                fov_scale,
                 fly_offset: Vec3::ZERO,
                 view_yaw_deg: 0.0,
                 view_pitch_deg: 0.0,
@@ -552,6 +559,7 @@ impl WallPortalApp {
             village_yaw_deg: Some(self.render_state.village_yaw_deg),
             village_pitch_deg: Some(self.render_state.village_pitch_deg),
             village_scale: Some(self.render_state.village_scale),
+            fov_scale: Some(self.render_state.fov_scale),
             auto_day_cycle: Some(self.auto_day_cycle),
             day_cycle_phase: Some(self.day_cycle_phase),
         };
@@ -1067,6 +1075,43 @@ impl WallPortalApp {
         let full_output = egui_ctx.run(raw_input, |ctx| {
             // 1. Background Stage Frames & MadMapper Handles
             if self.show_laptop_preview {
+                // FOV dial inside the frame: scales the world frustum only, the
+                // window frame keeps the physical projection.
+                egui::Area::new(egui::Id::new("fov_overlay"))
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(Pos2::new(
+                        preview_rect.center().x - 92.0,
+                        preview_rect.max.y - 34.0,
+                    ))
+                    .show(ctx, |ui| {
+                        egui::Frame::none()
+                            .fill(Color32::from_rgba_unmultiplied(15, 15, 16, 190))
+                            .rounding(egui::Rounding::same(6.0))
+                            .inner_margin(egui::Margin::symmetric(8.0, 3.0))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new("FOV")
+                                            .size(10.5)
+                                            .color(Color32::from_rgb(229, 160, 64)),
+                                    );
+                                    if ui
+                                        .add_sized(
+                                            [150.0, 16.0],
+                                            egui::Slider::new(
+                                                &mut self.render_state.fov_scale,
+                                                0.5..=2.0,
+                                            )
+                                            .show_value(true)
+                                            .fixed_decimals(2),
+                                        )
+                                        .changed()
+                                    {
+                                        layout_changed = true;
+                                    }
+                                });
+                            });
+                    });
                 let painter = ctx.layer_painter(egui::LayerId::background());
 
                 if let Some(in_rect) = input_stage_rect {

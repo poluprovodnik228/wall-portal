@@ -180,6 +180,9 @@ pub struct RenderState {
     pub village_yaw_deg: f32,
     pub village_pitch_deg: f32,
     pub village_scale: f32,
+    /// World FOV zoom: >1 widens the view through the window, <1 zooms in.
+    /// The window frame keeps the physical projection.
+    pub fov_scale: f32,
     pub fly_offset: Vec3,
     pub view_yaw_deg: f32,
     pub view_pitch_deg: f32,
@@ -1518,6 +1521,21 @@ impl PortalRenderer {
         }
 
         let vp = off_axis_view_proj(state.eye, state.portal_w, state.portal_h, 0.05, 600.0);
+        // FOV zoom: the world is projected through a wider/narrower frustum
+        // while the window frame keeps the physical projection, so the view
+        // through the window changes but the frame stays put on the wall.
+        let fov_scale = state.fov_scale.clamp(0.3, 3.0);
+        let vp_world = if (fov_scale - 1.0).abs() < 1e-4 {
+            vp
+        } else {
+            off_axis_view_proj(
+                state.eye,
+                state.portal_w * fov_scale,
+                state.portal_h * fov_scale,
+                0.05,
+                600.0,
+            )
+        };
         let atmo = compute_atmosphere(if state.world == WorldKind::BlueMap {
             state.sun_strength
         } else {
@@ -1549,13 +1567,13 @@ impl PortalRenderer {
             }
         };
 
-        let world_mvp = vp * model;
+        let world_mvp = vp_world * model;
         let frustum = Frustum::from_view_proj(world_mvp);
         let (v_light, v_up) = village_light_uniforms(state.village_yaw_deg, state.village_pitch_deg);
         let (bm_sun_col, bm_sky_col, bm_night, bm_sun_tint) =
             bluemap_lighting_uniforms(state.sun_strength);
         let su = SceneUniforms {
-            view_proj: vp.to_cols_array_2d(),
+            view_proj: vp_world.to_cols_array_2d(),
             model: model.to_cols_array_2d(),
             eye_pos: [state.eye.x, state.eye.y, state.eye.z, state.time_sec],
             sun_dir: [atmo.sun_dir.x, atmo.sun_dir.y, atmo.sun_dir.z, state.sun_strength],
@@ -1601,6 +1619,8 @@ impl PortalRenderer {
         self.queue.write_buffer(&self.scene_uniform_buf, 0, bytemuck::bytes_of(&su));
 
         let mut frame_su = su;
+        // The window itself is always projected with the physical frustum.
+        frame_su.view_proj = vp.to_cols_array_2d();
         frame_su.model = Mat4::IDENTITY.to_cols_array_2d();
         // The wall/trim/glass are the window itself, not the world: do not clip
         // them at the wall plane.
@@ -1897,7 +1917,8 @@ impl PortalRenderer {
     /// returns the nearest triangle hit point in model coordinates.
     pub fn pick_village(&self, state: &RenderState, ndc_x: f32, ndc_y: f32) -> Option<Vec3> {
         let gpu = self.village_gpu.as_ref()?;
-        let vp = off_axis_view_proj(state.eye, state.portal_w, state.portal_h, 0.05, 600.0);
+        let k = state.fov_scale.clamp(0.3, 3.0);
+        let vp = off_axis_view_proj(state.eye, state.portal_w * k, state.portal_h * k, 0.05, 600.0);
         let model = village_model_matrix(state);
         let inv = (vp * model).inverse();
         let mut p0 = inv * Vec4::new(ndc_x, ndc_y, 0.0, 1.0);
