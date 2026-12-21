@@ -3,3 +3,12 @@
 crash.log
 runtime.log
 .DS_Store
+
+# Native Android face tracker build artifacts and downloaded model
+/android/.gradle/
+/android/.idea/
+/android/build/
+/android/app/build/
+/android/local.properties
+/android/app/src/main/assets/face_landmarker.task
+*.apk

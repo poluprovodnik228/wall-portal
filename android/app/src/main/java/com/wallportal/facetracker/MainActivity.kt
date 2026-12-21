@@ -1,0 +1,480 @@
+package com.wallportal.facetracker
+
+import android.Manifest
+import android.app.Activity
+import android.content.Context
+import android.content.SharedPreferences
+import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.Color
+import android.graphics.Typeface
+import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
+import android.text.InputType
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.WindowManager
+import android.widget.Button
+import android.widget.CheckBox
+import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.TextView
+import android.widget.Toast
+import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.math.roundToInt
+
+class MainActivity : Activity() {
+    private lateinit var prefs: SharedPreferences
+    private lateinit var statusView: TextView
+    private lateinit var startButton: Button
+    private lateinit var cameraButton: Button
+
+    private lateinit var camXField: EditText
+    private lateinit var camYField: EditText
+    private lateinit var camZField: EditText
+    private lateinit var offsetXField: EditText
+    private lateinit var offsetYField: EditText
+    private lateinit var offsetZField: EditText
+    private lateinit var scaleField: EditText
+    private lateinit var invertXBox: CheckBox
+    private lateinit var invertYBox: CheckBox
+    private lateinit var invertZBox: CheckBox
+
+    private val tcp = PoseTcpClient()
+    private var camera: CameraController? = null
+    private var faceTracker: FaceTracker? = null
+    private val trackerRunning = AtomicBoolean(false)
+    private val sequence = AtomicInteger(0)
+
+    @Volatile private var calibration = CalibrationConfig()
+    @Volatile private var calibrated = false
+    @Volatile private var latestPose = Vec3(0f, 0f, 2f)
+    @Volatile private var uiFaceFound = false
+    @Volatile private var uiInferenceMs = 0f
+    @Volatile private var uiInferenceFps = 0f
+    @Volatile private var uiCaptureToSendMs = -1f
+    @Volatile private var uiLastX = 0f
+    @Volatile private var uiLastY = 0f
+    @Volatile private var uiLastZ = 2f
+    @Volatile private var uiLastSequence = 0
+    @Volatile private var latestCameraStatus = "камера не запущена"
+    @Volatile private var latestError: String? = null
+
+    private val uiHandler = Handler(Looper.getMainLooper())
+    private val uiTick = object : Runnable {
+        override fun run() {
+            updateStatus()
+            uiHandler.postDelayed(this, 250L)
+        }
+    }
+
+    private val faceCallback = object : FaceTracker.Callback {
+        override fun onObservation(observation: FaceObservation) {
+            if (!trackerRunning.get()) return
+            val cfg = calibration
+            val isCalibrated = calibrated
+            val found = observation.faceFound && observation.matrix != null
+            val pose = if (found) {
+                try {
+                    CoordinateCalibration.toWall(observation.matrix!!, cfg)
+                } catch (_: Throwable) {
+                    null
+                }
+            } else {
+                null
+            }
+            val validPose = pose?.takeIf {
+                it.x.isFinite() && it.y.isFinite() && it.z.isFinite() &&
+                    it.x in -5f..5f && it.y in -5f..5f && it.z in 0.35f..10f
+            }
+            val geometryValid = validPose != null
+            if (validPose != null) {
+                latestPose = validPose
+            }
+            val outPose = validPose ?: latestPose
+            val flags = (if (geometryValid) PosePacket.FLAG_FACE_VALID else 0) or
+                (if (isCalibrated) PosePacket.FLAG_CALIBRATED else 0)
+            val nowUs = SystemClock.elapsedRealtimeNanos() / 1000L
+            val seq = sequence.incrementAndGet()
+            val packet = PosePacket(
+                sequence = seq,
+                captureTsUs = observation.captureTimestampUs,
+                sendTsUs = nowUs,
+                flags = flags,
+                x = outPose.x,
+                y = outPose.y,
+                z = outPose.z,
+                yaw = 0f,
+                pitch = 0f,
+                roll = 0f,
+                inferenceUs = (observation.inferenceMs * 1000f).roundToInt().coerceAtLeast(0),
+                cameraFpsX10 = (observation.cameraFps * 10f).roundToInt().coerceIn(0, 65535),
+                inferenceFpsX10 = (observation.inferenceFps * 10f).roundToInt().coerceIn(0, 65535),
+            )
+            tcp.sendLatest(packet)
+
+            uiFaceFound = geometryValid
+            uiInferenceMs = observation.inferenceMs
+            uiInferenceFps = observation.inferenceFps
+            uiCaptureToSendMs = if (observation.captureTimestampUs in 1..nowUs) {
+                (nowUs - observation.captureTimestampUs) / 1000f
+            } else {
+                -1f
+            }
+            uiLastX = outPose.x
+            uiLastY = outPose.y
+            uiLastZ = outPose.z
+            uiLastSequence = seq
+        }
+
+        override fun onError(message: String) {
+            latestError = message
+            runOnUiThread { updateStatus() }
+        }
+    }
+
+    private val cameraListener = object : CameraController.Listener {
+        override fun onCameraFrame(bitmap: Bitmap, timestampUs: Long, cameraFps: Float) {
+            val ft = faceTracker
+            val accepted = trackerRunning.get() && ft != null && ft.submit(bitmap, timestampUs, cameraFps)
+            if (!accepted && !bitmap.isRecycled) {
+                bitmap.recycle()
+            }
+        }
+
+        override fun onCameraStatus(text: String) {
+            latestCameraStatus = text
+            runOnUiThread { updateStatus() }
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        window.statusBarColor = Color.BLACK
+        prefs = getSharedPreferences("calibration", Context.MODE_PRIVATE)
+        loadCalibration()
+        buildUi()
+        camera = CameraController(this, cameraListener)
+        uiHandler.post(uiTick)
+    }
+
+    private fun buildUi() {
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(28, 28, 28, 28)
+            setBackgroundColor(Color.BLACK)
+        }
+
+        root.addView(TextView(this).apply {
+            text = "Wall Portal · Face Tracker"
+            textSize = 18f
+            setTextColor(Color.rgb(210, 220, 210))
+            typeface = Typeface.DEFAULT_BOLD
+        })
+        root.addView(TextView(this).apply {
+            text = "OnePlus 12 / Camera2 + MediaPipe Face Landmarker · USB ADB"
+            textSize = 10f
+            setTextColor(Color.rgb(120, 130, 120))
+            setPadding(0, 4, 0, 10)
+        })
+
+        val buttons = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        startButton = Button(this).apply {
+            text = "Старт"
+            setOnClickListener { if (trackerRunning.get()) stopAll() else startAll() }
+        }
+        cameraButton = Button(this).apply {
+            text = "Камера: основная"
+            setOnClickListener { toggleLens() }
+        }
+        buttons.addView(startButton, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        buttons.addView(cameraButton, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        root.addView(buttons)
+
+        root.addView(sectionLabel("Калибровка (метры, центр портала = 0,0,0; Z — к зрителю)"))
+        camXField = numberField()
+        camYField = numberField()
+        camZField = numberField()
+        root.addView(fieldRow("Камера X / Y / Z", listOf(camXField, camYField, camZField)))
+        offsetXField = numberField()
+        offsetYField = numberField()
+        offsetZField = numberField()
+        root.addView(fieldRow("Смещение X / Y / Z", listOf(offsetXField, offsetYField, offsetZField)))
+        scaleField = numberField()
+        root.addView(fieldRow("Масштаб", listOf(scaleField)))
+
+        val invertRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        invertXBox = CheckBox(this).apply { text = "Инверт X"; setTextColor(Color.rgb(170, 180, 170)) }
+        invertYBox = CheckBox(this).apply { text = "Инверт Y"; setTextColor(Color.rgb(170, 180, 170)) }
+        invertZBox = CheckBox(this).apply { text = "Инверт Z"; setTextColor(Color.rgb(170, 180, 170)) }
+        invertRow.addView(invertXBox)
+        invertRow.addView(invertYBox)
+        invertRow.addView(invertZBox)
+        root.addView(invertRow)
+
+        root.addView(Button(this).apply {
+            text = "Сохранить калибровку"
+            setOnClickListener { saveCalibrationFromFields() }
+        })
+
+        root.addView(TextView(this).apply {
+            text = "Подключение: adb reverse tcp:3445 tcp:3445 · затем «Лицо (USB)» в Wall Portal"
+            textSize = 10f
+            setTextColor(Color.rgb(130, 140, 130))
+            setPadding(0, 6, 0, 8)
+        })
+
+        statusView = TextView(this).apply {
+            typeface = Typeface.MONOSPACE
+            textSize = 11.5f
+            setTextColor(Color.rgb(170, 185, 170))
+            setLineSpacing(0f, 1.12f)
+            setTextIsSelectable(true)
+        }
+        root.addView(statusView)
+
+        fillFields()
+        setContentView(root)
+    }
+
+    private fun sectionLabel(text: String): TextView = TextView(this).apply {
+        this.text = text
+        textSize = 10.5f
+        setTextColor(Color.rgb(130, 140, 130))
+        setPadding(0, 10, 0, 4)
+    }
+
+    private fun numberField(): EditText = EditText(this).apply {
+        inputType = InputType.TYPE_CLASS_NUMBER or
+            InputType.TYPE_NUMBER_FLAG_DECIMAL or
+            InputType.TYPE_NUMBER_FLAG_SIGNED
+        textSize = 12f
+        setTextColor(Color.rgb(210, 220, 210))
+        setHintTextColor(Color.rgb(100, 110, 100))
+        setSingleLine(true)
+        setPadding(8, 6, 8, 6)
+    }
+
+    private fun fieldRow(label: String, fields: List<EditText>): LinearLayout {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 2, 0, 2)
+        }
+        row.addView(TextView(this).apply {
+            text = label
+            textSize = 10.5f
+            setTextColor(Color.rgb(150, 160, 150))
+        }, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.25f))
+        fields.forEach { field ->
+            row.addView(field, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginStart = 4
+            })
+        }
+        return row
+    }
+
+    private fun loadCalibration() {
+        calibration = CalibrationConfig(
+            cameraX = prefs.getFloat("cameraX", 0f),
+            cameraY = prefs.getFloat("cameraY", 0f),
+            cameraZ = prefs.getFloat("cameraZ", 2f),
+            offsetX = prefs.getFloat("offsetX", 0f),
+            offsetY = prefs.getFloat("offsetY", 0f),
+            offsetZ = prefs.getFloat("offsetZ", 0f),
+            scale = prefs.getFloat("scale", 0.01f),
+            invertX = prefs.getBoolean("invertX", false),
+            invertY = prefs.getBoolean("invertY", false),
+            invertZ = prefs.getBoolean("invertZ", false),
+        )
+        calibrated = prefs.getBoolean("calibrated", false)
+    }
+
+    private fun fillFields() {
+        val cfg = calibration
+        camXField.setText(formatNumber(cfg.cameraX))
+        camYField.setText(formatNumber(cfg.cameraY))
+        camZField.setText(formatNumber(cfg.cameraZ))
+        offsetXField.setText(formatNumber(cfg.offsetX))
+        offsetYField.setText(formatNumber(cfg.offsetY))
+        offsetZField.setText(formatNumber(cfg.offsetZ))
+        scaleField.setText(formatNumber(cfg.scale))
+        invertXBox.isChecked = cfg.invertX
+        invertYBox.isChecked = cfg.invertY
+        invertZBox.isChecked = cfg.invertZ
+    }
+
+    private fun formatNumber(v: Float): String = String.format(Locale.US, "%.4f", v).trimEnd('0').trimEnd('.')
+
+    private fun parseField(field: EditText, name: String): Float {
+        val raw = field.text.toString().trim().replace(',', '.')
+        val value = raw.toFloatOrNull()
+            ?: throw IllegalArgumentException("«$name»: введите число")
+        if (!value.isFinite()) throw IllegalArgumentException("«$name»: не число")
+        return value
+    }
+
+    private fun saveCalibrationFromFields() {
+        try {
+            val cfg = CalibrationConfig(
+                cameraX = parseField(camXField, "Камера X"),
+                cameraY = parseField(camYField, "Камера Y"),
+                cameraZ = parseField(camZField, "Камера Z"),
+                offsetX = parseField(offsetXField, "Смещение X"),
+                offsetY = parseField(offsetYField, "Смещение Y"),
+                offsetZ = parseField(offsetZField, "Смещение Z"),
+                scale = parseField(scaleField, "Масштаб"),
+                invertX = invertXBox.isChecked,
+                invertY = invertYBox.isChecked,
+                invertZ = invertZBox.isChecked,
+            )
+            require(cfg.cameraZ in 0f..10f) { "Камера Z должна быть от 0 до 10 м" }
+            require(cfg.cameraX in -10f..10f && cfg.cameraY in -10f..10f) { "Камера X/Y вне диапазона ±10 м" }
+            require(cfg.offsetX in -5f..5f && cfg.offsetY in -5f..5f && cfg.offsetZ in -5f..5f) {
+                "Смещения вне диапазона ±5 м"
+            }
+            require(cfg.scale in 0.001f..1f) { "Масштаб должен быть 0.001…1.0" }
+            require(CoordinateCalibration.isFinite(cfg)) { "Некорректные параметры калибровки" }
+            prefs.edit()
+                .putFloat("cameraX", cfg.cameraX)
+                .putFloat("cameraY", cfg.cameraY)
+                .putFloat("cameraZ", cfg.cameraZ)
+                .putFloat("offsetX", cfg.offsetX)
+                .putFloat("offsetY", cfg.offsetY)
+                .putFloat("offsetZ", cfg.offsetZ)
+                .putFloat("scale", cfg.scale)
+                .putBoolean("invertX", cfg.invertX)
+                .putBoolean("invertY", cfg.invertY)
+                .putBoolean("invertZ", cfg.invertZ)
+                .putBoolean("calibrated", true)
+                .apply()
+            calibration = cfg
+            calibrated = true
+            latestError = null
+            Toast.makeText(this, "Калибровка сохранена", Toast.LENGTH_SHORT).show()
+            updateStatus()
+        } catch (e: IllegalArgumentException) {
+            latestError = e.message ?: "Ошибка калибровки"
+            Toast.makeText(this, latestError, Toast.LENGTH_LONG).show()
+            updateStatus()
+        }
+    }
+
+    private fun startAll() {
+        if (checkSelfPermission(Manifest.permission.CAMERA) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(Manifest.permission.CAMERA), REQUEST_CAMERA)
+            return
+        }
+        if (!trackerRunning.compareAndSet(false, true)) return
+        latestError = null
+        val tracker = faceTracker ?: FaceTracker(this, faceCallback).also { faceTracker = it }
+        tracker.start()
+        tcp.start()
+        camera?.start(camera?.activeLens() ?: CameraController.Lens.MAIN)
+        startButton.text = "Стоп"
+        updateStatus()
+    }
+
+    private fun stopAll() {
+        if (!trackerRunning.getAndSet(false)) return
+        camera?.stop()
+        faceTracker?.stop()
+        tcp.stop()
+        startButton.text = "Старт"
+        latestCameraStatus = "камера остановлена"
+        updateStatus()
+    }
+
+    private fun toggleLens() {
+        val cam = camera ?: return
+        val next = if (cam.activeLens() == CameraController.Lens.MAIN) {
+            CameraController.Lens.FRONT
+        } else {
+            CameraController.Lens.MAIN
+        }
+        cameraButton.text = if (next == CameraController.Lens.MAIN) "Камера: основная" else "Камера: фронтальная"
+        if (trackerRunning.get()) {
+            cam.start(next)
+        }
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQUEST_CAMERA) {
+            if (grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
+                startAll()
+            } else {
+                latestError = "Нет разрешения на камеру"
+                updateStatus()
+            }
+        }
+    }
+
+    private fun updateStatus() {
+        val cam = camera
+        val tcpStatus = tcp.status()
+        val dropped = faceTracker?.droppedFrames() ?: 0L
+        val calibrationText = if (calibrated) "сохранена" else "не сохранена"
+        val text = buildString {
+            append("Камера: ").append(if (trackerRunning.get()) "работает" else "остановлена")
+            append(" · ").append(cam?.resolution() ?: "-")
+            append(" · ").append(fpsText(cam?.cameraFps() ?: 0f)).append(" FPS")
+            append(" · выд. ").append(msText(cam?.exposureMs() ?: -1f)).append(" мс")
+            append(" · ISO ").append(cam?.isoValue() ?: 0).append('\n')
+            append("Лицо: ").append(if (uiFaceFound) "найдено" else "не найдено")
+            append(" · калибровка: ").append(calibrationText).append('\n')
+            append("Детект: ").append(msText(uiInferenceMs))
+            append(" мс · ").append(fpsText(uiInferenceFps)).append("/с")
+            append(" · пропущено кадров ").append(dropped).append('\n')
+            append("USB: ").append(if (tcpStatus.connected) "подключено" else "нет связи")
+            append(" · отправлено ").append(tcpStatus.sent)
+            append(" · перезаписано ").append(tcpStatus.overwritten)
+            append(" · RTT ").append(msText(tcpStatus.rttMs)).append(" мс\n")
+            append("Поза: X ").append(metersText(uiLastX))
+            append(" Y ").append(metersText(uiLastY))
+            append(" Z ").append(metersText(uiLastZ))
+            append(" · capture→send ").append(msText(uiCaptureToSendMs))
+            append(" мс · seq ").append(uiLastSequence).append('\n')
+            append("Состояние: ").append(latestCameraStatus).append('\n')
+            latestError?.let { append("Ошибка: ").append(it).append('\n') }
+        }
+        if (statusView.text.toString() != text) statusView.text = text
+    }
+
+    private fun msText(v: Float): String =
+        if (!v.isFinite() || v < 0f) "—" else String.format(Locale.US, "%.1f", v)
+
+    private fun fpsText(v: Float): String =
+        if (!v.isFinite() || v <= 0f) "—" else String.format(Locale.US, "%.1f", v)
+
+    private fun metersText(v: Float): String =
+        if (!v.isFinite()) "—" else String.format(Locale.US, "%.3f", v)
+
+    override fun onDestroy() {
+        uiHandler.removeCallbacks(uiTick)
+        trackerRunning.set(false)
+        camera?.release()
+        faceTracker?.release()
+        tcp.stop()
+        super.onDestroy()
+    }
+
+    companion object {
+        private const val REQUEST_CAMERA = 1001
+    }
+}
