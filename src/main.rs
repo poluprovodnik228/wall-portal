@@ -1075,43 +1075,6 @@ impl WallPortalApp {
         let full_output = egui_ctx.run(raw_input, |ctx| {
             // 1. Background Stage Frames & MadMapper Handles
             if self.show_laptop_preview {
-                // FOV dial inside the frame: scales the world frustum only, the
-                // window frame keeps the physical projection.
-                egui::Area::new(egui::Id::new("fov_overlay"))
-                    .order(egui::Order::Foreground)
-                    .fixed_pos(Pos2::new(
-                        preview_rect.center().x - 92.0,
-                        preview_rect.max.y - 34.0,
-                    ))
-                    .show(ctx, |ui| {
-                        egui::Frame::none()
-                            .fill(Color32::from_rgba_unmultiplied(15, 15, 16, 190))
-                            .rounding(egui::Rounding::same(6.0))
-                            .inner_margin(egui::Margin::symmetric(8.0, 3.0))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        egui::RichText::new("FOV")
-                                            .size(10.5)
-                                            .color(Color32::from_rgb(229, 160, 64)),
-                                    );
-                                    if ui
-                                        .add_sized(
-                                            [150.0, 16.0],
-                                            egui::Slider::new(
-                                                &mut self.render_state.fov_scale,
-                                                0.5..=2.0,
-                                            )
-                                            .show_value(true)
-                                            .fixed_decimals(2),
-                                        )
-                                        .changed()
-                                    {
-                                        layout_changed = true;
-                                    }
-                                });
-                            });
-                    });
                 let painter = ctx.layer_painter(egui::LayerId::background());
 
                 if let Some(in_rect) = input_stage_rect {
@@ -1863,6 +1826,18 @@ impl WallPortalApp {
                                             .size(10.0)
                                             .color(Color32::from_rgb(133, 133, 139)),
                                     );
+
+                                    // FOV zoom: scales the world frustum only, the
+                                    // window frame keeps the physical projection.
+                                    if ui
+                                        .add(
+                                            egui::Slider::new(&mut self.render_state.fov_scale, 0.5..=2.0)
+                                                .text("FOV"),
+                                        )
+                                        .changed()
+                                    {
+                                        layout_changed = true;
+                                    }
                                 });
 
                             // Section 2b: Window-in-the-wall effect
