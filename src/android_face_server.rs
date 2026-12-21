@@ -1,0 +1,836 @@
+//! Localhost transport for the native Android face tracker.
+//!
+//! The phone connects over `adb reverse tcp:3445 tcp:3445` and sends small
+//! versioned binary frames.  Poses are stored in a single latest-value slot:
+//! there is no per-pose queue, so a slow renderer can never replay a backlog
+//! of stale head positions.
+
+use std::fmt;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+pub const DEFAULT_PORT: u16 = 3445;
+pub const PROTOCOL_VERSION: u8 = 1;
+
+const MAGIC: &[u8; 4] = b"WPF1";
+const HEADER_LEN: usize = 8;
+const MAX_PAYLOAD_LEN: u16 = 56;
+const POSE_PAYLOAD_LEN: usize = 56;
+pub const POSE_FRAME_LEN: usize = HEADER_LEN + POSE_PAYLOAD_LEN;
+const PING_PAYLOAD_LEN: usize = 12;
+const PONG_PAYLOAD_LEN: usize = 20;
+const MAX_CONNECTIONS: usize = 4;
+const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+pub const FLAG_FACE_VALID: u32 = 1 << 0;
+pub const FLAG_CALIBRATED: u32 = 1 << 1;
+
+const MSG_POSE: u8 = 1;
+const MSG_PING: u8 = 2;
+const MSG_PONG: u8 = 3;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FrameKind {
+    #[default]
+    Pose,
+    Ping,
+    Pong,
+}
+
+impl FrameKind {
+    fn from_u8(v: u8) -> Result<Self, ProtocolError> {
+        match v {
+            MSG_POSE => Ok(Self::Pose),
+            MSG_PING => Ok(Self::Ping),
+            MSG_PONG => Ok(Self::Pong),
+            other => Err(ProtocolError::UnknownType(other)),
+        }
+    }
+
+    fn as_u8(self) -> u8 {
+        match self {
+            Self::Pose => MSG_POSE,
+            Self::Ping => MSG_PING,
+            Self::Pong => MSG_PONG,
+        }
+    }
+
+    fn payload_len(self) -> usize {
+        match self {
+            Self::Pose => POSE_PAYLOAD_LEN,
+            Self::Ping => PING_PAYLOAD_LEN,
+            Self::Pong => PONG_PAYLOAD_LEN,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameHeader {
+    pub kind: FrameKind,
+    pub payload_len: u16,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FacePosePacket {
+    pub sequence: u32,
+    pub capture_ts_us: u64,
+    pub send_ts_us: u64,
+    pub flags: u32,
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub roll: f32,
+    pub inference_us: u32,
+    pub camera_fps_x10: u16,
+    pub inference_fps_x10: u16,
+}
+
+impl FacePosePacket {
+    pub fn face_valid(&self) -> bool {
+        self.flags & FLAG_FACE_VALID != 0
+    }
+
+    pub fn calibrated(&self) -> bool {
+        self.flags & FLAG_CALIBRATED != 0
+    }
+
+    /// A pose can be applied only when the face was found, coordinates were
+    /// calibrated and all values are finite and inside Wall Portal's physical
+    /// eye bounds.
+    pub fn pose_valid(&self) -> bool {
+        self.face_valid()
+            && self.calibrated()
+            && self.x.is_finite()
+            && self.y.is_finite()
+            && self.z.is_finite()
+            && (-5.0..=5.0).contains(&self.x)
+            && (-5.0..=5.0).contains(&self.y)
+            && (0.35..=10.0).contains(&self.z)
+    }
+
+    pub fn capture_to_send_ms(&self) -> Option<f32> {
+        if self.send_ts_us >= self.capture_ts_us {
+            let dt = self.send_ts_us - self.capture_ts_us;
+            if dt <= 60_000_000 {
+                return Some(dt as f32 / 1000.0);
+            }
+        }
+        None
+    }
+
+    pub fn inference_ms(&self) -> f32 {
+        self.inference_us as f32 / 1000.0
+    }
+
+    pub fn camera_fps(&self) -> f32 {
+        self.camera_fps_x10 as f32 / 10.0
+    }
+
+    pub fn inference_fps(&self) -> f32 {
+        self.inference_fps_x10 as f32 / 10.0
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FaceFrame {
+    Pose(FacePosePacket),
+    Ping {
+        sequence: u32,
+        client_send_us: u64,
+    },
+    Pong {
+        sequence: u32,
+        client_send_us: u64,
+        server_send_us: u64,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ProtocolError {
+    BadMagic,
+    UnsupportedVersion(u8),
+    UnknownType(u8),
+    PayloadTooLarge(u16),
+    WrongPayloadLength {
+        kind: FrameKind,
+        expected: usize,
+        actual: usize,
+    },
+}
+
+impl fmt::Display for ProtocolError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::BadMagic => write!(f, "bad frame magic"),
+            Self::UnsupportedVersion(v) => write!(f, "unsupported protocol version {v}"),
+            Self::UnknownType(t) => write!(f, "unknown message type {t}"),
+            Self::PayloadTooLarge(n) => write!(f, "payload too large: {n} bytes"),
+            Self::WrongPayloadLength {
+                kind,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "wrong payload length for {:?}: expected {expected}, got {actual}",
+                kind
+            ),
+        }
+    }
+}
+
+impl std::error::Error for ProtocolError {}
+
+fn read_u16(bytes: &[u8], off: usize) -> u16 {
+    u16::from_le_bytes([bytes[off], bytes[off + 1]])
+}
+
+fn read_u32(bytes: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([
+        bytes[off],
+        bytes[off + 1],
+        bytes[off + 2],
+        bytes[off + 3],
+    ])
+}
+
+fn read_u64(bytes: &[u8], off: usize) -> u64 {
+    u64::from_le_bytes([
+        bytes[off],
+        bytes[off + 1],
+        bytes[off + 2],
+        bytes[off + 3],
+        bytes[off + 4],
+        bytes[off + 5],
+        bytes[off + 6],
+        bytes[off + 7],
+    ])
+}
+
+fn read_f32(bytes: &[u8], off: usize) -> f32 {
+    f32::from_le_bytes([
+        bytes[off],
+        bytes[off + 1],
+        bytes[off + 2],
+        bytes[off + 3],
+    ])
+}
+
+pub fn decode_header(buf: &[u8; HEADER_LEN]) -> Result<FrameHeader, ProtocolError> {
+    if &buf[0..4] != MAGIC {
+        return Err(ProtocolError::BadMagic);
+    }
+    let version = buf[4];
+    if version != PROTOCOL_VERSION {
+        return Err(ProtocolError::UnsupportedVersion(version));
+    }
+    let kind = FrameKind::from_u8(buf[5])?;
+    let payload_len = u16::from_le_bytes([buf[6], buf[7]]);
+    if payload_len > MAX_PAYLOAD_LEN {
+        return Err(ProtocolError::PayloadTooLarge(payload_len));
+    }
+    Ok(FrameHeader { kind, payload_len })
+}
+
+fn encode_header(kind: FrameKind, payload_len: u16) -> [u8; HEADER_LEN] {
+    let mut out = [0u8; HEADER_LEN];
+    out[0..4].copy_from_slice(MAGIC);
+    out[4] = PROTOCOL_VERSION;
+    out[5] = kind.as_u8();
+    out[6..8].copy_from_slice(&payload_len.to_le_bytes());
+    out
+}
+
+pub fn encode_pose(packet: &FacePosePacket) -> [u8; POSE_FRAME_LEN] {
+    let mut out = [0u8; POSE_FRAME_LEN];
+    out[..HEADER_LEN].copy_from_slice(&encode_header(FrameKind::Pose, POSE_PAYLOAD_LEN as u16));
+    let p = &mut out[HEADER_LEN..];
+    p[0..4].copy_from_slice(&packet.sequence.to_le_bytes());
+    p[4..12].copy_from_slice(&packet.capture_ts_us.to_le_bytes());
+    p[12..20].copy_from_slice(&packet.send_ts_us.to_le_bytes());
+    p[20..24].copy_from_slice(&packet.flags.to_le_bytes());
+    p[24..28].copy_from_slice(&packet.x.to_le_bytes());
+    p[28..32].copy_from_slice(&packet.y.to_le_bytes());
+    p[32..36].copy_from_slice(&packet.z.to_le_bytes());
+    p[36..40].copy_from_slice(&packet.yaw.to_le_bytes());
+    p[40..44].copy_from_slice(&packet.pitch.to_le_bytes());
+    p[44..48].copy_from_slice(&packet.roll.to_le_bytes());
+    p[48..52].copy_from_slice(&packet.inference_us.to_le_bytes());
+    p[52..54].copy_from_slice(&packet.camera_fps_x10.to_le_bytes());
+    p[54..56].copy_from_slice(&packet.inference_fps_x10.to_le_bytes());
+    out
+}
+
+fn decode_pose_payload(payload: &[u8]) -> FacePosePacket {
+    FacePosePacket {
+        sequence: read_u32(payload, 0),
+        capture_ts_us: read_u64(payload, 4),
+        send_ts_us: read_u64(payload, 12),
+        flags: read_u32(payload, 20),
+        x: read_f32(payload, 24),
+        y: read_f32(payload, 28),
+        z: read_f32(payload, 32),
+        yaw: read_f32(payload, 36),
+        pitch: read_f32(payload, 40),
+        roll: read_f32(payload, 44),
+        inference_us: read_u32(payload, 48),
+        camera_fps_x10: read_u16(payload, 52),
+        inference_fps_x10: read_u16(payload, 54),
+    }
+}
+
+pub fn encode_ping(sequence: u32, client_send_us: u64) -> [u8; HEADER_LEN + PING_PAYLOAD_LEN] {
+    let mut out = [0u8; HEADER_LEN + PING_PAYLOAD_LEN];
+    out[..HEADER_LEN].copy_from_slice(&encode_header(FrameKind::Ping, PING_PAYLOAD_LEN as u16));
+    out[8..12].copy_from_slice(&sequence.to_le_bytes());
+    out[12..20].copy_from_slice(&client_send_us.to_le_bytes());
+    out
+}
+
+pub fn encode_pong(
+    sequence: u32,
+    client_send_us: u64,
+    server_send_us: u64,
+) -> [u8; HEADER_LEN + PONG_PAYLOAD_LEN] {
+    let mut out = [0u8; HEADER_LEN + PONG_PAYLOAD_LEN];
+    out[..HEADER_LEN].copy_from_slice(&encode_header(FrameKind::Pong, PONG_PAYLOAD_LEN as u16));
+    out[8..12].copy_from_slice(&sequence.to_le_bytes());
+    out[12..20].copy_from_slice(&client_send_us.to_le_bytes());
+    out[20..28].copy_from_slice(&server_send_us.to_le_bytes());
+    out
+}
+
+pub fn decode_frame(kind: FrameKind, payload: &[u8]) -> Result<FaceFrame, ProtocolError> {
+    let expected = kind.payload_len();
+    if payload.len() != expected {
+        return Err(ProtocolError::WrongPayloadLength {
+            kind,
+            expected,
+            actual: payload.len(),
+        });
+    }
+    let frame = match kind {
+        FrameKind::Pose => FaceFrame::Pose(decode_pose_payload(payload)),
+        FrameKind::Ping => FaceFrame::Ping {
+            sequence: read_u32(payload, 0),
+            client_send_us: read_u64(payload, 4),
+        },
+        FrameKind::Pong => FaceFrame::Pong {
+            sequence: read_u32(payload, 0),
+            client_send_us: read_u64(payload, 4),
+            server_send_us: read_u64(payload, 12),
+        },
+    };
+    Ok(frame)
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct FacePoseSnapshot {
+    pub packet: FacePosePacket,
+    /// Monotonic instant when this Rust process parsed the frame.
+    pub received_at: Instant,
+}
+
+#[derive(Clone, Debug)]
+pub struct FaceSnapshot {
+    pub port: u16,
+    pub connections: usize,
+    pub connected: bool,
+    /// Increments on every accepted connection, so the UI can reset sequence
+    /// tracking after the Android app reconnects or restarts.
+    pub session: u64,
+    pub latest: Option<FacePoseSnapshot>,
+    pub packets_received: u64,
+    pub rejected: u64,
+    pub duplicates: u64,
+    pub listener_error: Option<String>,
+}
+
+#[derive(Default)]
+struct FaceState {
+    connections: usize,
+    session: u64,
+    latest: Option<FacePoseSnapshot>,
+    packets_received: u64,
+    rejected: u64,
+    duplicates: u64,
+    listener_error: Option<String>,
+}
+
+struct FaceShared {
+    port: u16,
+    state: Mutex<FaceState>,
+}
+
+impl FaceShared {
+    fn new(port: u16) -> Self {
+        Self {
+            port,
+            state: Mutex::new(FaceState::default()),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, FaceState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn snapshot(&self) -> FaceSnapshot {
+        let st = self.lock();
+        FaceSnapshot {
+            port: self.port,
+            connections: st.connections,
+            connected: st.connections > 0,
+            session: st.session,
+            latest: st.latest,
+            packets_received: st.packets_received,
+            rejected: st.rejected,
+            duplicates: st.duplicates,
+            listener_error: st.listener_error.clone(),
+        }
+    }
+}
+
+pub struct AndroidFaceServer {
+    shared: Arc<FaceShared>,
+    port: u16,
+}
+
+impl AndroidFaceServer {
+    pub fn spawn_default() -> Self {
+        Self::spawn(DEFAULT_PORT)
+    }
+
+    /// Binds `127.0.0.1:<port>` synchronously (port 0 picks a free port) and
+    /// starts a small background runtime.  Bind errors are returned through
+    /// `FaceSnapshot::listener_error` instead of panicking the app.
+    pub fn spawn(port: u16) -> Self {
+        let std_listener = match std::net::TcpListener::bind(("127.0.0.1", port)) {
+            Ok(l) => l,
+            Err(e) => {
+                let shared = Arc::new(FaceShared::new(port));
+                shared.lock().listener_error =
+                    Some(format!("не удалось открыть 127.0.0.1:{port}: {e}"));
+                return Self { shared, port };
+            }
+        };
+        let actual_port = std_listener
+            .local_addr()
+            .map(|a| a.port())
+            .unwrap_or(port);
+        if let Err(e) = std_listener.set_nonblocking(true) {
+            let shared = Arc::new(FaceShared::new(actual_port));
+            shared.lock().listener_error =
+                Some(format!("не удалось настроить сокет 127.0.0.1:{actual_port}: {e}"));
+            return Self {
+                shared,
+                port: actual_port,
+            };
+        }
+        let shared = Arc::new(FaceShared::new(actual_port));
+        let thread_shared = shared.clone();
+        if let Err(e) = std::thread::Builder::new()
+            .name("android-face".into())
+            .spawn(move || run_server(std_listener, thread_shared))
+        {
+            shared.lock().listener_error = Some(format!("не удалось запустить поток трекинга: {e}"));
+        }
+        Self {
+            shared,
+            port: actual_port,
+        }
+    }
+
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    pub fn snapshot(&self) -> FaceSnapshot {
+        self.shared.snapshot()
+    }
+}
+
+fn run_server(std_listener: std::net::TcpListener, shared: Arc<FaceShared>) {
+    let rt = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt,
+        Err(e) => {
+            shared.lock().listener_error =
+                Some(format!("не удалось создать runtime Android-трекера: {e}"));
+            return;
+        }
+    };
+    rt.block_on(async move {
+        let listener = match TcpListener::from_std(std_listener) {
+            Ok(l) => l,
+            Err(e) => {
+                shared.lock().listener_error =
+                    Some(format!("не удалось принять TCP-listener: {e}"));
+                return;
+            }
+        };
+        loop {
+            match listener.accept().await {
+                Ok((stream, _peer)) => {
+                    let accepted = {
+                        let mut st = shared.lock();
+                        if st.connections >= MAX_CONNECTIONS {
+                            false
+                        } else {
+                            st.connections += 1;
+                            st.session = st.session.wrapping_add(1);
+                            // Keep the latest slot clear at session boundary;
+                            // a reconnect must not briefly apply a stale pose.
+                            st.latest = None;
+                            true
+                        }
+                    };
+                    if !accepted {
+                        drop(stream);
+                        continue;
+                    }
+                    let conn_shared = shared.clone();
+                    tokio::spawn(async move {
+                        let _guard = ConnectionGuard {
+                            shared: conn_shared.clone(),
+                        };
+                        handle_connection(stream, conn_shared).await;
+                    });
+                }
+                Err(e) => {
+                    let mut st = shared.lock();
+                    st.listener_error = Some(format!("TCP-listener остановлен: {e}"));
+                    break;
+                }
+            }
+        }
+    });
+}
+
+struct ConnectionGuard {
+    shared: Arc<FaceShared>,
+}
+
+impl Drop for ConnectionGuard {
+    fn drop(&mut self) {
+        let mut st = self.shared.lock();
+        st.connections = st.connections.saturating_sub(1);
+        if st.connections == 0 {
+            // A disconnected phone has no current head pose; the app holds
+            // the view instead of using the last packet forever.
+            st.latest = None;
+        }
+    }
+}
+
+async fn handle_connection(mut stream: TcpStream, shared: Arc<FaceShared>) {
+    if let Err(e) = stream.set_nodelay(true) {
+        eprintln!("[android-face] set_nodelay failed: {e}");
+    }
+    let (mut reader, mut writer) = stream.into_split();
+    let mut last_sequence: Option<u32> = None;
+    let mut header = [0u8; HEADER_LEN];
+
+    loop {
+        let read = tokio::time::timeout(READ_TIMEOUT, reader.read_exact(&mut header)).await;
+        match read {
+            Ok(Ok(_)) => {}
+            Ok(Err(_)) | Err(_) => break,
+        }
+        let header = match decode_header(&header) {
+            Ok(h) => h,
+            Err(e) => {
+                shared.lock().rejected += 1;
+                eprintln!("[android-face] protocol error: {e}");
+                break;
+            }
+        };
+        let expected = header.kind.payload_len();
+        if header.payload_len as usize != expected {
+            shared.lock().rejected += 1;
+            eprintln!(
+                "[android-face] protocol error: wrong payload length for {:?}: expected {expected}, got {}",
+                header.kind, header.payload_len
+            );
+            break;
+        }
+        let mut payload = [0u8; MAX_PAYLOAD_LEN as usize];
+        let payload_slice = &mut payload[..expected];
+        match tokio::time::timeout(READ_TIMEOUT, reader.read_exact(payload_slice)).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(_)) | Err(_) => break,
+        }
+        let frame = match decode_frame(header.kind, payload_slice) {
+            Ok(f) => f,
+            Err(e) => {
+                shared.lock().rejected += 1;
+                eprintln!("[android-face] protocol error: {e}");
+                break;
+            }
+        };
+        match frame {
+            FaceFrame::Pose(packet) => {
+                if let Some(prev) = last_sequence {
+                    if packet.sequence <= prev {
+                        shared.lock().duplicates += 1;
+                        continue;
+                    }
+                }
+                last_sequence = Some(packet.sequence);
+                let received_at = Instant::now();
+                let mut st = shared.lock();
+                st.packets_received += 1;
+                st.latest = Some(FacePoseSnapshot {
+                    packet,
+                    received_at,
+                });
+            }
+            FaceFrame::Ping {
+                sequence,
+                client_send_us,
+            } => {
+                let server_send_us = unix_micros_now();
+                let pong = encode_pong(sequence, client_send_us, server_send_us);
+                if writer.write_all(&pong).await.is_err() {
+                    break;
+                }
+            }
+            FaceFrame::Pong { .. } => {
+                // Reserved for phone-initiated RTT measurement; the pong
+                // direction currently only goes server -> phone.
+            }
+        }
+    }
+}
+
+fn unix_micros_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_micros().min(u64::MAX as u128) as u64)
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::time::{Duration, Instant};
+
+    fn sample_pose() -> FacePosePacket {
+        FacePosePacket {
+            sequence: 42,
+            capture_ts_us: 1_000_000,
+            send_ts_us: 1_003_500,
+            flags: FLAG_FACE_VALID | FLAG_CALIBRATED,
+            x: -0.125,
+            y: 0.25,
+            z: 1.75,
+            yaw: 1.5,
+            pitch: -2.5,
+            roll: 3.25,
+            inference_us: 12_345,
+            camera_fps_x10: 600,
+            inference_fps_x10: 587,
+        }
+    }
+
+    #[test]
+    fn pose_roundtrip_and_golden_layout() {
+        let pose = sample_pose();
+        let encoded = encode_pose(&pose);
+        assert_eq!(&encoded[0..4], b"WPF1");
+        assert_eq!(encoded[4], 1);
+        assert_eq!(encoded[5], MSG_POSE);
+        assert_eq!(u16::from_le_bytes([encoded[6], encoded[7]]), 56);
+        assert_eq!(&encoded[8..12], &42u32.to_le_bytes());
+        assert_eq!(&encoded[12..20], &1_000_000u64.to_le_bytes());
+        assert_eq!(&encoded[20..28], &1_003_500u64.to_le_bytes());
+        assert_eq!(&encoded[28..32], &3u32.to_le_bytes());
+        assert_eq!(encoded.len(), POSE_FRAME_LEN);
+
+        let header = decode_header(encoded[..8].try_into().unwrap()).unwrap();
+        assert_eq!(header.kind, FrameKind::Pose);
+        assert_eq!(decode_frame(header.kind, &encoded[8..]).unwrap(), FaceFrame::Pose(pose));
+    }
+
+    #[test]
+    fn rejects_bad_magic_version_length_and_trailing_bytes() {
+        let pose = encode_pose(&sample_pose());
+        let mut bad = pose;
+        bad[0] = b'X';
+        assert_eq!(decode_header(bad[..8].try_into().unwrap()), Err(ProtocolError::BadMagic));
+
+        let mut bad = pose;
+        bad[4] = 2;
+        assert_eq!(
+            decode_header(bad[..8].try_into().unwrap()),
+            Err(ProtocolError::UnsupportedVersion(2))
+        );
+
+        let mut bad = pose;
+        bad[5] = 99;
+        assert_eq!(
+            decode_header(bad[..8].try_into().unwrap()),
+            Err(ProtocolError::UnknownType(99))
+        );
+
+        let mut bad = pose;
+        bad[6..8].copy_from_slice(&500u16.to_le_bytes());
+        assert_eq!(
+            decode_header(bad[..8].try_into().unwrap()),
+            Err(ProtocolError::PayloadTooLarge(500))
+        );
+
+        assert!(matches!(
+            decode_frame(FrameKind::Pose, &pose[8..63]),
+            Err(ProtocolError::WrongPayloadLength { .. })
+        ));
+        assert!(matches!(
+            decode_frame(FrameKind::Pose, &pose[8..]),
+            Ok(FaceFrame::Pose(_))
+        ));
+    }
+
+    #[test]
+    fn pose_validation_requires_flags_finiteness_and_bounds() {
+        let good = sample_pose();
+        assert!(good.pose_valid());
+        assert_eq!(good.capture_to_send_ms(), Some(3.5));
+        assert_eq!(good.inference_ms(), 12.345);
+
+        let mut lost = good;
+        lost.flags = FLAG_CALIBRATED;
+        assert!(!lost.pose_valid());
+
+        let mut uncalibrated = good;
+        uncalibrated.flags = FLAG_FACE_VALID;
+        assert!(!uncalibrated.pose_valid());
+
+        let mut nan = good;
+        nan.z = f32::NAN;
+        assert!(!nan.pose_valid());
+
+        let mut far = good;
+        far.z = 20.0;
+        assert!(!far.pose_valid());
+
+        let mut bad_clock = good;
+        bad_clock.send_ts_us = bad_clock.capture_ts_us - 1;
+        assert_eq!(bad_clock.capture_to_send_ms(), None);
+    }
+
+    #[test]
+    fn ping_roundtrip_and_pong_layout() {
+        let ping = encode_ping(7, 123_456);
+        let header = decode_header(ping[..8].try_into().unwrap()).unwrap();
+        assert_eq!(header.kind, FrameKind::Ping);
+        assert_eq!(
+            decode_frame(header.kind, &ping[8..]).unwrap(),
+            FaceFrame::Ping {
+                sequence: 7,
+                client_send_us: 123_456
+            }
+        );
+        let pong = encode_pong(7, 123_456, 999_000);
+        let header = decode_header(pong[..8].try_into().unwrap()).unwrap();
+        assert_eq!(header.kind, FrameKind::Pong);
+        assert_eq!(
+            decode_frame(header.kind, &pong[8..]).unwrap(),
+            FaceFrame::Pong {
+                sequence: 7,
+                client_send_us: 123_456,
+                server_send_us: 999_000
+            }
+        );
+    }
+
+    #[test]
+    fn server_keeps_only_latest_pose_and_handles_reconnect() {
+        let server = AndroidFaceServer::spawn(0);
+        assert!(server.port() > 0);
+        let addr = format!("127.0.0.1:{}", server.port());
+
+        let mut stream = std::net::TcpStream::connect(&addr).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+
+        for seq in 1..=3u32 {
+            let mut pose = sample_pose();
+            pose.sequence = seq;
+            pose.x = seq as f32 * 0.1;
+            stream.write_all(&encode_pose(&pose)).unwrap();
+        }
+        // A duplicate/older sequence must not overwrite the latest pose.
+        let mut old = sample_pose();
+        old.sequence = 2;
+        old.x = 4.0;
+        stream.write_all(&encode_pose(&old)).unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let snap = server.snapshot();
+            if let Some(latest) = snap.latest {
+                if latest.packet.sequence == 3 {
+                    assert_eq!(latest.packet.x, 0.3);
+                    assert_eq!(snap.duplicates, 1);
+                    assert!(snap.connected);
+                    break;
+                }
+            }
+            assert!(Instant::now() < deadline, "server did not receive latest pose");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Ping must get a binary pong echoing our timestamps.
+        stream.write_all(&encode_ping(11, 555_000)).unwrap();
+        let mut reply = [0u8; 28];
+        stream.read_exact(&mut reply).unwrap();
+        let h = decode_header(reply[..8].try_into().unwrap()).unwrap();
+        assert_eq!(h.kind, FrameKind::Pong);
+        match decode_frame(h.kind, &reply[8..]).unwrap() {
+            FaceFrame::Pong {
+                sequence,
+                client_send_us,
+                ..
+            } => {
+                assert_eq!(sequence, 11);
+                assert_eq!(client_send_us, 555_000);
+            }
+            _ => panic!("expected pong"),
+        }
+
+        drop(stream);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let snap = server.snapshot();
+            if !snap.connected && snap.latest.is_none() {
+                break;
+            }
+            assert!(Instant::now() < deadline, "disconnect was not observed");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // A reconnect starts a new session and accepts sequence 1 again.
+        let mut stream2 = std::net::TcpStream::connect(&addr).unwrap();
+        let mut pose = sample_pose();
+        pose.sequence = 1;
+        pose.x = -0.4;
+        stream2.write_all(&encode_pose(&pose)).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let snap = server.snapshot();
+            if let Some(latest) = snap.latest {
+                if latest.packet.sequence == 1 {
+                    assert_eq!(latest.packet.x, -0.4);
+                    break;
+                }
+            }
+            assert!(Instant::now() < deadline, "reconnect pose was not received");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
