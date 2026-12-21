@@ -1142,8 +1142,10 @@
     let visBuf = null;
     let queueBuf = null;
     const detHist = new Uint32Array(256);
-    let detRetryAlt = 0;
-    let detUseAlt = false;
+    let detPrimaryRad = 11;
+    let detPrimaryOff = 10;
+    let detAltToggle = 0;
+    let borderBuf = null;
     // Per-column tables for the adaptive threshold loop, cached per window
     // radius for the current frame width so alternating scans reuse them.
     let threshCache = new Map();
@@ -1178,6 +1180,9 @@
       binBuf = new Uint8Array(w * h);
       visBuf = new Uint8Array(w * h);
       queueBuf = new Int32Array(w * h);
+      // Reusable flat (x,y) buffer for component border pixels: avoids
+      // allocating thousands of [x,y] arrays per frame on busy frames.
+      borderBuf = new Int32Array(w * h * 2);
     }
 
     function detectMarkers(rgba, w, h) {
@@ -1224,19 +1229,33 @@
         }
       }
 
-      // 3. One threshold pass per frame. When tracking is poor, alternate the
-      // scan parameters across frames between a smaller and a larger window so
-      // we cover both cases without doubling per-frame detection cost.
+      // 3. Primary threshold pass; if fewer than 2 markers survive, retry with
+      // an alternating smaller/larger window and remember the winning window
+      // as the next primary. This keeps every frame detecting consistently
+      // instead of flickering between primary/retry detections.
       const byId = new Map();
-      const params = detUseAlt
-        ? ((detRetryAlt++ & 1) === 0 ? [7, 6] : [17, 14])
-        : [11, 10];
-      for (const m of scanMarkers(w, h, params[0], params[1])) {
-        const prev = byId.get(m.id);
-        if (!prev || m.err < prev.err) byId.set(m.id, m);
+      const merge = (rad, off) => {
+        for (const m of scanMarkers(w, h, rad, off)) {
+          const prev = byId.get(m.id);
+          if (!prev || m.err < prev.err) byId.set(m.id, m);
+        }
+      };
+      merge(detPrimaryRad, detPrimaryOff);
+      if (byId.size < 2) {
+        const alt = (detAltToggle++ & 1) === 0 ? [7, 6] : [17, 14];
+        const before = byId.size;
+        merge(alt[0], alt[1]);
+        if (byId.size >= 2 && before < 2) {
+          detPrimaryRad = alt[0];
+          detPrimaryOff = alt[1];
+        }
+      } else if (detPrimaryRad !== 11 || detPrimaryOff !== 10) {
+        // Occasionally return to the default window once tracking is solid.
+        if ((detAltToggle++ & 3) === 0) {
+          detPrimaryRad = 11;
+          detPrimaryOff = 10;
+        }
       }
-      if (byId.size >= 2) detUseAlt = false;
-      else detUseAlt = true;
       return [...byId.values()];
     }
 
@@ -1280,7 +1299,7 @@
           visBuf[start] = 1;
           let minX = sx, maxX = sx, minY = sy, maxY = sy;
           let sumX = 0, sumY = 0;
-          const borderPts = [];
+          let bCount = 0;
           let aborted = false;
 
           while (head < tail) {
@@ -1319,10 +1338,14 @@
               if (binBuf[np] === 0) isEdge = true;
               else if (!visBuf[np]) { visBuf[np] = 1; queueBuf[tail++] = np; }
             }
-            if (isEdge) borderPts.push([px, py]);
+            if (isEdge) {
+              borderBuf[bCount * 2] = px;
+              borderBuf[bCount * 2 + 1] = py;
+              bCount++;
+            }
           }
 
-          if (aborted || tail < minArea || tail > maxArea || borderPts.length < 14) continue;
+          if (aborted || tail < minArea || tail > maxArea || bCount < 14) continue;
           const bw = maxX - minX + 1;
           const bh = maxY - minY + 1;
           if (bw < 9 || bh < 9 || bw > bh * 3.5 || bh > bw * 3.5) continue;
@@ -1330,24 +1353,27 @@
           // 4. Extract 4 extreme quad corners in O(N)
           const cx = sumX / tail;
           const cy = sumY / tail;
-          let pA = borderPts[0], maxD2 = -1;
-          for (let i = 0; i < borderPts.length; i++) {
-            const dx = borderPts[i][0] - cx, dy = borderPts[i][1] - cy;
+          let pA = [borderBuf[0], borderBuf[1]], maxD2 = -1;
+          for (let i = 0; i < bCount; i++) {
+            const bx = borderBuf[i * 2], by = borderBuf[i * 2 + 1];
+            const dx = bx - cx, dy = by - cy;
             const d2 = dx * dx + dy * dy;
-            if (d2 > maxD2) { maxD2 = d2; pA = borderPts[i]; }
+            if (d2 > maxD2) { maxD2 = d2; pA = [bx, by]; }
           }
           let pC = pA, maxAC2 = -1;
-          for (let i = 0; i < borderPts.length; i++) {
-            const dx = borderPts[i][0] - pA[0], dy = borderPts[i][1] - pA[1];
+          for (let i = 0; i < bCount; i++) {
+            const bx = borderBuf[i * 2], by = borderBuf[i * 2 + 1];
+            const dx = bx - pA[0], dy = by - pA[1];
             const d2 = dx * dx + dy * dy;
-            if (d2 > maxAC2) { maxAC2 = d2; pC = borderPts[i]; }
+            if (d2 > maxAC2) { maxAC2 = d2; pC = [bx, by]; }
           }
           const vx = pC[0] - pA[0], vy = pC[1] - pA[1];
           let pB = pA, maxPos = -1, pD = pA, maxNeg = 1;
-          for (let i = 0; i < borderPts.length; i++) {
-            const cross = vx * (borderPts[i][1] - pA[1]) - vy * (borderPts[i][0] - pA[0]);
-            if (cross > maxPos) { maxPos = cross; pB = borderPts[i]; }
-            if (cross < maxNeg) { maxNeg = cross; pD = borderPts[i]; }
+          for (let i = 0; i < bCount; i++) {
+            const bx = borderBuf[i * 2], by = borderBuf[i * 2 + 1];
+            const cross = vx * (by - pA[1]) - vy * (bx - pA[0]);
+            if (cross > maxPos) { maxPos = cross; pB = [bx, by]; }
+            if (cross < maxNeg) { maxNeg = cross; pD = [bx, by]; }
           }
           if (maxPos < 16 || -maxNeg < 16) continue;
 
@@ -1474,7 +1500,8 @@
             if (len2 < 1e-6) { lines.push(null); continue; }
             const len = Math.sqrt(len2);
             const pts = [];
-            for (const [bx, by] of borderPts) {
+            for (let bi = 0; bi < bCount; bi++) {
+              const bx = borderBuf[bi * 2], by = borderBuf[bi * 2 + 1];
               const px = bx - a[0], py = by - a[1];
               const t = (px * sdx + py * sdy) / len2;
               if (t < 0.15 || t > 0.85) continue;
@@ -1589,9 +1616,10 @@
       }
       const meanErr = errSum / srcPts.length;
       // Real footage reprojects at 3-8 px (aspect mismatch, detector noise,
-      // lens distortion). Only reject gross failures; the camera loop smooths
-      // harder on high error instead of silently dropping the frame.
-      const maxErr = markers.length >= 3 ? 16.0 : 14.0;
+      // lens distortion, oblique views). Only reject gross failures; the
+      // camera loop smooths harder on high residual frames instead of
+      // silently dropping tracking (which caused freezes during movement).
+      const maxErr = markers.length >= 3 ? 24.0 : 20.0;
       if (!Number.isFinite(meanErr) || meanErr > maxErr) return null;
 
       // Camera (phone) 3D position in wall coordinates: C = -R^T * t.
@@ -1867,6 +1895,12 @@
               const raw = { x: pose.x, y: pose.y, z: pose.z };
               const dt = camLastMs ? Math.min(0.1, Math.max(1 / 240, (frameNow - camLastMs) / 1000)) : 1 / 30;
               camLastMs = frameNow;
+              // After a real tracking gap, snap to the fresh pose instead of
+              // treating it as a jump and holding extrapolated motion.
+              if (camFilt && frameNow - camLastGoodMs > 200) {
+                resetCamFilter();
+                camLastMs = frameNow;
+              }
 
               if (!camFilt) {
                 camFilt = {
@@ -1923,10 +1957,16 @@
                   camPendingCount = 0;
                   camJumpFrames = 0;
                   const prev = { ...camSmoothed };
-                  // One Euro: X/Y responsive, Z smoothed harder (marker noise hits Z most).
-                  camSmoothed.x = oneEuroAxis(camFilt.x, raw.x, dt, 2.5, 0.7);
-                  camSmoothed.y = oneEuroAxis(camFilt.y, raw.y, dt, 2.5, 0.7);
-                  camSmoothed.z = oneEuroAxis(camFilt.z, raw.z, dt, 1.8, 0.25);
+                  // One Euro: faster cutoffs/beta for low lag; frames with a
+                  // high reprojection residual are smoothed more, not dropped.
+                  const noisy = pose.err > 12;
+                  const minXY = noisy ? 1.8 : 3.0;
+                  const betaXY = noisy ? 0.8 : 1.5;
+                  const minZ = noisy ? 1.4 : 2.0;
+                  const betaZ = noisy ? 0.25 : 0.5;
+                  camSmoothed.x = oneEuroAxis(camFilt.x, raw.x, dt, minXY, betaXY);
+                  camSmoothed.y = oneEuroAxis(camFilt.y, raw.y, dt, minXY, betaXY);
+                  camSmoothed.z = oneEuroAxis(camFilt.z, raw.z, dt, minZ, betaZ);
                   const vk = 1 - Math.exp(-14 * dt);
                   camVel = {
                     x: camVel.x + ((camSmoothed.x - prev.x) / dt - camVel.x) * vk,
@@ -1947,9 +1987,16 @@
                 );
               }
             } else if (camFilt && frameNow - camLastGoodMs < 150) {
-              // Short gaps: keep the last pose instead of freezing the
-              // projection; after 150 ms stop sending stale data.
-              sendPose(camSmoothed.x, camSmoothed.y, camSmoothed.z, 'markers');
+              // Short gaps: coast along the estimated velocity instead of
+              // freezing the projection; after 150 ms stop sending stale data
+              // (the next pose after the gap snaps directly on reacquisition).
+              const extDt = Math.min(0.15, Math.max(0, (frameNow - camLastGoodMs) / 1000));
+              sendPose(
+                camSmoothed.x + camVel.x * extDt,
+                camSmoothed.y + camVel.y * extDt,
+                camSmoothed.z + camVel.z * extDt,
+                'markers'
+              );
             }
 
             if (nowMs - camSentClock > 1000) {
