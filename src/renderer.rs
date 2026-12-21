@@ -1591,12 +1591,12 @@ impl PortalRenderer {
             }
             WorldKind::Village => village_model_matrix(state),
             _ => {
-                let rot = Mat4::from_euler(
-                    glam::EulerRot::YXZ,
-                    -state.view_yaw_deg.to_radians(),
-                    (-state.view_pitch_deg).to_radians(),
-                    0.0,
-                );
+                // Same roll-free order as BlueMap/Village: yaw about world Y,
+                // then pitch about the camera-local X. The old `from_euler(YXZ)`
+                // (= Ry * Rx) rolled the horizon whenever yaw and pitch were
+                // both non-zero.
+                let rot = Mat4::from_rotation_x(-state.view_pitch_deg.to_radians())
+                    * Mat4::from_rotation_y(-state.view_yaw_deg.to_radians());
                 Mat4::from_translation(state.fly_offset) * rot
             }
         };

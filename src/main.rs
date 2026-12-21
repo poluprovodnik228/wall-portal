@@ -1,4 +1,5 @@
 mod bluemap;
+mod flight;
 mod mapper;
 mod model;
 mod math;
@@ -8,7 +9,7 @@ mod tracker_server;
 
 use bluemap::load_bluemap_assets;
 use egui::{Color32, FontId, Pos2, Rect, Stroke, Vec2 as EguiVec2};
-use glam::{Mat4, Vec2, Vec3};
+use glam::{Vec2, Vec3};
 use mapper::{point_in_polygon, Point2, Surface, SurfaceType};
 use renderer::{
     PortalRenderer, RenderState, WeatherKind, WindowRenderOpts, WindowSurface, WorldKind,
@@ -224,6 +225,10 @@ struct WallPortalApp {
     phone_count: usize,
     last_phone_pose: Option<Instant>,
     last_mouse_eye: Option<Instant>,
+    /// True while the eye target comes from the phone's already-smoothed
+    /// marker pose; the app then only applies a light follow filter.
+    pose_fast: bool,
+    poses_window: u32,
 
     tracker_info: TrackerServerInfo,
     tracker_rx: UnboundedReceiver<TrackerEvent>,
@@ -240,6 +245,10 @@ struct WallPortalApp {
 
     bookmarks: Vec<Bookmark>,
     flight: Option<Flight>,
+    /// Damped camera flight velocity (world/model units per second) and the
+    /// world it belongs to, so switching worlds resets the motion.
+    fly_vel: Vec3,
+    fly_vel_world: WorldKind,
 
     start_time: Instant,
     last_frame: Instant,
@@ -504,6 +513,8 @@ impl WallPortalApp {
             phone_count: 0,
             last_phone_pose: None,
             last_mouse_eye: None,
+            pose_fast: false,
+            poses_window: 0,
             tracker_info,
             tracker_rx: rx,
             held_keys: HashSet::new(),
@@ -517,6 +528,8 @@ impl WallPortalApp {
             shift_held: false,
             bookmarks,
             flight: None,
+            fly_vel: Vec3::ZERO,
+            fly_vel_world: world,
             start_time: Instant::now(),
             last_frame: Instant::now(),
             fps_accum: 0.0,
@@ -579,11 +592,13 @@ impl WallPortalApp {
                     self.last_phone_pose = Some(Instant::now());
                     // Marker tracking is already absolute metres; the
                     // sensitivity slider only scales the relative sources.
-                    let gain = if source.as_deref() == Some("markers") {
-                        1.0
-                    } else {
-                        self.tracker_gain
-                    };
+                    let is_markers = source.as_deref() == Some("markers");
+                    let gain = if is_markers { 1.0 } else { self.tracker_gain };
+                    // The phone page already runs a One-Euro filter on marker
+                    // poses, so the app must not add its full ~85 ms low-pass
+                    // on top of it (double filtering was the main eye lag).
+                    self.pose_fast = is_markers;
+                    self.poses_window = self.poses_window.saturating_add(1);
                     self.target_eye = Vec3::new(x * gain, y * gain, z.max(0.35));
                 }
                 TrackerEvent::Mapping(pts) => {
@@ -609,6 +624,7 @@ impl WallPortalApp {
                 TrackerEvent::Command(cmd) => match cmd.as_str() {
                     "zero" => {
                         self.target_eye = self.default_eye;
+                        self.pose_fast = false;
                     }
                     "next-world" => {
                         self.render_state.world = match self.render_state.world {
@@ -685,7 +701,9 @@ impl WallPortalApp {
         if dist < 1e-4 {
             return;
         }
-        let focus = (dist * 0.55).clamp(5.0, 26.0);
+        // Close picks should move closer instead of jumping to the old 5-unit
+        // minimum (which pushed the camera away from near buildings).
+        let focus = (dist * 0.55).clamp(1.5, 26.0);
         self.render_state.village_pos = renderer::village_focus_pos(
             hit,
             self.render_state.village_yaw_deg,
@@ -756,6 +774,8 @@ impl WallPortalApp {
                     self.last_raise_elapsed = elapsed;
                 }
             }
+            let poses_per_sec = self.poses_window * 2;
+            self.poses_window = 0;
             if std::env::var_os("WP_DIAG").is_some() {
                 let (rt_w, rt_h) = self
                     .renderer
@@ -763,7 +783,7 @@ impl WallPortalApp {
                     .map(|r| (r.rt_width, r.rt_height))
                     .unwrap_or((0, 0));
                 eprintln!(
-                    "[diag] fps={} avg={:.1} scale={:.2} rt={}x{} radius={:.0} locked={} world={:?}",
+                    "[diag] fps={} avg={:.1} scale={:.2} rt={}x{} radius={:.0} locked={} world={:?} phones={} poses={}/s eye=({:.2},{:.2},{:.2})",
                     self.fps_display,
                     self.fps_avg,
                     self.render_scale,
@@ -771,7 +791,12 @@ impl WallPortalApp {
                     rt_h,
                     self.render_state.bm_hires_radius,
                     self.auto_raise_locked,
-                    self.render_state.world
+                    self.render_state.world,
+                    self.phone_count,
+                    poses_per_sec,
+                    self.smoothed_eye.x,
+                    self.smoothed_eye.y,
+                    self.smoothed_eye.z
                 );
             }
         }
@@ -794,58 +819,77 @@ impl WallPortalApp {
             self.render_state.sun_strength = 0.5 + 0.5 * self.day_cycle_phase.cos();
         }
 
-        // Smooth WASD camera flight
-        let fwd = (self.held_keys.contains(&KeyCode::KeyW) as i32
-            - self.held_keys.contains(&KeyCode::KeyS) as i32) as f32;
-        let right = (self.held_keys.contains(&KeyCode::KeyD) as i32
-            - self.held_keys.contains(&KeyCode::KeyA) as i32) as f32;
-        let up = ((self.held_keys.contains(&KeyCode::Space)
-            || self.held_keys.contains(&KeyCode::KeyE)) as i32
-            - (self.held_keys.contains(&KeyCode::ShiftLeft)
-                || self.held_keys.contains(&KeyCode::ShiftRight)
-                || self.held_keys.contains(&KeyCode::KeyQ)) as i32) as f32;
-
-        if fwd != 0.0 || right != 0.0 || up != 0.0 {
+        // Smooth WASD camera flight: one damped velocity vector shared by the
+        // worlds, with the direction taken from the current look basis (the
+        // old per-world code jumped straight to full speed, was 5-7x too fast
+        // in the Village and replaced the whole offset every frame).
+        if self.fly_vel_world != self.render_state.world {
+            self.fly_vel_world = self.render_state.world;
+            self.fly_vel = Vec3::ZERO;
+        }
+        let fly_input = flight::FlyInput::from_held(&self.held_keys);
+        if fly_input.active() {
             self.flight = None;
-            let speed = 14.0 * dt;
-            if self.render_state.world == WorldKind::BlueMap {
-                let yaw = self.render_state.bm_yaw_deg.to_radians();
-                let fx = -yaw.sin();
-                let fz = -yaw.cos();
-                let rx = yaw.cos();
-                let rz = -yaw.sin();
-                self.render_state.bm_origin.x += (fx * fwd + rx * right) * speed;
-                self.render_state.bm_origin.z += (fz * fwd + rz * right) * speed;
-                self.render_state.bm_origin.y += up * speed;
-            } else if self.render_state.world == WorldKind::Village {
-                let yaw = self.render_state.village_yaw_deg.to_radians();
-                let pitch = self.render_state.village_pitch_deg.to_radians();
-                let rot = Mat4::from_rotation_x(-pitch) * Mat4::from_rotation_y(-yaw);
-                let inv = rot.inverse();
-                let fwd_v = inv.transform_vector3(Vec3::NEG_Z);
-                let right_v = inv.transform_vector3(Vec3::X);
-                let vspeed = 18.0 * dt / self.render_state.village_scale.max(0.15);
-                self.render_state.village_pos += (fwd_v * fwd + right_v * right) * vspeed;
-                self.render_state.village_pos.y += up * vspeed;
+        }
+        let was_flying = self.fly_vel.length_squared() > 1e-6;
+        if self.flight.is_some() {
+            self.fly_vel = Vec3::ZERO;
+        } else {
+            let model_scale = match self.render_state.world {
+                WorldKind::BlueMap => self.render_state.bm_scale,
+                WorldKind::Village => self.render_state.village_scale,
+                _ => 1.0,
+            };
+            let speed = flight::fly_speed(
+                self.render_state.world,
+                self.render_state.fov_scale,
+                model_scale,
+            );
+            let (fwd_dir, right_dir, up_dir) = match self.render_state.world {
+                WorldKind::BlueMap => flight::look_basis(
+                    self.render_state.bm_yaw_deg,
+                    self.render_state.bm_pitch_deg,
+                    self.render_state.eye,
+                ),
+                WorldKind::Village => flight::look_basis(
+                    self.render_state.village_yaw_deg,
+                    self.render_state.village_pitch_deg,
+                    self.render_state.eye,
+                ),
+                _ => flight::world_basis(self.render_state.eye),
+            };
+            let target_vel =
+                flight::target_direction(fly_input, fwd_dir, right_dir, up_dir) * speed;
+            self.fly_vel = flight::damp_velocity(self.fly_vel, target_vel, dt, 12.0, 9.0);
+            if self.fly_vel.length_squared() > 1e-6 {
+                let step = self.fly_vel * dt;
+                match self.render_state.world {
+                    WorldKind::BlueMap => {
+                        self.render_state.bm_origin += step;
+                    }
+                    WorldKind::Village => {
+                        self.render_state.village_pos += step;
+                    }
+                    _ => {
+                        // Ruins/Tunnel: fly_offset is a world-space translation
+                        // applied after the scene rotation.
+                        self.render_state.fly_offset -= step;
+                    }
+                }
             } else {
-                let yaw = self.render_state.view_yaw_deg.to_radians();
-                let fx = -yaw.sin();
-                let fz = -yaw.cos();
-                let rx = yaw.cos();
-                let rz = -yaw.sin();
-                self.render_state.fly_offset.x -= (fx * fwd + rx * right) * speed * 0.25;
-                self.render_state.fly_offset.z -= (fz * fwd + rz * right) * speed * 0.25;
-                self.render_state.fly_offset.y -= up * speed * 0.25;
+                self.fly_vel = Vec3::ZERO;
+                if was_flying {
+                    // Persist the place the user flew to once motion settles.
+                    self.save_layout();
+                }
             }
         }
 
-        // Idle sway
+        // Idle sway: only when no phone is connected. A connected phone that
+        // briefly faces away must keep the last eye pose instead of swaying
+        // and jumping when tracking resumes.
         if self.idle_sway {
-            let idle_phone = self.phone_count == 0
-                || self
-                    .last_phone_pose
-                    .map(|t| now.duration_since(t).as_secs_f32() > 4.0)
-                    .unwrap_or(true);
+            let idle_phone = self.phone_count == 0;
             let idle_mouse = self
                 .last_mouse_eye
                 .map(|t| now.duration_since(t).as_secs_f32() > 4.0)
@@ -857,8 +901,12 @@ impl WallPortalApp {
             }
         }
 
-        // dt-independent damping
-        let alpha = 1.0 - (-self.smoothing * 42.0 * dt).exp();
+        // dt-independent damping. Marker poses are already filtered on the
+        // phone, so they only get a light follow filter (tau ~22 ms instead
+        // of ~85 ms); raw mouse/touch/WebXR sources keep the full smoothing.
+        let base_rate = self.smoothing * 42.0;
+        let rate = if self.pose_fast { base_rate.max(45.0) } else { base_rate };
+        let alpha = 1.0 - (-rate * dt).exp();
         self.smoothed_eye = self.smoothed_eye.lerp(self.target_eye, alpha);
         self.render_state.eye = self.smoothed_eye;
 
@@ -1912,6 +1960,21 @@ impl WallPortalApp {
                                         .monospace()
                                         .size(11.0),
                                     );
+                                    if self.phone_count > 0 {
+                                        let stale = self
+                                            .last_phone_pose
+                                            .map(|t| t.elapsed().as_secs_f32() > 2.0)
+                                            .unwrap_or(true);
+                                        if stale {
+                                            ui.label(
+                                                egui::RichText::new(
+                                                    "Телефон онлайн, позы не приходят — проверьте камеру/метки",
+                                                )
+                                                .size(10.0)
+                                                .color(Color32::from_rgb(229, 160, 64)),
+                                            );
+                                        }
+                                    }
                                     ui.checkbox(&mut self.mouse_sim, "Мышь на превью");
                                     ui.checkbox(&mut self.idle_sway, "Дыхание в покое");
                                     if ui.add(egui::Slider::new(&mut self.tracker_gain, 0.3..=4.0).text("Чувствит.")).changed() {
@@ -1937,10 +2000,9 @@ impl WallPortalApp {
         });
 
         // Global hotkeys (Tab, WASD, Space, arrows, R, ...) are handled outside
-        // egui. Its Tab focus navigation would otherwise leave keyboard focus on
-        // a widget and swallow every following hotkey (Tab would work only once
-        // until the focus is cleared by a click).
-        egui_ctx.memory_mut(|m| m.stop_text_input());
+        // egui. Keyboard focus is only cleared when Tab switches modes (see
+        // handle_key_input): clearing it every frame would make numeric
+        // DragValue fields impossible to type into.
 
         if layout_changed {
             self.save_layout();
@@ -2099,18 +2161,40 @@ impl WallPortalApp {
         self.open_projector_window(event_loop, true);
     }
 
-    fn handle_key_input(&mut self, code: KeyCode, state: ElementState) {
+    fn handle_key_input(&mut self, code: KeyCode, state: ElementState, repeat: bool) {
         if state == ElementState::Released {
             self.held_keys.remove(&code);
             return;
         }
+        // Tab always switches mode and drops any egui focus first, otherwise
+        // egui's own Tab navigation leaves focus on a widget and every later
+        // hotkey is swallowed until the user clicks.
+        if code == KeyCode::Tab {
+            if !repeat {
+                self.egui_ctx.memory_mut(|m| m.stop_text_input());
+                self.render_state.edit_mode = !self.render_state.edit_mode;
+            }
+            return;
+        }
+        // While a widget is being edited (numeric field) let egui have the keys.
         if self.egui_ctx.wants_keyboard_input() {
             return;
         }
+        // Key auto-repeat must not re-trigger one-shot toggles/resets.
+        if repeat
+            && matches!(
+                code,
+                KeyCode::KeyH
+                    | KeyCode::KeyM
+                    | KeyCode::KeyG
+                    | KeyCode::KeyK
+                    | KeyCode::KeyF
+                    | KeyCode::KeyR
+            )
+        {
+            return;
+        }
         match code {
-            KeyCode::Tab => {
-                self.render_state.edit_mode = !self.render_state.edit_mode;
-            }
             KeyCode::KeyH => {
                 self.panel_visible = !self.panel_visible;
             }
@@ -2134,14 +2218,26 @@ impl WallPortalApp {
                 }
             }
             KeyCode::KeyR => {
-                self.render_state.bm_origin = Vec3::new(-23.0, 122.0, 92.0);
-                self.render_state.bm_yaw_deg = 16.0;
-                self.render_state.bm_pitch_deg = -14.0;
-                self.render_state.bm_height_offset = 0.0;
-                self.render_state.fly_offset = Vec3::ZERO;
-                self.render_state.view_yaw_deg = 0.0;
-                self.render_state.view_pitch_deg = 0.0;
-                reset_village_camera(&mut self.render_state);
+                // Reset only the world being viewed: R in one world must not
+                // wipe the place picked in another.
+                match self.render_state.world {
+                    WorldKind::BlueMap => {
+                        self.render_state.bm_origin = Vec3::new(-23.0, 122.0, 92.0);
+                        self.render_state.bm_yaw_deg = 16.0;
+                        self.render_state.bm_pitch_deg = -14.0;
+                        self.render_state.bm_height_offset = 0.0;
+                    }
+                    WorldKind::Village => {
+                        reset_village_camera(&mut self.render_state);
+                    }
+                    WorldKind::Voxel | WorldKind::Neon => {
+                        self.render_state.fly_offset = Vec3::ZERO;
+                        self.render_state.view_yaw_deg = 0.0;
+                        self.render_state.view_pitch_deg = 0.0;
+                    }
+                }
+                self.fly_vel = Vec3::ZERO;
+                self.save_layout();
             }
             KeyCode::ArrowUp
             | KeyCode::ArrowDown
@@ -2182,15 +2278,7 @@ impl WallPortalApp {
                     }
                 }
             }
-            KeyCode::KeyW
-            | KeyCode::KeyA
-            | KeyCode::KeyS
-            | KeyCode::KeyD
-            | KeyCode::Space
-            | KeyCode::ShiftLeft
-            | KeyCode::ShiftRight
-            | KeyCode::KeyE
-            | KeyCode::KeyQ => {
+            c if flight::is_flight_key(c) => {
                 self.held_keys.insert(code);
             }
             _ => {}
@@ -2413,8 +2501,14 @@ impl ApplicationHandler for WallPortalApp {
                 }
                 WindowEvent::KeyboardInput { event, .. } => {
                     if let PhysicalKey::Code(code) = event.physical_key {
-                        self.handle_key_input(code, event.state);
+                        self.handle_key_input(code, event.state, event.repeat);
                     }
+                }
+                WindowEvent::Focused(false) => {
+                    self.held_keys.clear();
+                    self.fly_vel = Vec3::ZERO;
+                    self.alt_held = false;
+                    self.shift_held = false;
                 }
                 WindowEvent::RedrawRequested => {
                     if self.frame_scheduled {
@@ -2451,6 +2545,18 @@ impl ApplicationHandler for WallPortalApp {
             WindowEvent::ModifiersChanged(m) => {
                 self.alt_held = m.state().alt_key();
                 self.shift_held = m.state().shift_key();
+            }
+            WindowEvent::Focused(false) => {
+                // Losing focus while holding a key must not leave the camera
+                // flying (or a drag half-finished) until focus returns.
+                self.held_keys.clear();
+                self.fly_vel = Vec3::ZERO;
+                self.alt_held = false;
+                self.shift_held = false;
+                self.drag = None;
+                self.look_drag_last = None;
+                self.look_press_start = None;
+                self.look_dragged = false;
             }
             WindowEvent::CursorMoved { position, .. } => {
                 let (win_logical, ppp) = if let Some(ref cw) = self.control_win {
@@ -2585,8 +2691,17 @@ impl ApplicationHandler for WallPortalApp {
                     return;
                 }
 
+                // While flight keys are held the hover eye tracking is paused:
+                // otherwise every mouse pixel swung the off-axis view while
+                // flying, making it hard to steer toward a place.
+                // Hover eye tracking is only for the flat/edit preview: in the
+                // 3D look mode it fought look-drag (hover and drag rotated in
+                // opposite directions, and the view jumped after each drag, or
+                // after picking a place). Alt keeps it available while editing.
+                let flying = flight::FlyInput::from_held(&self.held_keys).active();
                 if self.mouse_sim
-                    && (!self.render_state.edit_mode || self.alt_held)
+                    && !flying
+                    && (self.render_state.edit_mode || self.alt_held)
                     && !consumed_by_egui
                     && preview_rect.contains(pos)
                 {
@@ -2599,11 +2714,10 @@ impl ApplicationHandler for WallPortalApp {
                         let nx = (pos.x - preview_rect.min.x) / preview_rect.width().max(1.0) - 0.5;
                         let ny = -((pos.y - preview_rect.min.y) / preview_rect.height().max(1.0) - 0.5);
                         self.last_mouse_eye = Some(Instant::now());
-                        self.target_eye = Vec3::new(
-                            nx * 1.4 * self.tracker_gain,
-                            ny * 0.9 * self.tracker_gain,
-                            2.0,
-                        );
+                        self.pose_fast = false;
+                        // Cursor parallax is a fixed preview offset; the tracker
+                        // sensitivity slider must not amplify it.
+                        self.target_eye = Vec3::new(nx * 1.4, ny * 0.9, 2.0);
                     }
                 }
             }
@@ -2713,7 +2827,7 @@ impl ApplicationHandler for WallPortalApp {
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 if let PhysicalKey::Code(code) = event.physical_key {
-                    self.handle_key_input(code, event.state);
+                    self.handle_key_input(code, event.state, event.repeat);
                 }
             }
             WindowEvent::RedrawRequested => {
