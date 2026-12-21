@@ -268,7 +268,7 @@ fn fs_simple(in: SimpleOut) -> @location(0) vec4<f32> {
     if (scene.window_meta.w > 0.5 && in.world_pos.z > -0.001) {
         discard;
     }
-    let ndl = max(0.0, dot(in.norm, normalize(vec3<f32>(0.45, 0.8, 0.38))));
+    let ndl = max(0.0, dot(in.norm, scene.village_light.xyz));
     let lit = in.col * (0.42 + 0.65 * ndl);
     return vec4<f32>(lit, 1.0);
 }
@@ -306,7 +306,7 @@ fn fs_wall(in: SimpleOut) -> @location(0) vec4<f32> {
     // Reveal plane: plaster, shaded by normal and darkening into the wall so it
     // reads as a recess instead of a glowing edge.
     let zt = clamp(-p.z / depth, 0.0, 1.0);
-    let facing = 0.45 + 0.55 * max(0.0, dot(n, normalize(vec3<f32>(-0.35, 0.55, 0.45))));
+    let facing = 0.45 + 0.55 * max(0.0, dot(n, scene.village_light.xyz));
     let base = vec3<f32>(0.44, 0.40, 0.34) * facing;
     let shade = mix(1.0, 0.16, zt * zt);
     var col = base * shade;
@@ -393,7 +393,7 @@ fn fs_trim(in: SimpleOut) -> @location(0) vec4<f32> {
         base = trim_log(uv, n);
     }
     // Flat Minecraft-style per-face shading.
-    let ndl = max(0.0, dot(n, normalize(vec3<f32>(0.45, 0.8, 0.38))));
+    let ndl = max(0.0, dot(n, scene.village_light.xyz));
     let face = 0.58 + 0.62 * ndl;
     return vec4<f32>(base * face, 1.0);
 }
@@ -533,7 +533,7 @@ fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
 struct WeatherUniforms {
     velocity: vec4<f32>, // xyz = vel, w = size
     color: vec4<f32>,    // rgb = col, a = opacity
-    sway: vec4<f32>,     // x = sway, y = time
+    sway: vec4<f32>,     // x = sway, y = time, zw = half width/height of portal
 };
 
 @group(3) @binding(0) var<uniform> weather: WeatherUniforms;
@@ -547,15 +547,19 @@ struct WeatherOut {
 fn vs_weather(@builtin(vertex_index) vid: u32, @builtin(instance_index) iid: u32) -> WeatherOut {
     var out: WeatherOut;
     let fi = f32(iid);
-    let rx = fract(sin(fi * 12.9898) * 43758.5453) * 3.2 - 1.6;
-    let ry = fract(sin(fi * 78.233) * 24634.6345) * 2.2 - 1.1;
+    let hw = max(0.3, weather.sway.z);
+    let hh = max(0.3, weather.sway.w);
+    let span_x = hw * 2.0;
+    let span_y = hh * 2.0;
+    let rx = fract(sin(fi * 12.9898) * 43758.5453) * span_x - hw;
+    let ry = fract(sin(fi * 78.233) * 24634.6345) * span_y - hh;
     let rz = -0.08 - fract(sin(fi * 37.719) * 18341.231) * 3.2;
 
     let t = weather.sway.y;
     var p = vec3<f32>(rx, ry, rz) + weather.velocity.xyz * t;
     p.x += sin(t * 1.4 + fi) * weather.sway.x;
-    p.x = ((p.x + 1.6) % 3.2 + 3.2) % 3.2 - 1.6;
-    p.y = ((p.y + 1.1) % 2.2 + 2.2) % 2.2 - 1.1;
+    p.x = ((p.x + hw) % span_x + span_x) % span_x - hw;
+    p.y = ((p.y + hh) % span_y + span_y) % span_y - hh;
 
     var corners = array<vec2<f32>, 6>(
         vec2<f32>(-1.0, -1.0), vec2<f32>(1.0, -1.0), vec2<f32>(1.0, 1.0),

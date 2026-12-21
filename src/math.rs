@@ -76,17 +76,17 @@ fn off_axis_matrix(eye: Vec3, portal_w: f32, portal_h: f32, near: f32, far: f32)
 
 /// Solves an 8x8 linear system for the 2D projective homography mapping 4 destination
 /// points `(x, y)` in `[0..1]` screen space to the unit square `(0,0),(1,0),(1,1),(0,1)`.
-pub fn compute_homography_to_unit_square(dst: [Vec2; 4]) -> Mat3 {
+pub fn try_compute_homography_to_unit_square(dst: [Vec2; 4]) -> Option<Mat3> {
     if dst
         .iter()
         .any(|p| !p.x.is_finite() || !p.y.is_finite())
     {
-        return Mat3::IDENTITY;
+        return None;
     }
     for i in 0..4 {
         for j in (i + 1)..4 {
             if (dst[i] - dst[j]).length_squared() < 1e-12 {
-                return Mat3::IDENTITY;
+                return None;
             }
         }
     }
@@ -97,7 +97,7 @@ pub fn compute_homography_to_unit_square(dst: [Vec2; 4]) -> Mat3 {
         twice_area += p.x as f64 * q.y as f64 - p.y as f64 * q.x as f64;
     }
     if !twice_area.is_finite() || twice_area.abs() < 1e-12 {
-        return Mat3::IDENTITY;
+        return None;
     }
 
     const SRC: [[f64; 2]; 4] = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
@@ -128,7 +128,7 @@ pub fn compute_homography_to_unit_square(dst: [Vec2; 4]) -> Mat3 {
             }
         }
         if !max_val.is_finite() || max_val < 1e-9 {
-            return Mat3::IDENTITY;
+            return None;
         }
         if max_row != col {
             a.swap(col, max_row);
@@ -137,7 +137,7 @@ pub fn compute_homography_to_unit_square(dst: [Vec2; 4]) -> Mat3 {
 
         let pivot = a[col][col];
         if !pivot.is_finite() || pivot.abs() < 1e-12 {
-            return Mat3::IDENTITY;
+            return None;
         }
         for j in col..8 {
             a[col][j] /= pivot;
@@ -160,7 +160,7 @@ pub fn compute_homography_to_unit_square(dst: [Vec2; 4]) -> Mat3 {
     }
 
     if b.iter().any(|v| !v.is_finite()) {
-        return Mat3::IDENTITY;
+        return None;
     }
     let cast = [
         b[0] as f32,
@@ -174,14 +174,20 @@ pub fn compute_homography_to_unit_square(dst: [Vec2; 4]) -> Mat3 {
         1.0_f32,
     ];
     if cast.iter().any(|v| !v.is_finite()) {
-        return Mat3::IDENTITY;
+        return None;
     }
     // Column-major Mat3 from row-major homography coefficients
-    Mat3::from_cols(
+    Some(Mat3::from_cols(
         Vec3::new(cast[0], cast[1], cast[2]),
         Vec3::new(cast[3], cast[4], cast[5]),
         Vec3::new(cast[6], cast[7], cast[8]),
-    )
+    ))
+}
+
+/// Convenience wrapper returning identity for degenerate input (kept for
+/// callers/tests that want a total function).
+pub fn compute_homography_to_unit_square(dst: [Vec2; 4]) -> Mat3 {
+    try_compute_homography_to_unit_square(dst).unwrap_or(Mat3::IDENTITY)
 }
 
 #[derive(Clone, Copy, Debug)]

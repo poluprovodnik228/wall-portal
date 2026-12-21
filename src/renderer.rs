@@ -1,6 +1,8 @@
 use crate::bluemap::{BlockVertex, BlueMapAssets, LowresChunk, LowresVertex};
 use crate::mapper::{Point2, Surface, SurfaceType};
-use crate::math::{compute_atmosphere, compute_homography_to_unit_square, off_axis_view_proj};
+use crate::math::{
+    compute_atmosphere, off_axis_view_proj, try_compute_homography_to_unit_square,
+};
 use crate::model::{self, ModelChunk, ModelVertex};
 use crate::scenes::{
     build_neon_tunnel, build_sky_sphere, build_voxel_ruins, build_window_geometry, SimpleVertex,
@@ -122,6 +124,9 @@ pub struct GpuSurfaceMesh {
     pub uniform_buf: wgpu::Buffer,
     pub bind_group: wgpu::BindGroup,
     pub cached_points: Vec<Point2>,
+    /// False when the warp corners are degenerate (the homography solver
+    /// rejected them); such a surface must not be drawn as an identity quad.
+    pub valid: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -1467,8 +1472,15 @@ impl PortalRenderer {
     }
 
     pub fn resize_render_target(&mut self, width: u32, height: u32) {
-        let w = width.clamp(480, 1920);
-        let h = height.clamp(270, 1080);
+        // Scale down uniformly: clamping width/height independently distorted
+        // the aspect ratio on ultrawide projectors (e.g. 2560x1080 -> 1920x1080).
+        let w0 = width.max(1);
+        let h0 = height.max(1);
+        let scale = ((w0 as f32) / 1920.0)
+            .max((h0 as f32) / 1080.0)
+            .max(1.0);
+        let w = (((w0 as f32) / scale).round() as u32).clamp(480, 1920);
+        let h = (((h0 as f32) / scale).round() as u32).clamp(270, 1080);
         if w == self.rt_width && h == self.rt_height {
             return;
         }
@@ -1540,6 +1552,7 @@ impl PortalRenderer {
                     uniform_buf: ub,
                     bind_group: bg,
                     cached_points: s.points.clone(),
+                    valid: true,
                 });
             }
         }
@@ -1563,7 +1576,9 @@ impl PortalRenderer {
                 Vec2::from(s.warp_corners[2]),
                 Vec2::from(s.warp_corners[3]),
             ];
-            let h = compute_homography_to_unit_square(dst);
+            let h = try_compute_homography_to_unit_square(dst);
+            gs.valid = h.is_some();
+            let h = h.unwrap_or(Mat3::IDENTITY);
             // Fiducial layout shared with shaders.wgsl (fs_mapper), tracker.html
             // (getMarkerWallCorners) and the /markers print page: four ~21 cm
             // markers centred at (+-67, +-32) cm from the portal centre
@@ -1644,11 +1659,15 @@ impl PortalRenderer {
                 600.0,
             )
         };
-        let atmo = compute_atmosphere(if state.world == WorldKind::BlueMap {
+        // Non-BlueMap worlds always use full daylight: their sky/clear colour
+        // is daytime, so the sun-direction alpha must not carry BlueMap's
+        // night value into stars/dark clouds after switching worlds.
+        let sun_eff = if state.world == WorldKind::BlueMap {
             state.sun_strength
         } else {
             1.0
-        });
+        };
+        let atmo = compute_atmosphere(sun_eff);
 
         let model = match state.world {
             WorldKind::BlueMap => {
@@ -1687,15 +1706,20 @@ impl PortalRenderer {
                 let inv = glam::Mat3::from_mat4(rot).transpose();
                 ((inv * atmo.sun_dir).normalize_or_zero(), inv * Vec3::Y)
             }
-            _ => village_light_uniforms(state.village_yaw_deg, state.village_pitch_deg),
+            WorldKind::Village => village_light_uniforms_for(
+                state.village_yaw_deg,
+                state.village_pitch_deg,
+                atmo.sun_dir,
+            ),
+            _ => (atmo.sun_dir, Vec3::Y),
         };
         let (bm_sun_col, bm_sky_col, bm_night, bm_sun_tint) =
-            bluemap_lighting_uniforms(state.sun_strength);
+            bluemap_lighting_uniforms(sun_eff);
         let su = SceneUniforms {
             view_proj: vp_world.to_cols_array_2d(),
             model: model.to_cols_array_2d(),
             eye_pos: [state.eye.x, state.eye.y, state.eye.z, state.time_sec],
-            sun_dir: [atmo.sun_dir.x, atmo.sun_dir.y, atmo.sun_dir.z, state.sun_strength],
+            sun_dir: [atmo.sun_dir.x, atmo.sun_dir.y, atmo.sun_dir.z, sun_eff],
             zenith_color: [
                 atmo.zenith_color.x,
                 atmo.zenith_color.y,
@@ -1741,11 +1765,18 @@ impl PortalRenderer {
         // The window itself is always projected with the physical frustum.
         frame_su.view_proj = vp.to_cols_array_2d();
         frame_su.model = Mat4::IDENTITY.to_cols_array_2d();
+        // Frame geometry is in world space: give it the world-space light.
+        frame_su.village_light = [atmo.sun_dir.x, atmo.sun_dir.y, atmo.sun_dir.z, 0.0];
+        frame_su.village_up = [0.0, 1.0, 0.0, 0.0];
         // The wall/trim/glass are the window itself, not the world: do not clip
         // them at the wall plane.
         frame_su.window_meta[3] = 0.0;
         self.queue.write_buffer(&self.frame_uniform_buf, 0, bytemuck::bytes_of(&frame_su));
 
+        // Particle field covers the actual portal size (sway.zw = half extents)
+        // instead of the old fixed 1.6 x 0.9 m frame.
+        let half_w = (state.portal_w * 0.5).max(0.3);
+        let half_h = (state.portal_h * 0.5).max(0.3);
         let wu = match state.weather {
             WeatherKind::Off => WeatherUniforms {
                 velocity: [0.0; 4],
@@ -1755,17 +1786,17 @@ impl PortalRenderer {
             WeatherKind::Dust => WeatherUniforms {
                 velocity: [0.03, 0.06, 0.0, 0.012],
                 color: [1.0, 0.92, 0.72, 0.65],
-                sway: [0.14, state.time_sec, 0.0, 0.0],
+                sway: [0.14, state.time_sec, half_w, half_h],
             },
             WeatherKind::Rain => WeatherUniforms {
                 velocity: [-0.22, -3.6, 0.0, 0.008],
                 color: [0.72, 0.85, 1.0, 0.72],
-                sway: [0.0, state.time_sec, 0.0, 0.0],
+                sway: [0.0, state.time_sec, half_w, half_h],
             },
             WeatherKind::Snow => WeatherUniforms {
                 velocity: [0.08, -0.45, 0.0, 0.016],
                 color: [0.95, 0.97, 1.0, 0.85],
-                sway: [0.16, state.time_sec, 0.0, 0.0],
+                sway: [0.16, state.time_sec, half_w, half_h],
             },
         };
         self.queue.write_buffer(&self.weather_uniform_buf, 0, bytemuck::bytes_of(&wu));
@@ -1846,6 +1877,15 @@ impl PortalRenderer {
                     rpass.set_pipeline(&self.block_pipeline);
                     for tile in &self.hires_tiles {
                         if frustum.is_aabb_outside(tile.aabb_min, tile.aabb_max) {
+                            continue;
+                        }
+                        // LOD1 only discards for tiles inside the 32x32 hires
+                        // mask window; outside it, drawing hires would double
+                        // up with LOD1 terrain.
+                        let tsz = self.bm_tile_size.max(1e-3);
+                        let tx = ((tile.tile_min_xz[0] - self.bm_translate[0]) / tsz).round();
+                        let tz = ((tile.tile_min_xz[1] - self.bm_translate[1]) / tsz).round();
+                        if !(-16.0..=15.0).contains(&tx) || !(-16.0..=15.0).contains(&tz) {
                             continue;
                         }
                         if !tile_within_radius(tile, cam_x, cam_z, radius) {
@@ -2067,24 +2107,37 @@ impl PortalRenderer {
     /// Unprojects a preview-relative NDC point into the village model and
     /// returns the nearest triangle hit point in model coordinates.
     pub fn pick_village(&self, state: &RenderState, ndc_x: f32, ndc_y: f32) -> Option<Vec3> {
+        // Clicks on the opaque wall/trim around the aperture must not pick
+        // hidden Village geometry behind the wall.
+        if state.window_effect
+            && (ndc_x.abs() > APERTURE_X_FRAC || ndc_y.abs() > APERTURE_Y_FRAC)
+        {
+            return None;
+        }
         let gpu = self.village_gpu.as_ref()?;
         let k = state.fov_scale.clamp(0.3, 3.0);
         let vp = off_axis_view_proj(state.eye, state.portal_w * k, state.portal_h * k, 0.05, 600.0);
         let model = village_model_matrix(state);
-        let inv = (vp * model).inverse();
+        let m = vp * model;
+        let det = m.determinant();
+        if !det.is_finite() || det.abs() < 1e-12 {
+            return None;
+        }
+        let inv = m.inverse();
         let mut p0 = inv * Vec4::new(ndc_x, ndc_y, 0.0, 1.0);
         let mut p1 = inv * Vec4::new(ndc_x, ndc_y, 1.0, 1.0);
-        if p0.w.abs() < 1e-9 || p1.w.abs() < 1e-9 {
+        if !p0.is_finite() || !p1.is_finite() || p0.w.abs() < 1e-9 || p1.w.abs() < 1e-9 {
             return None;
         }
         p0 /= p0.w;
         p1 /= p1.w;
         let origin = p0.truncate();
         let dir = (p1.truncate() - origin).normalize_or_zero();
-        if dir.length_squared() < 1e-12 {
+        if !origin.is_finite() || !dir.is_finite() || dir.length_squared() < 1e-12 {
             return None;
         }
         model::raycast_model(&gpu.positions, &gpu.indices, &gpu.chunks, origin, dir)
+            .filter(|hit| hit.is_finite())
     }
 
     pub fn render_to_window(
@@ -2188,7 +2241,7 @@ impl PortalRenderer {
                         continue;
                     }
                     if let Some(gs) = self.gpu_surfaces.get(i) {
-                        if gs.vertex_count == 0 {
+                        if gs.vertex_count == 0 || !gs.valid {
                             continue;
                         }
                         rpass.set_bind_group(0, &gs.bind_group, &[]);
@@ -2319,7 +2372,11 @@ fn rect_within_radius_xz(
 /// (bm_sun_col = sun_col * sun_strength, bm_sky_col = sky_col * mix(0.25,1,s),
 ///  bm_night = night_ambient, bm_sun_tint = LOD1 sun tint).
 pub fn bluemap_lighting_uniforms(sun_strength: f32) -> (Vec3, Vec3, Vec3, Vec3) {
-    let ss = sun_strength;
+    let ss = if sun_strength.is_finite() {
+        sun_strength.clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
     let t = ((ss - 0.15) / (0.75 - 0.15)).clamp(0.0, 1.0);
     let t = t * t * (3.0 - 2.0 * t);
     let sun_col = Vec3::new(1.18, 0.72, 0.42).lerp(Vec3::new(1.12, 1.04, 0.92), t);
@@ -2334,10 +2391,23 @@ pub fn bluemap_lighting_uniforms(sun_strength: f32) -> (Vec3, Vec3, Vec3, Vec3) 
 /// so the vertex shader can light each vertex with two dot products instead of
 /// transforming every normal by a mat4.
 pub fn village_light_uniforms(yaw_deg: f32, pitch_deg: f32) -> (Vec3, Vec3) {
+    village_light_uniforms_for(
+        yaw_deg,
+        pitch_deg,
+        Vec3::new(0.38, 0.82, 0.42).normalize(),
+    )
+}
+
+/// Same as `village_light_uniforms` but using the exact world-space sun
+/// direction the sky shader draws, so model shading and sun disc agree.
+pub fn village_light_uniforms_for(
+    yaw_deg: f32,
+    pitch_deg: f32,
+    light_world: Vec3,
+) -> (Vec3, Vec3) {
     let rot = Mat4::from_rotation_x(-pitch_deg.to_radians())
         * Mat4::from_rotation_y(-yaw_deg.to_radians());
     let inv = Mat3::from_mat4(rot).transpose();
-    let light_world = Vec3::new(0.38, 0.82, 0.42).normalize();
     let light = (inv * light_world).normalize_or_zero();
     let up = inv * Vec3::Y;
     (light, up)

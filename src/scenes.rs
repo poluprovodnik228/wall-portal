@@ -399,7 +399,7 @@ pub fn build_window_geometry(portal_w: f32, portal_h: f32, depth: f32) -> Window
         0.0,
         sy_top - sh * 0.5,
         sd * 0.5 - 0.012,
-        2.0 * ap_hw + 2.0 * t + 0.04,
+        (2.0 * ap_hw + 2.0 * t + 0.04).min((w - 0.004).max(0.02)),
         sh,
         sd,
         slab_tag,
