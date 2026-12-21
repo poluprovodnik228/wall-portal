@@ -1,3 +1,4 @@
+mod android_face_server;
 mod bluemap;
 mod flight;
 mod mapper;
@@ -7,6 +8,7 @@ mod renderer;
 mod scenes;
 mod tracker_server;
 
+use android_face_server::{AndroidFaceServer, FaceSnapshot};
 use bluemap::load_bluemap_assets;
 use egui::{Color32, FontId, Pos2, Rect, Stroke, Vec2 as EguiVec2};
 use glam::{Vec2, Vec3};
@@ -194,6 +196,29 @@ struct SavedLayout {
     auto_day_cycle: Option<bool>,
     #[serde(default)]
     day_cycle_phase: Option<f32>,
+    /// Pose source. Old layout.json files without this field keep using the
+    /// browser marker tracker.
+    #[serde(default)]
+    tracking_source: TrackingSource,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum TrackingSource {
+    /// Browser page on the phone: 4 optical markers over HTTPS/WSS.
+    #[default]
+    Markers,
+    /// Native Android app: face tracking over USB/ADB TCP.
+    AndroidFace,
+}
+
+impl TrackingSource {
+    fn diag_name(self) -> &'static str {
+        match self {
+            Self::Markers => "markers",
+            Self::AndroidFace => "android_face",
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -304,6 +329,13 @@ struct WallPortalApp {
     tracker_info: TrackerServerInfo,
     tracker_rx: Receiver<TrackerEvent>,
 
+    tracking_source: TrackingSource,
+    android_face: AndroidFaceServer,
+    face_snap: FaceSnapshot,
+    face_applied_session: u64,
+    face_applied_sequence: Option<u32>,
+    face_last_apply_ms: f32,
+
     held_keys: HashSet<KeyCode>,
     drag: Option<DragState>,
     selected_point: Option<(usize, HandleKind, usize)>,
@@ -397,6 +429,7 @@ impl WallPortalApp {
         let mut fov_scale = 1.0_f32;
         let mut tracker_gain = 1.0_f32;
         let mut smoothing = 0.28;
+        let mut tracking_source = TrackingSource::Markers;
         let mut bookmarks = default_bookmarks;
 
         let bluemap_available = assets_dir.join("bluemap/manifest.json").exists();
@@ -540,6 +573,7 @@ impl WallPortalApp {
                     if let Some(v) = saved.day_cycle_phase {
                         day_cycle_phase = finite(v, day_cycle_phase).rem_euclid(std::f32::consts::TAU);
                     }
+                    tracking_source = saved.tracking_source;
                 }
                 Err(e) => {
                     eprintln!(
@@ -577,6 +611,8 @@ impl WallPortalApp {
         // flood or a stalled UI grow memory without bound.
         let (tx, rx) = channel(256);
         let tracker_info = spawn_tracker_server(assets_dir.join("web"), tx, portal_w, portal_h);
+        let android_face = AndroidFaceServer::spawn_default();
+        let face_snap = android_face.snapshot();
 
         let egui_ctx = egui::Context::default();
         configure_graphite_theme(&egui_ctx);
@@ -684,6 +720,12 @@ impl WallPortalApp {
             poses_window: 0,
             tracker_info,
             tracker_rx: rx,
+            tracking_source,
+            android_face,
+            face_snap,
+            face_applied_session: 0,
+            face_applied_sequence: None,
+            face_last_apply_ms: 0.0,
             held_keys: HashSet::new(),
             drag: None,
             selected_point: None,
@@ -745,6 +787,7 @@ impl WallPortalApp {
             view_pitch_deg: Some(self.render_state.view_pitch_deg),
             auto_day_cycle: Some(self.auto_day_cycle),
             day_cycle_phase: Some(self.day_cycle_phase),
+            tracking_source: self.tracking_source,
         };
         if let Ok(mut json) = serde_json::to_string_pretty(&saved) {
             json.push('\n');
@@ -785,6 +828,45 @@ impl WallPortalApp {
         }
     }
 
+    /// Poll the localhost Android face tracker.  The server exposes only one
+    /// latest packet, so this can never replay a backlog; stale/invalid poses
+    /// are ignored and the view simply holds the last valid eye position.
+    fn sync_android_face(&mut self) {
+        self.face_snap = self.android_face.snapshot();
+        if self.tracking_source != TrackingSource::AndroidFace {
+            return;
+        }
+        if self.face_applied_session != self.face_snap.session {
+            self.face_applied_session = self.face_snap.session;
+            self.face_applied_sequence = None;
+        }
+        let Some(latest) = self.face_snap.latest else {
+            return;
+        };
+        // The listener is local; 250 ms tolerates a couple of missed frames
+        // without freezing on a disconnect, while a fresh pose after a gap is
+        // accepted immediately (the fast follow filter is only ~10 ms).
+        if latest.received_at.elapsed() > Duration::from_millis(250) {
+            return;
+        }
+        let packet = latest.packet;
+        if !packet.pose_valid() {
+            return;
+        }
+        if self.face_applied_sequence == Some(packet.sequence) {
+            return;
+        }
+        self.face_applied_sequence = Some(packet.sequence);
+        self.face_last_apply_ms = latest.received_at.elapsed().as_secs_f32() * 1000.0;
+        self.last_phone_pose = Some(Instant::now());
+        // Face tracking is absolute metres in wall coordinates, already
+        // smoothed on the phone only lightly; use the same fast follow path
+        // as marker poses and never apply the relative-source sensitivity.
+        self.pose_fast = true;
+        self.poses_window = self.poses_window.saturating_add(1);
+        self.target_eye = Vec3::new(packet.x, packet.y, packet.z);
+    }
+
     fn drain_tracker_events(&mut self) {
         let mut save_after = false;
         while let Ok(ev) = self.tracker_rx.try_recv() {
@@ -793,6 +875,11 @@ impl WallPortalApp {
                     self.phone_count = c;
                 }
                 TrackerEvent::Pose { x, y, z, source } => {
+                    // Inactive sources must never overwrite the active eye
+                    // target, including when switching sources mid-session.
+                    if self.tracking_source != TrackingSource::Markers {
+                        continue;
+                    }
                     if !(x.is_finite() && y.is_finite() && z.is_finite()) {
                         continue;
                     }
@@ -1080,8 +1167,19 @@ impl WallPortalApp {
                     .as_ref()
                     .map(|r| (r.rt_width, r.rt_height))
                     .unwrap_or((0, 0));
+                let (face_age_ms, face_c2s_ms, face_inf_ms) = self
+                    .face_snap
+                    .latest
+                    .map(|p| {
+                        (
+                            p.received_at.elapsed().as_secs_f32() * 1000.0,
+                            p.packet.capture_to_send_ms().unwrap_or(-1.0),
+                            p.packet.inference_ms(),
+                        )
+                    })
+                    .unwrap_or((-1.0, -1.0, -1.0));
                 eprintln!(
-                    "[diag] fps={} avg={:.1} scale={:.2} rt={}x{} radius={:.0} locked={} world={:?} phones={} poses={}/s eye=({:.2},{:.2},{:.2})",
+                    "[diag] fps={} avg={:.1} scale={:.2} rt={}x{} radius={:.0} locked={} world={:?} phones={} poses={}/s eye=({:.2},{:.2},{:.2}) src={} face_conn={} face_age_ms={:.1} face_c2s_ms={:.1} face_inf_ms={:.1}",
                     self.fps_display,
                     self.fps_avg,
                     self.render_scale,
@@ -1094,7 +1192,12 @@ impl WallPortalApp {
                     poses_per_sec,
                     self.smoothed_eye.x,
                     self.smoothed_eye.y,
-                    self.smoothed_eye.z
+                    self.smoothed_eye.z,
+                    self.tracking_source.diag_name(),
+                    self.face_snap.connected,
+                    face_age_ms,
+                    face_c2s_ms,
+                    face_inf_ms
                 );
             }
         }
@@ -1204,7 +1307,10 @@ impl WallPortalApp {
         // briefly faces away must keep the last eye pose instead of swaying
         // and jumping when tracking resumes.
         if self.idle_sway {
-            let idle_phone = self.phone_count == 0;
+            let idle_phone = match self.tracking_source {
+                TrackingSource::Markers => self.phone_count == 0,
+                TrackingSource::AndroidFace => !self.face_snap.connected,
+            };
             let idle_mouse = self
                 .last_mouse_eye
                 .map(|t| now.duration_since(t).as_secs_f32() > 4.0)
@@ -2286,45 +2392,188 @@ impl WallPortalApp {
                             egui::CollapsingHeader::new("Трекинг с телефона")
                                 .default_open(true)
                                 .show(ui, |ui| {
-                                    if let Some(qr) = &self.qr_tex {
-                                        let qr_px = 88.0;
-                                        let (rect, _) = ui.allocate_exact_size(
-                                            EguiVec2::splat(qr_px),
-                                            egui::Sense::hover(),
+                                    let prev_source = self.tracking_source;
+                                    ui.horizontal(|ui| {
+                                        ui.selectable_value(
+                                            &mut self.tracking_source,
+                                            TrackingSource::Markers,
+                                            "Метки (браузер)",
                                         );
-                                        ui.painter().rect_filled(rect, 4.0, Color32::from_rgb(25, 25, 27));
-                                        ui.painter().image(
-                                            qr.id(),
-                                            rect.shrink(4.0),
-                                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                                            Color32::WHITE,
+                                        ui.selectable_value(
+                                            &mut self.tracking_source,
+                                            TrackingSource::AndroidFace,
+                                            "Лицо (USB)",
                                         );
+                                    });
+                                    if self.tracking_source != prev_source {
+                                        layout_changed = true;
+                                        // Drop state from the old source so its
+                                        // next pose cannot mix with the new one.
+                                        self.pose_fast = false;
+                                        self.last_phone_pose = None;
+                                        self.last_mouse_eye = None;
+                                        self.target_eye = self.default_eye;
+                                        self.smoothed_eye = self.default_eye;
+                                        self.face_applied_sequence = None;
+                                        self.face_applied_session = self.face_snap.session;
+                                        self.face_last_apply_ms = 0.0;
                                     }
-                                    ui.label(
-                                        egui::RichText::new(&self.tracker_info.url)
-                                            .monospace()
-                                            .size(10.5)
-                                            .color(Color32::from_rgb(161, 161, 166)),
-                                    );
-                                    if let Some(err) = self.tracker_info.error() {
+
+                                    if self.tracking_source == TrackingSource::Markers {
+                                        if let Some(qr) = &self.qr_tex {
+                                            let qr_px = 88.0;
+                                            let (rect, _) = ui.allocate_exact_size(
+                                                EguiVec2::splat(qr_px),
+                                                egui::Sense::hover(),
+                                            );
+                                            ui.painter().rect_filled(rect, 4.0, Color32::from_rgb(25, 25, 27));
+                                            ui.painter().image(
+                                                qr.id(),
+                                                rect.shrink(4.0),
+                                                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                                Color32::WHITE,
+                                            );
+                                        }
                                         ui.label(
-                                            egui::RichText::new(format!(
-                                                "Сервер трекинга недоступен: {err}"
-                                            ))
-                                            .size(10.0)
-                                            .color(Color32::from_rgb(235, 87, 87)),
+                                            egui::RichText::new(&self.tracker_info.url)
+                                                .monospace()
+                                                .size(10.5)
+                                                .color(Color32::from_rgb(161, 161, 166)),
                                         );
-                                    } else if self.tracker_info.ip == "127.0.0.1"
-                                        || self.tracker_info.ip.is_empty()
-                                    {
+                                        if let Some(err) = self.tracker_info.error() {
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "Сервер трекинга недоступен: {err}"
+                                                ))
+                                                .size(10.0)
+                                                .color(Color32::from_rgb(235, 87, 87)),
+                                            );
+                                        } else if self.tracker_info.ip == "127.0.0.1"
+                                            || self.tracker_info.ip.is_empty()
+                                        {
+                                            ui.label(
+                                                egui::RichText::new(
+                                                    "Локальный IP не найден — телефон сможет подключиться только с этого компьютера",
+                                                )
+                                                .size(10.0)
+                                                .color(Color32::from_rgb(229, 160, 64)),
+                                            );
+                                        }
+                                        if self.phone_count > 0 {
+                                            let stale = self
+                                                .last_phone_pose
+                                                .map(|t| t.elapsed().as_secs_f32() > 2.0)
+                                                .unwrap_or(true);
+                                            if stale {
+                                                ui.label(
+                                                    egui::RichText::new(
+                                                        "Телефон онлайн, позы не приходят — проверьте камеру/метки",
+                                                    )
+                                                    .size(10.0)
+                                                    .color(Color32::from_rgb(229, 160, 64)),
+                                                );
+                                            }
+                                        }
+                                    } else {
+                                        // Native Android face tracker over adb reverse.
                                         ui.label(
-                                            egui::RichText::new(
-                                                "Локальный IP не найден — телефон сможет подключиться только с этого компьютера",
-                                            )
-                                            .size(10.0)
-                                            .color(Color32::from_rgb(229, 160, 64)),
+                                            egui::RichText::new("USB: adb reverse tcp:3445 tcp:3445")
+                                                .monospace()
+                                                .size(10.5)
+                                                .color(Color32::from_rgb(161, 161, 166)),
                                         );
+                                        if let Some(err) = self.face_snap.listener_error.clone() {
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "Android-трекер недоступен: {err}"
+                                                ))
+                                                .size(10.0)
+                                                .color(Color32::from_rgb(235, 87, 87)),
+                                            );
+                                        } else if !self.face_snap.connected {
+                                            ui.label(
+                                                egui::RichText::new(
+                                                    "Телефон не подключён — запустите приложение и adb reverse",
+                                                )
+                                                .size(10.0)
+                                                .color(Color32::from_rgb(229, 160, 64)),
+                                            );
+                                        } else if let Some(latest) = self.face_snap.latest {
+                                            let p = latest.packet;
+                                            let age_ms = latest.received_at.elapsed().as_secs_f32() * 1000.0;
+                                            let face_txt = if p.face_valid() {
+                                                "лицо найдено"
+                                            } else {
+                                                "лицо потеряно"
+                                            };
+                                            let cal_txt = if p.calibrated() {
+                                                "калибровка есть"
+                                            } else {
+                                                "нет калибровки"
+                                            };
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "Подключено · {} · {}",
+                                                    face_txt, cal_txt
+                                                ))
+                                                .size(10.5)
+                                                .color(if p.pose_valid() {
+                                                    Color32::from_rgb(112, 201, 130)
+                                                } else {
+                                                    Color32::from_rgb(229, 160, 64)
+                                                }),
+                                            );
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "Камера {:.1} FPS · детект {:.1} мс ({:.1}/с)",
+                                                    p.camera_fps(),
+                                                    p.inference_ms(),
+                                                    p.inference_fps()
+                                                ))
+                                                .monospace()
+                                                .size(10.0),
+                                            );
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "capture→send {:.1} мс · получено→применение {:.1} мс",
+                                                    p.capture_to_send_ms().unwrap_or(-1.0),
+                                                    self.face_last_apply_ms
+                                                ))
+                                                .monospace()
+                                                .size(10.0),
+                                            );
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "seq {} · возраст позы {:.0} мс · пакетов {} (дублей {}, ошибок {})",
+                                                    p.sequence,
+                                                    age_ms,
+                                                    self.face_snap.packets_received,
+                                                    self.face_snap.duplicates,
+                                                    self.face_snap.rejected
+                                                ))
+                                                .size(9.5)
+                                                .color(Color32::from_rgb(133, 133, 139)),
+                                            );
+                                            if age_ms > 300.0 {
+                                                ui.label(
+                                                    egui::RichText::new(
+                                                        "Позы устарели — проверьте камеру и USB/ADB",
+                                                    )
+                                                    .size(10.0)
+                                                    .color(Color32::from_rgb(229, 160, 64)),
+                                                );
+                                            }
+                                        } else {
+                                            ui.label(
+                                                egui::RichText::new(
+                                                    "Подключено, но позы ещё не приходят",
+                                                )
+                                                .size(10.0)
+                                                .color(Color32::from_rgb(229, 160, 64)),
+                                            );
+                                        }
                                     }
+
                                     ui.label(
                                         egui::RichText::new(format!(
                                             "X {:.2}  Y {:.2}  Z {:.2}",
@@ -2333,24 +2582,16 @@ impl WallPortalApp {
                                         .monospace()
                                         .size(11.0),
                                     );
-                                    if self.phone_count > 0 {
-                                        let stale = self
-                                            .last_phone_pose
-                                            .map(|t| t.elapsed().as_secs_f32() > 2.0)
-                                            .unwrap_or(true);
-                                        if stale {
-                                            ui.label(
-                                                egui::RichText::new(
-                                                    "Телефон онлайн, позы не приходят — проверьте камеру/метки",
-                                                )
-                                                .size(10.0)
-                                                .color(Color32::from_rgb(229, 160, 64)),
-                                            );
-                                        }
-                                    }
                                     ui.checkbox(&mut self.mouse_sim, "Мышь на превью");
                                     ui.checkbox(&mut self.idle_sway, "Дыхание в покое");
-                                    if ui.add(egui::Slider::new(&mut self.tracker_gain, 0.3..=4.0).text("Чувствит.")).changed() {
+                                    if self.tracking_source == TrackingSource::Markers
+                                        && ui
+                                            .add(
+                                                egui::Slider::new(&mut self.tracker_gain, 0.3..=4.0)
+                                                    .text("Чувствит."),
+                                            )
+                                            .changed()
+                                    {
                                         layout_changed = true;
                                     }
                                     if ui.add(egui::Slider::new(&mut self.smoothing, 0.05..=1.0).text("Плавность")).changed() {
@@ -2727,6 +2968,7 @@ impl WallPortalApp {
             });
             if !control_drawable0 && !projector_drawable0 {
                 self.drain_tracker_events();
+                self.sync_android_face();
                 self.tick_simulation();
                 return;
             }
@@ -2736,6 +2978,7 @@ impl WallPortalApp {
             // no longer includes UI layout time.
             let egui_out = self.build_egui_ui(event_loop);
             self.drain_tracker_events();
+            self.sync_android_face();
             self.tick_simulation();
             self.apply_render_scale();
             let control_drawable = self.control_win.as_ref().is_some_and(|cw| {
@@ -3310,11 +3553,22 @@ impl ApplicationHandler for WallPortalApp {
                     && !consumed_by_egui
                     && preview_rect.contains(pos)
                 {
-                    let fresh_phone = self.phone_count > 0
-                        && self
-                            .last_phone_pose
-                            .map(|t| t.elapsed().as_secs_f32() < 1.5)
-                            .unwrap_or(false);
+                    let fresh_phone = match self.tracking_source {
+                        TrackingSource::Markers => {
+                            self.phone_count > 0
+                                && self
+                                    .last_phone_pose
+                                    .map(|t| t.elapsed().as_secs_f32() < 1.5)
+                                    .unwrap_or(false)
+                        }
+                        TrackingSource::AndroidFace => {
+                            self.face_snap.connected
+                                && self
+                                    .last_phone_pose
+                                    .map(|t| t.elapsed().as_secs_f32() < 1.5)
+                                    .unwrap_or(false)
+                        }
+                    };
                     if !fresh_phone {
                         let nx = (pos.x - preview_rect.min.x) / preview_rect.width().max(1.0) - 0.5;
                         let ny = -((pos.y - preview_rect.min.y) / preview_rect.height().max(1.0) - 0.5);
@@ -3568,6 +3822,56 @@ mod layout_sanitize_tests {
         let r = q.input_rect;
         assert!(r.w.is_finite() && r.h.is_finite());
         assert!(r.x + r.w <= 1.0001 && r.y + r.h <= 1.0001 && r.x >= 0.0 && r.y >= 0.0);
+    }
+
+    #[test]
+    fn layout_tracking_source_defaults_to_markers_and_roundtrips() {
+        let old: SavedLayout = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.tracking_source, TrackingSource::Markers);
+        let face: TrackingSource = serde_json::from_str("\"android_face\"").unwrap();
+        assert_eq!(face, TrackingSource::AndroidFace);
+        assert_eq!(
+            serde_json::to_string(&TrackingSource::AndroidFace).unwrap(),
+            "\"android_face\""
+        );
+        let mut saved = serde_json::to_value(SavedLayout {
+            surfaces: Vec::new(),
+            portal_w: 1.6,
+            portal_h: 0.9,
+            show_virtual_frame: false,
+            tracker_gain: 1.0,
+            smoothing: 0.28,
+            bookmarks: Vec::new(),
+            fly_offset: None,
+            view_yaw_deg: None,
+            view_pitch_deg: None,
+            world: None,
+            weather: None,
+            quality_mode: None,
+            bm_origin: None,
+            bm_yaw_deg: None,
+            bm_pitch_deg: None,
+            bm_height_offset: None,
+            bm_scale: None,
+            bm_hires_radius: None,
+            sun_strength: None,
+            shader_enabled: None,
+            window_effect: None,
+            window_depth: None,
+            bm_fog: None,
+            village_pos: None,
+            village_yaw_deg: None,
+            village_pitch_deg: None,
+            village_scale: None,
+            fov_scale: None,
+            auto_day_cycle: None,
+            day_cycle_phase: None,
+            tracking_source: TrackingSource::AndroidFace,
+        })
+        .unwrap();
+        assert_eq!(saved["tracking_source"], "android_face");
+        saved["tracking_source"] = serde_json::Value::String("unknown".into());
+        assert!(serde_json::from_value::<SavedLayout>(saved).is_err());
     }
 
     #[test]
