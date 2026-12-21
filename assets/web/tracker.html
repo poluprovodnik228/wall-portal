@@ -801,8 +801,12 @@
       try {
         dot.setPointerCapture(e.pointerId);
       } catch {
-        // Without capture, pointerup outside the dot would be lost; window
-        // fallback listeners below still end the drag.
+        // Without capture a release outside the window would be lost and
+        // leave the drag state stuck; abort this gesture instead.
+        mapDrag = -1;
+        mapPointerId = null;
+        mapDragOrig = null;
+        return;
       }
       e.preventDefault();
     }
@@ -871,9 +875,14 @@
     }
     touchpad.addEventListener('pointerdown', (e) => {
       if (touchPointerId !== null) return;
-      touching = true;
       touchPointerId = e.pointerId;
-      try { touchpad.setPointerCapture(e.pointerId); } catch {}
+      try {
+        touchpad.setPointerCapture(e.pointerId);
+      } catch {
+        touchPointerId = null;
+        return;
+      }
+      touching = true;
       handleTouchPad(e.clientX, e.clientY);
     });
     touchpad.addEventListener('pointermove', (e) => {
@@ -1715,6 +1724,7 @@
     btnCam.addEventListener('click', async () => {
       if (camStream || camStarting) {
         stopCameraTracker();
+        camStatus.textContent = 'Камера выключена';
         return;
       }
       if (!navigator.mediaDevices?.getUserMedia) {
