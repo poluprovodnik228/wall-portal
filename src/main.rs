@@ -50,7 +50,11 @@ fn path_is_writable(p: &std::path::Path) -> bool {
 }
 
 fn dir_is_writable(dir: &std::path::Path) -> bool {
-    let probe = dir.join(format!(".wp-write-test-{}", std::process::id()));
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let probe = dir.join(format!(".wp-write-test-{}-{stamp}", std::process::id()));
     match std::fs::OpenOptions::new().write(true).create_new(true).open(&probe) {
         Ok(_) => {
             let _ = std::fs::remove_file(&probe);
@@ -113,15 +117,41 @@ struct Bookmark {
     pitch_deg: f32,
 }
 
+fn default_portal_w() -> f32 {
+    1.6
+}
+fn default_portal_h() -> f32 {
+    0.9
+}
+fn default_tracker_gain() -> f32 {
+    1.0
+}
+fn default_smoothing() -> f32 {
+    0.28
+}
+
 #[derive(Serialize, Deserialize)]
 struct SavedLayout {
+    #[serde(default)]
     surfaces: Vec<Surface>,
+    #[serde(default = "default_portal_w")]
     portal_w: f32,
+    #[serde(default = "default_portal_h")]
     portal_h: f32,
+    #[serde(default)]
     show_virtual_frame: bool,
+    #[serde(default = "default_tracker_gain")]
     tracker_gain: f32,
+    #[serde(default = "default_smoothing")]
     smoothing: f32,
+    #[serde(default)]
     bookmarks: Vec<Bookmark>,
+    #[serde(default)]
+    fly_offset: Option<[f32; 3]>,
+    #[serde(default)]
+    view_yaw_deg: Option<f32>,
+    #[serde(default)]
+    view_pitch_deg: Option<f32>,
     #[serde(default)]
     world: Option<WorldKind>,
     #[serde(default)]
@@ -225,6 +255,11 @@ struct WallPortalApp {
     projector_win: Option<WindowSurface>,
     hdmi_monitor_name: Option<String>,
     user_closed_projector: bool,
+    /// Backoff after a failed projector open so auto-detection does not flash
+    /// a fullscreen window every 1.5 s.
+    projector_retry_at: Option<Instant>,
+    control_occluded: bool,
+    projector_occluded: bool,
     last_hdmi_check: Instant,
     /// Next time a frame should be rendered (paced to the display refresh).
     next_frame_at: Instant,
@@ -360,6 +395,9 @@ impl WallPortalApp {
         let mut village_yaw_deg = 0.0_f32;
         let mut village_pitch_deg = -12.0_f32;
         let mut village_scale = 0.25_f32;
+        let mut fly_offset = Vec3::ZERO;
+        let mut view_yaw_deg = 0.0_f32;
+        let mut view_pitch_deg = 0.0_f32;
         let mut fov_scale = 1.0_f32;
         let mut tracker_gain = 1.0_f32;
         let mut smoothing = 0.28;
@@ -417,7 +455,7 @@ impl WallPortalApp {
                         })
                         .map(|b| Bookmark {
                             yaw_deg: wrap_deg(b.yaw_deg),
-                            pitch_deg: b.pitch_deg.clamp(-89.0, 89.0),
+                            pitch_deg: b.pitch_deg.clamp(-75.0, 65.0),
                             ..b
                         })
                         .collect();
@@ -442,7 +480,8 @@ impl WallPortalApp {
                         bm_yaw_deg = wrap_deg(finite(v, bm_yaw_deg));
                     }
                     if let Some(v) = saved.bm_pitch_deg {
-                        bm_pitch_deg = finite(v, bm_pitch_deg).clamp(-89.0, 89.0);
+                        // Same range as the slider and drag look.
+                        bm_pitch_deg = finite(v, bm_pitch_deg).clamp(-75.0, 65.0);
                     }
                     if let Some(v) = saved.bm_height_offset {
                         bm_height_offset = finite(v, bm_height_offset).clamp(-100.0, 100.0);
@@ -489,6 +528,15 @@ impl WallPortalApp {
                     }
                     if let Some(v) = saved.fov_scale {
                         fov_scale = finite(v, fov_scale).clamp(0.3, 3.0);
+                    }
+                    if let Some(o) = saved.fly_offset {
+                        fly_offset = finite_vec(o, fly_offset);
+                    }
+                    if let Some(v) = saved.view_yaw_deg {
+                        view_yaw_deg = wrap_deg(finite(v, view_yaw_deg));
+                    }
+                    if let Some(v) = saved.view_pitch_deg {
+                        view_pitch_deg = finite(v, view_pitch_deg).clamp(-60.0, 60.0);
                     }
                     if let Some(v) = saved.auto_day_cycle {
                         auto_day_cycle = v;
@@ -569,6 +617,9 @@ impl WallPortalApp {
             projector_win: None,
             hdmi_monitor_name: None,
             user_closed_projector: false,
+            projector_retry_at: None,
+            control_occluded: false,
+            projector_occluded: false,
             last_hdmi_check: Instant::now(),
             next_frame_at: Instant::now(),
             refresh_hz: 60.0,
@@ -612,9 +663,9 @@ impl WallPortalApp {
                 village_pitch_deg,
                 village_scale,
                 fov_scale,
-                fly_offset: Vec3::ZERO,
-                view_yaw_deg: 0.0,
-                view_pitch_deg: 0.0,
+                fly_offset,
+                view_yaw_deg,
+                view_pitch_deg,
             },
             edit_warp_corners: false,
             panel_visible: true,
@@ -664,7 +715,7 @@ impl WallPortalApp {
         }
     }
 
-    fn save_layout(&self) {
+    fn save_layout(&self) -> bool {
         let saved = SavedLayout {
             surfaces: self.surfaces.clone(),
             portal_w: self.render_state.portal_w,
@@ -692,6 +743,9 @@ impl WallPortalApp {
             village_pitch_deg: Some(self.render_state.village_pitch_deg),
             village_scale: Some(self.render_state.village_scale),
             fov_scale: Some(self.render_state.fov_scale),
+            fly_offset: Some(self.render_state.fly_offset.to_array()),
+            view_yaw_deg: Some(self.render_state.view_yaw_deg),
+            view_pitch_deg: Some(self.render_state.view_pitch_deg),
             auto_day_cycle: Some(self.auto_day_cycle),
             day_cycle_phase: Some(self.day_cycle_phase),
         };
@@ -716,6 +770,21 @@ impl WallPortalApp {
                     self.layout_path.display()
                 ));
             }
+            ok
+        } else {
+            false
+        }
+    }
+
+    /// Mark layout dirty and save at most ~4 times/second; failed writes keep
+    /// the pending flag so tick_simulation retries instead of losing changes.
+    fn queue_layout_save(&mut self) {
+        self.layout_save_pending = true;
+        if self.last_layout_save.elapsed() >= Duration::from_millis(250) {
+            if self.save_layout() {
+                self.layout_save_pending = false;
+            }
+            self.last_layout_save = Instant::now();
         }
     }
 
@@ -772,13 +841,21 @@ impl WallPortalApp {
                         if area > 1e-4 {
                             let sel = self.render_state.selected_idx;
                             if let Some(surf) = self.surfaces.get_mut(sel) {
-                                if surf.points.len() == 4 {
-                                    surf.points = corners.to_vec();
-                                    surf.sync_quad_warp();
-                                } else {
-                                    surf.warp_corners = corners;
+                                if surf.surface_type != SurfaceType::Mask {
+                                    if surf.points.len() == 4 {
+                                        surf.points = corners.to_vec();
+                                        if surf.surface_type == SurfaceType::Quad {
+                                            surf.sync_quad_warp();
+                                        } else {
+                                            // Four-corner polygon: align both the
+                                            // outline and the texture quad.
+                                            surf.warp_corners = corners;
+                                        }
+                                    } else {
+                                        surf.warp_corners = corners;
+                                    }
+                                    save_after = true;
                                 }
-                                save_after = true;
                             }
                         }
                     }
@@ -845,18 +922,16 @@ impl WallPortalApp {
         if save_after {
             // Coalesce bursts (a phone dragging corners at 60 Hz) into at most
             // one layout write every 250 ms; tick_simulation flushes the rest.
-            self.layout_save_pending = true;
-            if self.last_layout_save.elapsed() >= Duration::from_millis(250) {
-                self.save_layout();
-                self.layout_save_pending = false;
-                self.last_layout_save = Instant::now();
-            }
+            self.queue_layout_save();
         }
     }
 
     /// Left click on the village model in look mode: center the clicked spot
     /// (and move a bit closer) so it becomes the window view location.
     fn pick_village_at(&mut self, preview_rect: Rect) {
+        if !self.show_laptop_preview {
+            return;
+        }
         let Some(ref renderer) = self.renderer else {
             return;
         };
@@ -876,7 +951,7 @@ impl WallPortalApp {
         // Close picks should move closer instead of jumping to the old 5-unit
         // minimum (which pushed the camera away from near buildings).
         let focus = (dist * 0.55).clamp(1.5, 26.0);
-        self.render_state.village_pos = renderer::village_focus_pos(
+        let new_pos = renderer::village_focus_pos(
             hit,
             self.render_state.village_yaw_deg,
             self.render_state.village_pitch_deg,
@@ -884,6 +959,10 @@ impl WallPortalApp {
             self.render_state.village_scale,
             focus,
         );
+        if !new_pos.is_finite() {
+            return;
+        }
+        self.render_state.village_pos = new_pos;
         self.save_layout();
     }
 
@@ -939,8 +1018,9 @@ impl WallPortalApp {
         }
         if self.layout_save_pending && self.last_layout_save.elapsed() >= Duration::from_millis(250)
         {
-            self.save_layout();
-            self.layout_save_pending = false;
+            if self.save_layout() {
+                self.layout_save_pending = false;
+            }
             self.last_layout_save = now;
         }
 
@@ -1035,15 +1115,11 @@ impl WallPortalApp {
             self.render_state.bm_origin = f.from_origin.lerp(f.to_origin, t);
             self.render_state.bm_yaw_deg =
                 ((f.from_yaw + dyaw * t + 180.0).rem_euclid(360.0)) - 180.0;
-            self.render_state.bm_pitch_deg = f.from_pitch + (f.to_pitch - f.from_pitch) * t;
+            self.render_state.bm_pitch_deg = (f.from_pitch + (f.to_pitch - f.from_pitch) * t)
+                .clamp(-75.0, 65.0);
             if t_raw >= 1.0 {
                 // Persist the bookmark arrival position.
-                self.layout_save_pending = true;
-                if self.last_layout_save.elapsed() >= Duration::from_millis(250) {
-                    self.save_layout();
-                    self.layout_save_pending = false;
-                    self.last_layout_save = now;
-                }
+                self.queue_layout_save();
             } else {
                 self.flight = Some(f);
             }
@@ -1063,7 +1139,13 @@ impl WallPortalApp {
             self.fly_vel_world = self.render_state.world;
             self.fly_vel = Vec3::ZERO;
         }
-        let fly_input = flight::FlyInput::from_held(&self.held_keys);
+        // Editing uses arrows/Shift for 10 px point nudging; never fly the
+        // camera while in edit mode.
+        let fly_input = if self.render_state.edit_mode {
+            flight::FlyInput::default()
+        } else {
+            flight::FlyInput::from_held(&self.held_keys)
+        };
         if fly_input.active() {
             self.flight = None;
         }
@@ -1116,7 +1198,7 @@ impl WallPortalApp {
                 self.fly_vel = Vec3::ZERO;
                 if was_flying {
                     // Persist the place the user flew to once motion settles.
-                    self.save_layout();
+                    self.queue_layout_save();
                 }
             }
         }
@@ -1131,6 +1213,7 @@ impl WallPortalApp {
                 .map(|t| now.duration_since(t).as_secs_f32() > 4.0)
                 .unwrap_or(true);
             if idle_phone && idle_mouse {
+                self.pose_fast = false;
                 self.target_eye.x = (elapsed * 0.45).sin() * 0.14;
                 self.target_eye.y = (elapsed * 0.72).sin() * 0.04;
                 self.target_eye.z = self.default_eye.z + (elapsed * 0.35).cos() * 0.08;
@@ -1138,10 +1221,14 @@ impl WallPortalApp {
         }
 
         // dt-independent damping. Marker poses are already filtered on the
-        // phone, so they only get a light follow filter (tau ~22 ms instead
-        // of ~85 ms); raw mouse/touch/WebXR sources keep the full smoothing.
+        // phone, so they get a faster follow filter, but still scaled by the
+        // smoothness slider (the old hard 45/s floor made the slider dead).
         let base_rate = self.smoothing * 42.0;
-        let rate = if self.pose_fast { base_rate.max(45.0) } else { base_rate };
+        let rate = if self.pose_fast {
+            base_rate * 2.5 + 8.0
+        } else {
+            base_rate
+        };
         let alpha = 1.0 - (-rate * dt).exp();
         if !self.target_eye.is_finite() {
             self.target_eye = self.default_eye;
@@ -1259,7 +1346,7 @@ impl WallPortalApp {
         let sel = self.render_state.selected_idx;
 
         if let (Some(in_stage), Some(s)) = (input_rect_stage, self.surfaces.get(sel)) {
-            if s.surface_type != SurfaceType::Mask && in_stage.contains(pos) {
+            if s.surface_type != SurfaceType::Mask && in_stage.expand(radius).contains(pos) {
                 let iw = in_stage.width().max(1.0);
                 let ih = in_stage.height().max(1.0);
                 let ix = in_stage.min.x;
@@ -1722,6 +1809,8 @@ impl WallPortalApp {
 
                                     self.surfaces = vec![l, r];
                                     self.render_state.selected_idx = 0;
+                                    self.selected_point = None;
+                                    self.drag = None;
                                     layout_changed = true;
                                 }
                             });
@@ -1872,9 +1961,21 @@ impl WallPortalApp {
                                         p.x = (p.x + 0.03).min(0.98);
                                         p.y = (p.y + 0.03).min(0.98);
                                     }
-                                    copy.sync_quad_warp();
+                                    if copy.surface_type == SurfaceType::Polygon {
+                                        // sync_quad_warp is a no-op for polygons;
+                                        // shift its perspective corners too or the
+                                        // copy renders exactly on top of the original.
+                                        for p in &mut copy.warp_corners {
+                                            p.x = (p.x + 0.03).min(0.98);
+                                            p.y = (p.y + 0.03).min(0.98);
+                                        }
+                                    } else {
+                                        copy.sync_quad_warp();
+                                    }
                                     self.surfaces.push(copy);
                                     self.render_state.selected_idx = self.surfaces.len() - 1;
+                                    self.selected_point = None;
+                                    self.drag = None;
                                     layout_changed = true;
                                 }
                             }
@@ -1882,6 +1983,7 @@ impl WallPortalApp {
                                 self.surfaces.remove(di);
                                 self.render_state.selected_idx = 0;
                                 self.selected_point = None;
+                                self.drag = None;
                                 layout_changed = true;
                             }
 
@@ -2257,6 +2359,8 @@ impl WallPortalApp {
                                     if ui.button("Сбросить взгляд").clicked() {
                                         self.target_eye = self.default_eye;
                                         self.smoothed_eye = self.default_eye;
+                                        self.last_mouse_eye = None;
+                                        self.pose_fast = false;
                                     }
                                 });
 
@@ -2276,7 +2380,7 @@ impl WallPortalApp {
         // DragValue fields impossible to type into.
 
         if layout_changed {
-            self.save_layout();
+            self.queue_layout_save();
         }
         if open_projector_requested {
             self.toggle_projector_window(event_loop);
@@ -2328,14 +2432,35 @@ impl WallPortalApp {
                 }
             }
         }
-        // Wayland fallback where primary_monitor() / current_monitor() can both be None initially
+        // Wayland fallback where primary_monitor() / current_monitor() can both
+        // be None initially. Never guess an unnamed/internal panel: opening a
+        // fullscreen "projector" on the laptop display itself is worse than
+        // waiting for a named external output.
+        let same = |mon: &winit::monitor::MonitorHandle, known: &winit::monitor::MonitorHandle| {
+            mon.position() == known.position()
+                && mon.size() == known.size()
+                && mon.name() == known.name()
+        };
         for mon in &monitors {
-            let n = mon.name().unwrap_or_default();
-            if !n.starts_with("eDP") && !n.starts_with("LVDS") && !n.contains("Built-in") {
-                return Some(mon.clone());
+            if primary.as_ref().is_some_and(|p| same(mon, p)) {
+                continue;
             }
+            if ctrl_mon.as_ref().is_some_and(|c| same(mon, c)) {
+                continue;
+            }
+            let Some(n) = mon.name() else { continue };
+            if n.is_empty()
+                || n.starts_with("eDP")
+                || n.starts_with("LVDS")
+                || n.starts_with("DSI")
+                || n.contains("Built-in")
+                || n.starts_with("HEADLESS")
+            {
+                continue;
+            }
+            return Some(mon.clone());
         }
-        monitors.into_iter().nth(1)
+        None
     }
 
     fn open_projector_window(&mut self, event_loop: &ActiveEventLoop, focus_control_back: bool) {
@@ -2408,6 +2533,7 @@ impl WallPortalApp {
                     match r.create_window_surface(win, false) {
                         Ok(surf) => {
                             self.projector_win = Some(surf);
+                            self.projector_retry_at = None;
                             // Pace to the projector only once it is actually open.
                             if let Some(hz) = ext_mon
                                 .as_ref()
@@ -2421,8 +2547,12 @@ impl WallPortalApp {
                         Err(e) => {
                             log_diag(&format!("[projector surface error] {e}"));
                             eprintln!("[projector surface error] {e}");
+                            self.projector_retry_at =
+                                Some(Instant::now() + Duration::from_secs(10));
                         }
                     }
+                } else {
+                    self.projector_retry_at = Some(Instant::now() + Duration::from_secs(10));
                 }
                 if focus_control_back {
                     if let Some(ref cw) = self.control_win {
@@ -2432,6 +2562,7 @@ impl WallPortalApp {
             }
             Err(e) => {
                 log_diag(&format!("[open_projector_window error] {e:?}"));
+                self.projector_retry_at = Some(Instant::now() + Duration::from_secs(10));
             }
         }
     }
@@ -2467,7 +2598,13 @@ impl WallPortalApp {
         self.open_projector_window(event_loop, true);
     }
 
-    fn handle_key_input(&mut self, code: KeyCode, state: ElementState, repeat: bool) {
+    fn handle_key_input(
+        &mut self,
+        code: KeyCode,
+        state: ElementState,
+        repeat: bool,
+        from_projector: bool,
+    ) {
         if state == ElementState::Released {
             self.held_keys.remove(&code);
             return;
@@ -2478,7 +2615,14 @@ impl WallPortalApp {
         if code == KeyCode::Tab {
             if !repeat {
                 self.egui_ctx.memory_mut(|m| m.stop_text_input());
-                self.render_state.edit_mode = !self.render_state.edit_mode;
+                let was_edit = self.render_state.edit_mode;
+                self.render_state.edit_mode = !was_edit;
+                // Leaving edit mode must not keep the stale hover parallax.
+                if was_edit && self.last_mouse_eye.is_some() {
+                    self.target_eye = self.default_eye;
+                    self.last_mouse_eye = None;
+                    self.pose_fast = false;
+                }
             }
             return;
         }
@@ -2514,6 +2658,10 @@ impl WallPortalApp {
                 self.render_state.show_markers = !self.render_state.show_markers;
             }
             KeyCode::KeyF => {
+                // F on the projector must not fullscreen the laptop window.
+                if from_projector {
+                    return;
+                }
                 if let Some(ref cw) = self.control_win {
                     let fs = cw.window.fullscreen().is_some();
                     cw.window.set_fullscreen(if fs {
@@ -2544,7 +2692,7 @@ impl WallPortalApp {
                 }
                 self.fly_vel = Vec3::ZERO;
                 self.flight = None;
-                self.save_layout();
+                self.queue_layout_save();
             }
             KeyCode::ArrowUp
             | KeyCode::ArrowDown
@@ -2581,7 +2729,7 @@ impl WallPortalApp {
                                     s.points[idx].y = (s.points[idx].y + dy).clamp(0.0, 1.0);
                                     s.sync_quad_warp();
                                 }
-                                self.save_layout();
+                                self.queue_layout_save();
                             }
                         }
                     }
@@ -2602,11 +2750,11 @@ impl WallPortalApp {
             // skip all GPU work when there is no drawable target at all.
             let control_drawable = self.control_win.as_ref().is_some_and(|cw| {
                 let s = cw.window.inner_size();
-                s.width > 0 && s.height > 0
+                s.width > 0 && s.height > 0 && !self.control_occluded
             });
             let projector_drawable = self.projector_win.as_ref().is_some_and(|pw| {
                 let s = pw.window.inner_size();
-                s.width > 0 && s.height > 0
+                s.width > 0 && s.height > 0 && !self.projector_occluded
             });
             if !control_drawable && !projector_drawable {
                 return;
@@ -2714,35 +2862,39 @@ fn sanitize_surfaces(list: Vec<Surface>) -> Vec<Surface> {
         x: finite(p.x, 0.0).clamp(0.0, 1.0),
         y: finite(p.y, 0.0).clamp(0.0, 1.0),
     };
+    let fresh_shape = |s: &Surface| -> Surface {
+        match s.surface_type {
+            SurfaceType::Mask => Surface::new_mask(s.id.clone(), s.name.clone()),
+            SurfaceType::Polygon => {
+                let mut p = Surface::new_quad(s.id.clone(), s.name.clone());
+                p.surface_type = SurfaceType::Polygon;
+                p
+            }
+            SurfaceType::Quad => Surface::new_quad(s.id.clone(), s.name.clone()),
+        }
+    };
     let mut out = Vec::with_capacity(list.len());
     for mut s in list {
         if !s.points.iter().all(valid_pt) {
-            // Keep the surface but drop the broken geometry: fall back to its
-            // default shape rather than discarding the user's layer entirely.
-            let fresh = if s.surface_type == SurfaceType::Mask {
-                Surface::new_mask(s.id.clone(), s.name.clone())
-            } else {
-                Surface::new_quad(s.id.clone(), s.name.clone())
-            };
+            // Keep the surface type and fall back to a valid default shape
+            // rather than turning a broken polygon into a fullscreen quad.
+            let fresh = fresh_shape(&s);
             s.points = fresh.points;
             s.warp_corners = fresh.warp_corners;
-            s.surface_type = fresh.surface_type;
         }
         match s.surface_type {
             SurfaceType::Quad | SurfaceType::Mask => {
                 if s.points.len() < 4 {
-                    let fresh = if s.surface_type == SurfaceType::Mask {
-                        Surface::new_mask(s.id.clone(), s.name.clone())
-                    } else {
-                        Surface::new_quad(s.id.clone(), s.name.clone())
-                    };
+                    let fresh = fresh_shape(&s);
                     s.points = fresh.points;
                     s.warp_corners = fresh.warp_corners;
                 }
             }
             SurfaceType::Polygon => {
                 if s.points.len() < 3 {
-                    continue;
+                    let fresh = fresh_shape(&s);
+                    s.points = fresh.points;
+                    s.warp_corners = fresh.warp_corners;
                 }
             }
         }
@@ -2763,8 +2915,8 @@ fn sanitize_surfaces(list: Vec<Surface>) -> Vec<Surface> {
         s.opacity = finite(s.opacity, 1.0).clamp(0.0, 1.0);
         s.uv_rot %= 4;
         let r = &mut s.input_rect;
-        r.w = finite(r.w, 1.0).clamp(0.01, 1.0);
-        r.h = finite(r.h, 1.0).clamp(0.01, 1.0);
+        r.w = finite(r.w, 1.0).clamp(0.05, 1.0);
+        r.h = finite(r.h, 1.0).clamp(0.05, 1.0);
         r.x = finite(r.x, 0.0).clamp(0.0, 1.0 - r.w);
         r.y = finite(r.y, 0.0).clamp(0.0, 1.0 - r.h);
         out.push(s);
@@ -2932,9 +3084,12 @@ impl ApplicationHandler for WallPortalApp {
                     }
                     self.apply_render_scale();
                 }
+                WindowEvent::Occluded(v) => {
+                    self.projector_occluded = v;
+                }
                 WindowEvent::KeyboardInput { event, .. } => {
                     if let PhysicalKey::Code(code) = event.physical_key {
-                        self.handle_key_input(code, event.state, event.repeat);
+                        self.handle_key_input(code, event.state, event.repeat, true);
                     }
                 }
                 WindowEvent::ModifiersChanged(m) => {
@@ -2970,10 +3125,10 @@ impl ApplicationHandler for WallPortalApp {
 
         match event {
             WindowEvent::CloseRequested => {
-                if self.layout_save_pending {
-                    self.save_layout();
-                    self.layout_save_pending = false;
-                }
+                // Unconditional final flush: look-drag rotations, in-progress
+                // flight and debounced UI edits must survive closing.
+                let _ = self.save_layout();
+                self.layout_save_pending = false;
                 log_diag("[control_win] CloseRequested -> exiting");
                 event_loop.exit();
             }
@@ -2982,6 +3137,15 @@ impl ApplicationHandler for WallPortalApp {
                     cw.resize(&r.device, sz.width, sz.height);
                 }
                 self.apply_render_scale();
+            }
+            WindowEvent::Moved(_) => {
+                // Dragging the control window to another refresh-rate monitor.
+                if self.projector_win.is_none() {
+                    self.refresh_hz = self.control_refresh_hz(event_loop);
+                }
+            }
+            WindowEvent::Occluded(v) => {
+                self.control_occluded = v;
             }
             WindowEvent::ModifiersChanged(m) => {
                 self.alt_held = m.state().alt_key();
@@ -3054,6 +3218,9 @@ impl ApplicationHandler for WallPortalApp {
                                 - 180.0;
                         self.render_state.view_pitch_deg =
                             (self.render_state.view_pitch_deg - dy * 0.22).clamp(-60.0, 60.0);
+                    }
+                    if dx != 0.0 || dy != 0.0 {
+                        self.queue_layout_save();
                     }
                     return;
                 }
@@ -3172,6 +3339,7 @@ impl ApplicationHandler for WallPortalApp {
                 // after picking a place). Alt keeps it available while editing.
                 let flying = flight::FlyInput::from_held(&self.held_keys).active();
                 if self.mouse_sim
+                    && self.show_laptop_preview
                     && !flying
                     && (self.render_state.edit_mode || self.alt_held)
                     && !consumed_by_egui
@@ -3301,7 +3469,7 @@ impl ApplicationHandler for WallPortalApp {
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 if let PhysicalKey::Code(code) = event.physical_key {
-                    self.handle_key_input(code, event.state, event.repeat);
+                    self.handle_key_input(code, event.state, event.repeat, false);
                 }
             }
             WindowEvent::RedrawRequested => {
@@ -3322,7 +3490,15 @@ impl ApplicationHandler for WallPortalApp {
             self.hdmi_monitor_name = ext
                 .as_ref()
                 .map(|m| m.name().unwrap_or_else(|| "HDMI".to_string()));
-            if ext.is_some() && self.projector_win.is_none() && !self.user_closed_projector {
+            let retry_due = self
+                .projector_retry_at
+                .map(|t| Instant::now() >= t)
+                .unwrap_or(true);
+            if ext.is_some()
+                && self.projector_win.is_none()
+                && !self.user_closed_projector
+                && retry_due
+            {
                 self.open_projector_window(event_loop, true);
             }
         }
@@ -3339,7 +3515,16 @@ impl ApplicationHandler for WallPortalApp {
         // Wayland querying monitors every frame would be a roundtrip.
         // Schedule from "now" (not from the previous deadline) so a slow
         // frame does not cause a burst of catch-up frames.
-        self.next_frame_at = now + Duration::from_secs_f32(1.0 / self.refresh_hz.max(30.0));
+        // When nothing is visible, tick at 10 Hz instead of waking at refresh
+        // rate (still drains tracker events and flushes layout saves).
+        let nothing_visible = self.control_occluded
+            && (self.projector_win.is_none() || self.projector_occluded);
+        let frame_dt = if nothing_visible {
+            0.1
+        } else {
+            1.0 / self.refresh_hz.max(30.0)
+        };
+        self.next_frame_at = now + Duration::from_secs_f32(frame_dt);
         event_loop.set_control_flow(ControlFlow::WaitUntil(self.next_frame_at));
         self.frame_scheduled = true;
         if let Some(ref cw) = self.control_win {
@@ -3409,7 +3594,8 @@ mod layout_sanitize_tests {
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].points.len(), 4);
 
-        // Polygon with too few points is dropped; NaN points reset the quad.
+        // Polygon with too few points keeps its layer/type with a valid shape;
+        // NaN points reset the quad and its clamped fields.
         let mut poly = Surface::new_quad("poly".into(), "poly".into());
         poly.surface_type = SurfaceType::Polygon;
         poly.points.truncate(2);
@@ -3424,8 +3610,10 @@ mod layout_sanitize_tests {
         };
         quad.uv_rot = 7;
         let out = sanitize_surfaces(vec![poly, quad]);
-        assert_eq!(out.len(), 1);
-        let q = &out[0];
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].surface_type, SurfaceType::Polygon);
+        assert!(out[0].points.len() >= 3);
+        let q = &out[1];
         assert_eq!(q.points.len(), 4);
         assert!(q.points.iter().all(|p| p.x.is_finite() && p.y.is_finite()));
         assert!(q.feather <= 0.15);
