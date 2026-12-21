@@ -27,7 +27,9 @@ struct SceneUniforms {
 
 // Sky-matching fog color for a world-space position (same gradient as fs_sky).
 fn fog_color_for(world_pos: vec3<f32>) -> vec3<f32> {
-    let dir = normalize(world_pos - scene.eye_pos.xyz);
+    let d = world_pos - scene.eye_pos.xyz;
+    let len = length(d);
+    let dir = select(vec3<f32>(0.0, 1.0, 0.0), d / max(len, 1e-6), len > 1e-6);
     let up = clamp(dir.y, 0.0, 1.0);
     return mix(scene.horizon_color.rgb, scene.zenith_color.rgb, pow(up, 0.52));
 }
@@ -99,12 +101,13 @@ fn vs_block(v: BlockIn) -> BlockOut {
 
 @fragment
 fn fs_block(in: BlockOut) -> @location(0) vec4<f32> {
+    // Sample before any discard so implicit derivatives stay in uniform flow.
+    let layer_i = i32(round(in.layer));
+    let tex = textureSample(atlas_tex, atlas_samp, in.uv, layer_i);
     // Nothing may appear between the viewer and the window plane.
     if (scene.window_meta.w > 0.5 && in.world_pos.z > -0.001) {
         discard;
     }
-    let layer_i = i32(round(in.layer));
-    let tex = textureSample(atlas_tex, atlas_samp, in.uv, layer_i);
     if (tex.a <= 0.05) {
         discard;
     }
@@ -114,8 +117,9 @@ fn fs_block(in: BlockOut) -> @location(0) vec4<f32> {
 
     if (scene.bluemap_meta.w > 0.5) {
         let sun_norm = in.sunlight / 15.0;
-        let ndl = max(0.0, dot(in.norm, scene.sun_dir.xyz));
-        let sky_bounce = 0.5 + 0.5 * in.norm.y;
+        // Light is rotated into model space on the CPU (village_light/up).
+        let ndl = max(0.0, dot(in.norm, scene.village_light.xyz));
+        let sky_bounce = 0.5 + 0.5 * dot(in.norm, scene.village_up.xyz);
 
         // Per-frame lighting constants come from the CPU (bm_* uniforms).
         let direct_light = (0.38 + 0.68 * ndl) * sun_norm;
@@ -295,7 +299,7 @@ fn fs_wall(in: SimpleOut) -> @location(0) vec4<f32> {
         var col = vec3<f32>(0.068, 0.066, 0.062) + grain;
         col *= 1.0 - 0.72 * contact;
         // Faint warm bounce right at the opening edge.
-        col += vec3<f32>(0.055, 0.045, 0.032) * smoothstep(0.12, 0.0, dist);
+        col += vec3<f32>(0.055, 0.045, 0.032) * (1.0 - smoothstep(0.0, 0.12, dist));
         return vec4<f32>(col, 1.0);
     }
 
@@ -431,10 +435,11 @@ fn vs_model(v: ModelIn) -> ModelOut {
 
 @fragment
 fn fs_model(in: ModelOut) -> @location(0) vec4<f32> {
+    // Sample before discard to keep implicit derivatives in uniform flow.
+    let tex = textureSample(model_tex, model_samp, in.uv);
     if (scene.window_meta.w > 0.5 && in.world_z > -0.001) {
         discard;
     }
-    let tex = textureSample(model_tex, model_samp, in.uv);
     // The atlas uses alpha as a cutout (leaves, plants, windows): discard fully
     // transparent texels and render the rest opaque so no sorting is needed.
     if (tex.a < 0.5) {
@@ -501,7 +506,7 @@ fn fs_sky(in: SkyOut) -> @location(0) vec4<f32> {
     let sun_corona = pow(sun_dot, 64.0) * 0.6;
     col += halo_col * (sun_disc * 2.4 + sun_corona) * sun_vis;
 
-    let star_vis = smoothstep(0.40, 0.05, sun_strength) * smoothstep(0.04, 0.35, dir.y);
+    let star_vis = (1.0 - smoothstep(0.05, 0.40, sun_strength)) * smoothstep(0.04, 0.35, dir.y);
     if (star_vis > 0.001) {
         let star_grid = floor(dir.xz / (dir.y + 0.35) * 95.0);
         let star_rand = hash21(star_grid);
@@ -571,7 +576,7 @@ fn fs_weather(in: WeatherOut) -> @location(0) vec4<f32> {
     if (r > 0.25) {
         discard;
     }
-    let alpha = smoothstep(0.25, 0.04, r) * weather.color.a;
+    let alpha = (1.0 - smoothstep(0.04, 0.25, r)) * weather.color.a;
     return vec4<f32>(weather.color.rgb, alpha);
 }
 
@@ -606,8 +611,8 @@ fn fs_glass(in: GlassOut) -> @location(0) vec4<f32> {
     // Broad diagonal sheen that slides with the eye position.
     let band = uv.x * 0.85 + (1.0 - uv.y) * 1.15;
     let band_center = 0.60 + refl.x * 0.55 + refl.y * 0.30;
-    let sheen = smoothstep(0.30, 0.0, abs(band - band_center));
-    let sheen2 = smoothstep(0.14, 0.0, abs(band - band_center - 0.26)) * 0.5;
+    let sheen = 1.0 - smoothstep(0.0, 0.30, abs(band - band_center));
+    let sheen2 = (1.0 - smoothstep(0.0, 0.14, abs(band - band_center - 0.26))) * 0.5;
 
     // Cheap dirt: two octaves, stronger towards the corners.
     let n1 = value_noise(uv * vec2<f32>(7.0, 9.0) + 3.7);
@@ -622,7 +627,7 @@ fn fs_glass(in: GlassOut) -> @location(0) vec4<f32> {
     let f = fract(cell) - 0.5;
     let rnd = hash21(id);
     let drop_y = fract(rnd * 7.13 + t * (0.03 + rnd * 0.05));
-    let drop = smoothstep(0.34, 0.0, length(f - vec2<f32>((rnd - 0.5) * 0.35, (drop_y - 0.5) * 0.55)))
+    let drop = (1.0 - smoothstep(0.0, 0.34, length(f - vec2<f32>((rnd - 0.5) * 0.35, (drop_y - 0.5) * 0.55))))
         * step(0.72, rnd);
 
     // Vertical run-off streaks.
@@ -756,7 +761,9 @@ fn fs_mapper(in: MapperOut) -> @location(0) vec4<f32> {
         }
 
         let scene_uv = mp.input_rect.xy + sample_uv * mp.input_rect.zw;
-        let tex_col = textureSample(scene_tex, scene_samp, scene_uv);
+        // The scene target has a single mip level; explicit LOD avoids
+        // implicit-derivative sampling after the early discards above.
+        let tex_col = textureSampleLevel(scene_tex, scene_samp, scene_uv, 0.0);
         color = tex_col.rgb * mp.params.y;
 
         let warmth = mp.params.w;
@@ -798,10 +805,9 @@ fn fs_mapper(in: MapperOut) -> @location(0) vec4<f32> {
         }
 
         if (mp.markers.x > 0.5) {
-            // Four 24 cm fiducials centred at (+-36, +-15) cm from the portal
+            // Four ~21 cm fiducials centred at (+-67, +-32) cm from the portal
             // centre (layout shared with renderer.rs marker_layout_uv,
-            // tracker.html getMarkerWallCorners and /markers). Corner markers
-            // left the phone's frame on ordinary movement.
+            // tracker.html getMarkerWallCorners and /markers).
             let hu = mp.markers.y;
             let hv = mp.markers.z;
             let cu = mp.markers.w;

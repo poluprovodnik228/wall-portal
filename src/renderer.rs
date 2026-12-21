@@ -223,6 +223,7 @@ pub struct PortalRenderer {
     village_gpu: Option<GpuVillage>,
     village_error: Option<String>,
     village_attempted: bool,
+    village_fail_count: u32,
     village_last_try: Option<std::time::Instant>,
     wall_pipeline: wgpu::RenderPipeline,
     glass_pipeline: wgpu::RenderPipeline,
@@ -286,7 +287,10 @@ impl PortalRenderer {
             &wgpu::DeviceDescriptor {
                 label: Some("WallPortalDevice"),
                 required_features: wgpu::Features::empty(),
-                required_limits: wgpu::Limits::default(),
+                // No storage buffers are used; downlevel defaults accept GLES-
+                // class adapters while keeping the display's resolution limits.
+                required_limits: wgpu::Limits::downlevel_defaults()
+                    .using_resolution(adapter.limits()),
                 memory_hints: wgpu::MemoryHints::Performance,
             },
             None,
@@ -319,7 +323,8 @@ impl PortalRenderer {
             .iter()
             .copied()
             .find(|f| !f.is_srgb())
-            .unwrap_or(caps.formats[0]);
+            .or_else(|| caps.formats.first().copied())
+            .unwrap_or(wgpu::TextureFormat::Bgra8Unorm);
         drop(temp_surface);
 
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -569,7 +574,18 @@ impl PortalRenderer {
         for layer in 0..layer_count {
             let start = layer as usize * bytes_per_layer;
             let end = start + bytes_per_layer;
-            let mut level = atlas_bytes[start..end].to_vec();
+            // Defensive fallback for a short atlas buffer (create_texture_with_data
+            // and direct slicing would otherwise panic).
+            let mut level = if end <= atlas_bytes.len() {
+                atlas_bytes[start..end].to_vec()
+            } else {
+                eprintln!(
+                    "[renderer] atlas buffer too short: {} < {}",
+                    atlas_bytes.len(),
+                    end
+                );
+                vec![255u8; bytes_per_layer]
+            };
             let mut dim = layer_size;
             for mip in 0..atlas_mips {
                 queue.write_texture(
@@ -646,6 +662,17 @@ impl PortalRenderer {
             ],
         });
 
+        let empty_mask = [0u8; 32 * 32 * 4];
+        let mask_bytes: &[u8] = if mask_bytes.len() >= empty_mask.len() {
+            &mask_bytes[..empty_mask.len()]
+        } else {
+            eprintln!(
+                "[renderer] hires mask buffer too short: {} < {}",
+                mask_bytes.len(),
+                empty_mask.len()
+            );
+            &empty_mask
+        };
         let mask_tex = device.create_texture_with_data(
             &queue,
             &wgpu::TextureDescriptor {
@@ -1131,6 +1158,9 @@ impl PortalRenderer {
         let mut lowres_tiles = Vec::new();
         if let Some(bm) = bluemap {
             for t in &bm.hires_tiles {
+                if t.vertices.is_empty() || t.indices.is_empty() {
+                    continue;
+                }
                 let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some("HiresTileVB"),
                     contents: bytemuck::cast_slice(&t.vertices),
@@ -1148,9 +1178,21 @@ impl PortalRenderer {
                     contents: &index_data,
                     usage: wgpu::BufferUsages::INDEX,
                 });
+                // Full tile rect (not the quadrant AABB): the LOD1 shader
+                // discards the *whole* tile inside the hires radius, so the
+                // CPU radius test must use the same rectangle or far quadrants
+                // leave holes while near ones are double-drawn.
+                // The shader uses one tile size for both axes (scene.lod.y =
+                // tile_size[0]); match it exactly (BlueMap tiles are square).
+                let tile_sz = bm.hires_tile_size[0];
+                let full_min = [
+                    t.tx as f32 * tile_sz + bm.hires_translate[0],
+                    t.tz as f32 * tile_sz + bm.hires_translate[1],
+                ];
+                let full_max = [full_min[0] + tile_sz, full_min[1] + tile_sz];
                 hires_tiles.push(GpuHiresTile {
-                    tile_min_xz: t.tile_min_xz,
-                    tile_max_xz: t.tile_max_xz,
+                    tile_min_xz: full_min,
+                    tile_max_xz: full_max,
                     aabb_min: t.aabb_min,
                     aabb_max: t.aabb_max,
                     vertex_buf: vb,
@@ -1160,6 +1202,24 @@ impl PortalRenderer {
                 });
             }
             for lt in &bm.lowres_tiles {
+                let expected_rgba = lt.texture_width as usize
+                    * lt.texture_height as usize
+                    * 4;
+                if lt.vertices.is_empty()
+                    || lt.indices.is_empty()
+                    || expected_rgba == 0
+                    || lt.texture_rgba.len() < expected_rgba
+                {
+                    eprintln!(
+                        "[renderer] skipping invalid lowres tile (v={} i={} tex={}x{} rgba={})",
+                        lt.vertices.len(),
+                        lt.indices.len(),
+                        lt.texture_width,
+                        lt.texture_height,
+                        lt.texture_rgba.len()
+                    );
+                    continue;
+                }
                 let vb = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                     label: Some("LowresTileVB"),
                     contents: bytemuck::cast_slice(&lt.vertices),
@@ -1298,6 +1358,7 @@ impl PortalRenderer {
             village_gpu: None,
             village_error: None,
             village_attempted: false,
+            village_fail_count: 0,
             village_last_try: None,
             wall_pipeline,
             glass_pipeline,
@@ -1334,19 +1395,32 @@ impl PortalRenderer {
         &self,
         window: Arc<Window>,
         with_egui: bool,
-    ) -> WindowSurface {
+    ) -> Result<WindowSurface, String> {
         let size = window.inner_size();
         let surface = self
             .instance
             .create_surface(window.clone())
-            .expect("create wgpu surface");
+            .map_err(|e| format!("create wgpu surface: {e}"))?;
         let caps = surface.get_capabilities(&self.adapter);
-        let present_mode = if with_egui
-            && caps.present_modes.contains(&wgpu::PresentMode::AutoNoVsync)
-        {
-            wgpu::PresentMode::AutoNoVsync
-        } else {
+        if caps.formats.is_empty() {
+            return Err("window surface advertises no supported formats".to_string());
+        }
+        if !caps.formats.contains(&self.surface_format) {
+            return Err(format!(
+                "window surface does not support {:?} (supports {:?})",
+                self.surface_format, caps.formats
+            ));
+        }
+        let present_mode = if with_egui {
+            if caps.present_modes.contains(&wgpu::PresentMode::AutoNoVsync) {
+                wgpu::PresentMode::AutoNoVsync
+            } else {
+                wgpu::PresentMode::Fifo
+            }
+        } else if caps.present_modes.contains(&wgpu::PresentMode::AutoVsync) {
             wgpu::PresentMode::AutoVsync
+        } else {
+            wgpu::PresentMode::Fifo
         };
         let alpha_mode = if caps
             .alpha_modes
@@ -1383,13 +1457,13 @@ impl PortalRenderer {
             None
         };
 
-        WindowSurface {
+        Ok(WindowSurface {
             window,
             surface,
             config,
             is_srgb: self.surface_format.is_srgb(),
             egui_renderer,
-        }
+        })
     }
 
     pub fn resize_render_target(&mut self, width: u32, height: u32) {
@@ -1491,9 +1565,9 @@ impl PortalRenderer {
             ];
             let h = compute_homography_to_unit_square(dst);
             // Fiducial layout shared with shaders.wgsl (fs_mapper), tracker.html
-            // (getMarkerWallCorners) and the /markers print page: four 24 cm
-            // markers centred at (+-36, +-15) cm from the portal centre. Corner
-            // markers left the camera frame on ordinary phone movement.
+            // (getMarkerWallCorners) and the /markers print page: four ~21 cm
+            // markers centred at (+-67, +-32) cm from the portal centre
+            // (MARKER_SIZE_M / MARKER_CX_M / MARKER_CY_M below).
             let (half_u, half_v, cx_u, cy_v) = marker_layout_uv(state.portal_w, state.portal_h);
             let show_m = state.show_markers
                 && i == state.selected_idx
@@ -1603,7 +1677,18 @@ impl PortalRenderer {
 
         let world_mvp = vp_world * model;
         let frustum = Frustum::from_view_proj(world_mvp);
-        let (v_light, v_up) = village_light_uniforms(state.village_yaw_deg, state.village_pitch_deg);
+        // Rotate the sun/up into model space for the world being drawn: the
+        // Village already did this, BlueMap did not, so its block shading slid
+        // relative to the terrain when turning/pitching the rotated map.
+        let (v_light, v_up) = match state.world {
+            WorldKind::BlueMap => {
+                let rot = Mat4::from_rotation_x((-state.bm_pitch_deg).to_radians())
+                    * Mat4::from_rotation_y(-state.bm_yaw_deg.to_radians());
+                let inv = glam::Mat3::from_mat4(rot).transpose();
+                ((inv * atmo.sun_dir).normalize_or_zero(), inv * Vec3::Y)
+            }
+            _ => village_light_uniforms(state.village_yaw_deg, state.village_pitch_deg),
+        };
         let (bm_sun_col, bm_sky_col, bm_night, bm_sun_tint) =
             bluemap_lighting_uniforms(state.sun_strength);
         let su = SceneUniforms {
@@ -1630,7 +1715,7 @@ impl PortalRenderer {
                 if state.shader_enabled { 1.0 } else { 0.0 },
             ],
             lod: [
-                state.bm_hires_radius,
+                state.bm_hires_radius.max(1.0),
                 self.bm_tile_size,
                 self.bm_translate[0],
                 self.bm_translate[1],
@@ -1755,9 +1840,9 @@ impl PortalRenderer {
                     // 1. Batched hires tiles with CPU frustum culling (1 draw call per tile!)
                     let cam_x = state.bm_origin.x;
                     let cam_z = state.bm_origin.z;
-                    // Draw hires slightly past the LOD1 cutoff radius so the two
-                    // never leave a gap (LOD1 is discarded strictly within radius).
-                    let radius = state.bm_hires_radius.max(1.0) + 8.0;
+                    // Same radius as lod.x in the shader (LOD1 discards at
+                    // <= radius); the tiny epsilon absorbs float rounding.
+                    let radius = state.bm_hires_radius.max(1.0) + 0.05;
                     rpass.set_pipeline(&self.block_pipeline);
                     for tile in &self.hires_tiles {
                         if frustum.is_aabb_outside(tile.aabb_min, tile.aabb_max) {
@@ -1877,8 +1962,15 @@ impl PortalRenderer {
             );
             return;
         };
-        self.village_attempted = true;
         match model::load_glb_model(&path) {
+            Ok(asset) if asset.vertices.is_empty() || asset.indices.is_empty() => {
+                self.village_error = Some("Ошибка загрузки модели: пустая геометрия".to_string());
+                self.village_fail_count += 1;
+                self.village_last_try = Some(std::time::Instant::now());
+                if self.village_fail_count >= 3 {
+                    self.village_attempted = true;
+                }
+            }
             Ok(asset) => {
                 let (mip_data, mip_levels) = model::build_mip_chain(
                     &asset.texture_rgba,
@@ -1953,9 +2045,17 @@ impl PortalRenderer {
                     indices: asset.indices,
                 });
                 self.village_error = None;
+                self.village_attempted = true;
             }
             Err(e) => {
+                // Retry a couple of times (a partially downloaded GLB may
+                // finish later), then stop re-parsing a permanently bad file.
                 self.village_error = Some(format!("Ошибка загрузки модели: {e}"));
+                self.village_fail_count += 1;
+                self.village_last_try = Some(std::time::Instant::now());
+                if self.village_fail_count >= 3 {
+                    self.village_attempted = true;
+                }
             }
         }
     }
@@ -2000,7 +2100,13 @@ impl PortalRenderer {
                 win_surf.surface.configure(&self.device, &win_surf.config);
                 return;
             }
-            Err(_) => return,
+            Err(wgpu::SurfaceError::Timeout) => return,
+            Err(e) => {
+                // Log non-timeout failures (OOM/Other often means device loss)
+                // instead of silently dropping every frame.
+                eprintln!("[surface] get_current_texture: {e:?}");
+                return;
+            }
         };
         let tex_w = frame.texture.width();
         let tex_h = frame.texture.height();
@@ -2172,8 +2278,37 @@ fn create_render_targets(
 }
 
 fn tile_within_radius(tile: &GpuHiresTile, cam_x: f32, cam_z: f32, radius: f32) -> bool {
-    let nx = cam_x.clamp(tile.tile_min_xz[0], tile.tile_max_xz[0]);
-    let nz = cam_z.clamp(tile.tile_min_xz[1], tile.tile_max_xz[1]);
+    rect_within_radius_xz(tile.tile_min_xz, tile.tile_max_xz, cam_x, cam_z, radius)
+}
+
+fn rect_within_radius_xz(
+    min_xz: [f32; 2],
+    max_xz: [f32; 2],
+    cam_x: f32,
+    cam_z: f32,
+    radius: f32,
+) -> bool {
+    if !(cam_x.is_finite()
+        && cam_z.is_finite()
+        && radius.is_finite()
+        && min_xz[0].is_finite()
+        && min_xz[1].is_finite()
+        && max_xz[0].is_finite()
+        && max_xz[1].is_finite())
+    {
+        return false;
+    }
+    // Order min/max defensively: f32::clamp panics on inverted bounds (e.g.
+    // an AABB built from malformed non-finite vertices).
+    let lo_x = min_xz[0].min(max_xz[0]);
+    let hi_x = min_xz[0].max(max_xz[0]);
+    let lo_z = min_xz[1].min(max_xz[1]);
+    let hi_z = min_xz[1].max(max_xz[1]);
+    if !(lo_x.is_finite() && hi_x.is_finite() && lo_z.is_finite() && hi_z.is_finite()) {
+        return false;
+    }
+    let nx = cam_x.max(lo_x).min(hi_x);
+    let nz = cam_z.max(lo_z).min(hi_z);
     let dx = cam_x - nx;
     let dz = cam_z - nz;
     dx * dx + dz * dz <= radius * radius
@@ -2491,5 +2626,17 @@ mod tests {
                 world.z
             );
         }
+    }
+
+    #[test]
+    fn tile_radius_handles_inverted_and_nonfinite_rects() {
+        // The full-tile radius test must match the shader's tile rect and
+        // must never panic on malformed (inverted/NaN) bounds.
+        assert!(rect_within_radius_xz([0.0, 0.0], [32.0, 32.0], 16.0, 16.0, 5.0));
+        assert!(!rect_within_radius_xz([0.0, 0.0], [32.0, 32.0], 100.0, 16.0, 5.0));
+        assert!(rect_within_radius_xz([32.0, 32.0], [0.0, 0.0], 50.0, 16.0, 20.0));
+        assert!(!rect_within_radius_xz([f32::INFINITY, 0.0], [f32::NEG_INFINITY, 1.0], 0.0, 0.0, 1.0));
+        assert!(!rect_within_radius_xz([f32::NAN, 0.0], [1.0, 1.0], 0.0, 0.0, 1.0));
+        assert!(!rect_within_radius_xz([0.0, 0.0], [1.0, 1.0], f32::NAN, 0.0, 1.0));
     }
 }

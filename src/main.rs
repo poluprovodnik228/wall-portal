@@ -18,15 +18,47 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
-use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
+use std::time::{Duration, Instant};
+use tokio::sync::mpsc::{channel, Receiver};
 use tracker_server::{spawn_tracker_server, TrackerEvent, TrackerServerInfo};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalPosition, LogicalSize};
 use winit::event::{ElementState, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::keyboard::{KeyCode, PhysicalKey};
-use winit::window::{Fullscreen, WindowAttributes, WindowId, WindowLevel};
+#[cfg(target_os = "macos")]
+use winit::window::WindowLevel;
+use winit::window::{Fullscreen, WindowAttributes, WindowId};
+
+/// Side panel widths, shared by the egui layout and `compute_stage_rects`.
+const LEFT_PANEL_W: f32 = 288.0;
+const RIGHT_PANEL_W: f32 = 300.0;
+
+fn user_config_dir() -> Option<PathBuf> {
+    if let Some(x) = std::env::var_os("XDG_CONFIG_HOME") {
+        if !x.is_empty() {
+            return Some(PathBuf::from(x));
+        }
+    }
+    std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(|h| PathBuf::from(h).join(".config"))
+}
+
+fn path_is_writable(p: &std::path::Path) -> bool {
+    std::fs::OpenOptions::new().write(true).open(p).is_ok()
+}
+
+fn dir_is_writable(dir: &std::path::Path) -> bool {
+    let probe = dir.join(format!(".wp-write-test-{}", std::process::id()));
+    match std::fs::OpenOptions::new().write(true).create_new(true).open(&probe) {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
 
 fn resolve_log_path(filename: &str) -> PathBuf {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
@@ -72,9 +104,6 @@ fn elevate_projector_above_menubar(win: &winit::window::Window) {
         }
     }
 }
-
-#[cfg(not(target_os = "macos"))]
-fn elevate_projector_above_menubar(_win: &winit::window::Window) {}
 
 #[derive(Clone, Serialize, Deserialize)]
 struct Bookmark {
@@ -197,6 +226,17 @@ struct WallPortalApp {
     hdmi_monitor_name: Option<String>,
     user_closed_projector: bool,
     last_hdmi_check: Instant,
+    /// Next time a frame should be rendered (paced to the display refresh).
+    next_frame_at: Instant,
+    /// Cached display refresh rate for frame pacing (queried once, not per frame).
+    refresh_hz: f32,
+    /// Tracker-driven geometry changes are saved at most ~4 times a second
+    /// so a phone dragging/flooding cannot stall the UI with disk writes.
+    layout_save_pending: bool,
+    last_layout_save: Instant,
+    /// Last observed selected surface index; changes invalidate stale
+    /// point/drag references from the previously selected surface.
+    last_selected_idx: usize,
     frame_scheduled: bool,
     show_laptop_preview: bool,
     input_output_split: bool,
@@ -231,7 +271,7 @@ struct WallPortalApp {
     poses_window: u32,
 
     tracker_info: TrackerServerInfo,
-    tracker_rx: UnboundedReceiver<TrackerEvent>,
+    tracker_rx: Receiver<TrackerEvent>,
 
     held_keys: HashSet<KeyCode>,
     drag: Option<DragState>,
@@ -287,7 +327,28 @@ impl WallPortalApp {
             },
         ];
 
-        let layout_path = assets_dir.join("layout.json");
+        // Keep the layout next to the assets when that directory is writable
+        // (source checkout), but fall back to the user config dir for
+        // read-only installs (e.g. /usr/share/wall-portal/assets), and read a
+        // legacy assets/layout.json when no writable/newer copy exists yet.
+        let legacy_layout = assets_dir.join("layout.json");
+        let config_layout = user_config_dir()
+            .map(|d| d.join("wall-portal").join("layout.json"));
+        let save_path = if dir_is_writable(&assets_dir) || legacy_layout.exists() && path_is_writable(&legacy_layout) {
+            legacy_layout.clone()
+        } else {
+            config_layout.clone().unwrap_or_else(|| legacy_layout.clone())
+        };
+        let load_path = if save_path.exists() {
+            save_path.clone()
+        } else if legacy_layout.exists() {
+            legacy_layout.clone()
+        } else if config_layout.as_ref().is_some_and(|p| p.exists()) {
+            config_layout.clone().unwrap_or_else(|| save_path.clone())
+        } else {
+            save_path.clone()
+        };
+        let layout_path = save_path;
         let mut surfaces = vec![Surface::new_quad("surface-1".into(), "Портал 1".into())];
         let mut portal_w = 1.6;
         let mut portal_h = 0.9;
@@ -323,112 +384,165 @@ impl WallPortalApp {
         let mut auto_day_cycle = false;
         let mut day_cycle_phase = 0.0_f32;
 
-        if let Ok(raw) = std::fs::read_to_string(&layout_path) {
-            if let Ok(saved) = serde_json::from_str::<SavedLayout>(&raw) {
-                if !saved.surfaces.is_empty() {
-                    surfaces = saved.surfaces;
-                }
-                portal_w = saved.portal_w;
-                portal_h = saved.portal_h;
-                let _ = saved.show_virtual_frame;
-                // 1.4 was the previous default; it amplified X/Y jitter. Migrate it.
-                tracker_gain = if (saved.tracker_gain - 1.4).abs() < 0.001 {
-                    1.0
-                } else {
-                    saved.tracker_gain
-                };
-                smoothing = saved.smoothing;
-                if !saved.bookmarks.is_empty() {
-                    bookmarks = saved.bookmarks;
-                }
-                if let Some(w) = saved.world {
-                    if w != WorldKind::BlueMap || bluemap_available {
-                        world = w;
+        if let Ok(raw) = std::fs::read_to_string(&load_path) {
+            match serde_json::from_str::<SavedLayout>(&raw) {
+                Ok(saved) => {
+                    let finite = |v: f32, default: f32| if v.is_finite() { v } else { default };
+                    let finite_vec = |v: [f32; 3], default: Vec3| -> Vec3 {
+                        if v.iter().all(|c| c.is_finite()) && v.iter().all(|c| c.abs() <= 1.0e5) {
+                            Vec3::from_array(v)
+                        } else {
+                            default
+                        }
+                    };
+                    let wrap_deg = |v: f32| ((v + 180.0).rem_euclid(360.0)) - 180.0;
+                    surfaces = sanitize_surfaces(saved.surfaces);
+                    portal_w = finite(saved.portal_w, portal_w).clamp(0.3, 5.0);
+                    portal_h = finite(saved.portal_h, portal_h).clamp(0.3, 4.0);
+                    let _ = saved.show_virtual_frame;
+                    // 1.4 was the previous default; it amplified X/Y jitter. Migrate it.
+                    tracker_gain = if (saved.tracker_gain - 1.4).abs() < 0.001 {
+                        1.0
+                    } else {
+                        finite(saved.tracker_gain, tracker_gain).clamp(0.3, 4.0)
+                    };
+                    smoothing = finite(saved.smoothing, smoothing).clamp(0.05, 1.0);
+                    let clean_bookmarks: Vec<Bookmark> = saved
+                        .bookmarks
+                        .into_iter()
+                        .filter(|b| {
+                            b.origin.iter().all(|c| c.is_finite() && c.abs() <= 1.0e5)
+                                && b.yaw_deg.is_finite()
+                                && b.pitch_deg.is_finite()
+                        })
+                        .map(|b| Bookmark {
+                            yaw_deg: wrap_deg(b.yaw_deg),
+                            pitch_deg: b.pitch_deg.clamp(-89.0, 89.0),
+                            ..b
+                        })
+                        .collect();
+                    if !clean_bookmarks.is_empty() {
+                        bookmarks = clean_bookmarks;
+                    }
+                    if let Some(w) = saved.world {
+                        if w != WorldKind::BlueMap || bluemap_available {
+                            world = w;
+                        }
+                    }
+                    if let Some(w) = saved.weather {
+                        weather = w;
+                    }
+                    if let Some(q) = saved.quality_mode {
+                        quality_mode = q;
+                    }
+                    if let Some(o) = saved.bm_origin {
+                        bm_origin = finite_vec(o, bm_origin);
+                    }
+                    if let Some(v) = saved.bm_yaw_deg {
+                        bm_yaw_deg = wrap_deg(finite(v, bm_yaw_deg));
+                    }
+                    if let Some(v) = saved.bm_pitch_deg {
+                        bm_pitch_deg = finite(v, bm_pitch_deg).clamp(-89.0, 89.0);
+                    }
+                    if let Some(v) = saved.bm_height_offset {
+                        bm_height_offset = finite(v, bm_height_offset).clamp(-100.0, 100.0);
+                    }
+                    if let Some(v) = saved.bm_scale {
+                        bm_scale = finite(v, bm_scale).clamp(0.08, 1.0);
+                    }
+                    if let Some(v) = saved.bm_hires_radius {
+                        let v = finite(v, bm_hires_radius);
+                        // 48 and 96 were old defaults; migrate them to the current default.
+                        bm_hires_radius =
+                            if (v - 48.0).abs() < 0.001 || (v - 96.0).abs() < 0.001 {
+                                160.0
+                            } else {
+                                v.clamp(16.0, 240.0)
+                            };
+                    }
+                    if let Some(v) = saved.sun_strength {
+                        sun_strength = finite(v, sun_strength).clamp(0.0, 1.0);
+                    }
+                    if let Some(v) = saved.shader_enabled {
+                        shader_enabled = v;
+                    }
+                    if let Some(v) = saved.window_effect {
+                        window_effect = v;
+                    }
+                    if let Some(v) = saved.window_depth {
+                        window_depth = finite(v, window_depth).clamp(0.05, 0.40);
+                    }
+                    if let Some(v) = saved.bm_fog {
+                        bm_fog = finite(v, bm_fog).clamp(0.2, 3.0);
+                    }
+                    if let Some(v) = saved.village_pos {
+                        village_pos = finite_vec(v, village_pos);
+                    }
+                    if let Some(v) = saved.village_yaw_deg {
+                        village_yaw_deg = wrap_deg(finite(v, village_yaw_deg));
+                    }
+                    if let Some(v) = saved.village_pitch_deg {
+                        village_pitch_deg = finite(v, village_pitch_deg).clamp(-89.0, 89.0);
+                    }
+                    if let Some(v) = saved.village_scale {
+                        village_scale = finite(v, village_scale).clamp(0.05, 1.0);
+                    }
+                    if let Some(v) = saved.fov_scale {
+                        fov_scale = finite(v, fov_scale).clamp(0.3, 3.0);
+                    }
+                    if let Some(v) = saved.auto_day_cycle {
+                        auto_day_cycle = v;
+                    }
+                    if let Some(v) = saved.day_cycle_phase {
+                        day_cycle_phase = finite(v, day_cycle_phase).rem_euclid(std::f32::consts::TAU);
                     }
                 }
-                if let Some(w) = saved.weather {
-                    weather = w;
-                }
-                if let Some(q) = saved.quality_mode {
-                    quality_mode = q;
-                }
-                if let Some(o) = saved.bm_origin {
-                    bm_origin = Vec3::from_array(o);
-                }
-                if let Some(v) = saved.bm_yaw_deg {
-                    bm_yaw_deg = v;
-                }
-                if let Some(v) = saved.bm_pitch_deg {
-                    bm_pitch_deg = v;
-                }
-                if let Some(v) = saved.bm_height_offset {
-                    bm_height_offset = v;
-                }
-                if let Some(v) = saved.bm_scale {
-                    bm_scale = v.clamp(0.08, 1.0);
-                }
-                if let Some(v) = saved.bm_hires_radius {
-                    // 48 and 96 were old defaults; migrate them to the current default.
-                    bm_hires_radius = if (v - 48.0).abs() < 0.001 || (v - 96.0).abs() < 0.001 {
-                        160.0
-                    } else {
-                        v.clamp(16.0, 240.0)
-                    };
-                }
-                if let Some(v) = saved.sun_strength {
-                    sun_strength = v.clamp(0.0, 1.0);
-                }
-                if let Some(v) = saved.shader_enabled {
-                    shader_enabled = v;
-                }
-                if let Some(v) = saved.window_effect {
-                    window_effect = v;
-                }
-                if let Some(v) = saved.window_depth {
-                    window_depth = v.clamp(0.05, 0.40);
-                }
-                if let Some(v) = saved.bm_fog {
-                    bm_fog = v.clamp(0.2, 3.0);
-                }
-                if let Some(v) = saved.village_pos {
-                    village_pos = Vec3::from_array(v);
-                }
-                if let Some(v) = saved.village_yaw_deg {
-                    village_yaw_deg = v;
-                }
-                if let Some(v) = saved.village_pitch_deg {
-                    village_pitch_deg = v;
-                }
-                if let Some(v) = saved.village_scale {
-                    village_scale = v.clamp(0.05, 1.0);
-                }
-                if let Some(v) = saved.fov_scale {
-                    fov_scale = v.clamp(0.3, 3.0);
-                }
-                if let Some(v) = saved.auto_day_cycle {
-                    auto_day_cycle = v;
-                }
-                if let Some(v) = saved.day_cycle_phase {
-                    day_cycle_phase = v;
+                Err(e) => {
+                    eprintln!(
+                        "[layout] failed to parse {}: {e}; using defaults",
+                        load_path.display()
+                    );
+                    // Keep the unreadable file around instead of silently
+                    // overwriting it with defaults on the next save.
+                    let backup = load_path.with_extension("json.bad");
+                    if !backup.exists() {
+                        let _ = std::fs::copy(&load_path, &backup);
+                    }
+                    log_diag(&format!(
+                        "[layout] parse error in {}: {e}; backup at {}",
+                        load_path.display(),
+                        backup.display()
+                    ));
                 }
             }
         }
+        let next_id = surfaces
+            .iter()
+            .filter_map(|s| s.id.rsplit('-').next().and_then(|n| n.parse::<usize>().ok()))
+            .filter(|n| *n < 1_000_000)
+            .max()
+            .unwrap_or(0)
+            .max(surfaces.len())
+            + 1;
         let render_scale = match quality_mode {
             QualityMode::Fast => 0.65,
             _ => 1.0,
         };
 
-        let (tx, rx) = unbounded_channel();
+        // Bounded queue: the server drops/coalesces instead of letting a
+        // flood or a stalled UI grow memory without bound.
+        let (tx, rx) = channel(256);
         let tracker_info = spawn_tracker_server(assets_dir.join("web"), tx, portal_w, portal_h);
 
         let egui_ctx = egui::Context::default();
         configure_graphite_theme(&egui_ctx);
         // QR code as a tiny nearest-filtered egui texture (uploaded once) instead
         // of re-emitting ~625 rect shapes through the tessellator every frame.
-        let qr_tex = if tracker_info.qr_modules.is_empty() {
+        let n = tracker_info.qr_modules.len();
+        let qr_square = n > 0 && tracker_info.qr_modules.iter().all(|row| row.len() == n);
+        let qr_tex = if !qr_square {
             None
         } else {
-            let n = tracker_info.qr_modules.len();
             let mut rgba = vec![0u8; n * n * 4];
             for (y, row) in tracker_info.qr_modules.iter().enumerate() {
                 for (x, &dark) in row.iter().enumerate() {
@@ -456,13 +570,18 @@ impl WallPortalApp {
             hdmi_monitor_name: None,
             user_closed_projector: false,
             last_hdmi_check: Instant::now(),
+            next_frame_at: Instant::now(),
+            refresh_hz: 60.0,
+            layout_save_pending: false,
+            last_layout_save: Instant::now(),
+            last_selected_idx: 0,
             frame_scheduled: false,
             show_laptop_preview: true,
             input_output_split: false,
             projector_grid: false,
             egui_ctx,
             egui_state: None,
-            next_id: surfaces.len() + 1,
+            next_id,
             surfaces,
             render_state: RenderState {
                 world,
@@ -576,19 +695,41 @@ impl WallPortalApp {
             auto_day_cycle: Some(self.auto_day_cycle),
             day_cycle_phase: Some(self.day_cycle_phase),
         };
-        if let Ok(json) = serde_json::to_string_pretty(&saved) {
-            let _ = std::fs::write(&self.layout_path, json);
+        if let Ok(mut json) = serde_json::to_string_pretty(&saved) {
+            json.push('\n');
+            // Write-then-rename so a crash/power loss mid-save cannot leave a
+            // truncated layout.json (the next launch would silently fall back
+            // to defaults and lose the user's calibration).
+            if let Some(parent) = self.layout_path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let tmp = self.layout_path.with_extension("json.tmp");
+            let ok = if std::fs::write(&tmp, json.as_bytes()).is_ok() {
+                std::fs::rename(&tmp, &self.layout_path).is_ok()
+                    || std::fs::write(&self.layout_path, json.as_bytes()).is_ok()
+            } else {
+                std::fs::write(&self.layout_path, json.as_bytes()).is_ok()
+            };
+            if !ok {
+                log_diag(&format!(
+                    "[layout] failed to save {}",
+                    self.layout_path.display()
+                ));
+            }
         }
     }
 
     fn drain_tracker_events(&mut self) {
+        let mut save_after = false;
         while let Ok(ev) = self.tracker_rx.try_recv() {
-            let mut save_after = false;
             match ev {
                 TrackerEvent::TrackerCount(c) => {
                     self.phone_count = c;
                 }
                 TrackerEvent::Pose { x, y, z, source } => {
+                    if !(x.is_finite() && y.is_finite() && z.is_finite()) {
+                        continue;
+                    }
                     self.last_phone_pose = Some(Instant::now());
                     // Marker tracking is already absolute metres; the
                     // sensitivity slider only scales the relative sources.
@@ -599,25 +740,46 @@ impl WallPortalApp {
                     // on top of it (double filtering was the main eye lag).
                     self.pose_fast = is_markers;
                     self.poses_window = self.poses_window.saturating_add(1);
-                    self.target_eye = Vec3::new(x * gain, y * gain, z.max(0.35));
+                    // Physical bounds: a huge (still finite) value would
+                    // overflow the off-axis projection into NaN/Inf.
+                    self.target_eye = Vec3::new(
+                        (x * gain).clamp(-5.0, 5.0),
+                        (y * gain).clamp(-5.0, 5.0),
+                        z.clamp(0.35, 10.0),
+                    );
                 }
                 TrackerEvent::Mapping(pts) => {
-                    if pts.len() == 4 {
-                        let sel = self.render_state.selected_idx;
-                        if let Some(surf) = self.surfaces.get_mut(sel) {
-                            let corners: [Point2; 4] = [
-                                Point2 { x: pts[0][0], y: pts[0][1] },
-                                Point2 { x: pts[1][0], y: pts[1][1] },
-                                Point2 { x: pts[2][0], y: pts[2][1] },
-                                Point2 { x: pts[3][0], y: pts[3][1] },
-                            ];
-                            if surf.points.len() == 4 {
-                                surf.points = corners.to_vec();
-                                surf.sync_quad_warp();
-                            } else {
-                                surf.warp_corners = corners;
+                    if pts.len() == 4
+                        && pts.iter().all(|p| p[0].is_finite() && p[1].is_finite())
+                    {
+                        let corners: [Point2; 4] = [
+                            Point2 { x: pts[0][0].clamp(0.0, 1.0), y: pts[0][1].clamp(0.0, 1.0) },
+                            Point2 { x: pts[1][0].clamp(0.0, 1.0), y: pts[1][1].clamp(0.0, 1.0) },
+                            Point2 { x: pts[2][0].clamp(0.0, 1.0), y: pts[2][1].clamp(0.0, 1.0) },
+                            Point2 { x: pts[3][0].clamp(0.0, 1.0), y: pts[3][1].clamp(0.0, 1.0) },
+                        ];
+                        // Shoelace area: reject collapsed/self-crossed phone
+                        // quads (they produce a singular homography).
+                        let area: f32 = (0..4)
+                            .map(|i| {
+                                let a = corners[i];
+                                let b = corners[(i + 1) % 4];
+                                a.x * b.y - b.x * a.y
+                            })
+                            .sum::<f32>()
+                            .abs()
+                            * 0.5;
+                        if area > 1e-4 {
+                            let sel = self.render_state.selected_idx;
+                            if let Some(surf) = self.surfaces.get_mut(sel) {
+                                if surf.points.len() == 4 {
+                                    surf.points = corners.to_vec();
+                                    surf.sync_quad_warp();
+                                } else {
+                                    surf.warp_corners = corners;
+                                }
+                                save_after = true;
                             }
-                            save_after = true;
                         }
                     }
                 }
@@ -625,8 +787,11 @@ impl WallPortalApp {
                     "zero" => {
                         self.target_eye = self.default_eye;
                         self.pose_fast = false;
+                        // Do not let the recent pose keep suppressing mouse hover.
+                        self.last_phone_pose = None;
                     }
                     "next-world" => {
+                        self.flight = None;
                         self.render_state.world = match self.render_state.world {
                             WorldKind::Voxel => WorldKind::Neon,
                             WorldKind::Neon => {
@@ -676,8 +841,15 @@ impl WallPortalApp {
                     _ => {}
                 },
             }
-            if save_after {
+        }
+        if save_after {
+            // Coalesce bursts (a phone dragging corners at 60 Hz) into at most
+            // one layout write every 250 ms; tick_simulation flushes the rest.
+            self.layout_save_pending = true;
+            if self.last_layout_save.elapsed() >= Duration::from_millis(250) {
                 self.save_layout();
+                self.layout_save_pending = false;
+                self.last_layout_save = Instant::now();
             }
         }
     }
@@ -722,6 +894,55 @@ impl WallPortalApp {
         let dt = raw_dt.min(0.05);
         let elapsed = (now - self.start_time).as_secs_f32();
         self.render_state.time_sec = elapsed;
+        // Drop stale point/drag references when the selected surface changes
+        // or a surface shrinks (otherwise arrows/drags edit a hidden surface).
+        let sel_now = self.render_state.selected_idx;
+        if sel_now != self.last_selected_idx {
+            self.last_selected_idx = sel_now;
+            // Only drop references belonging to a different surface: clicking
+            // a handle on a non-selected surface selects it AND that handle in
+            // the same frame, so clearing unconditionally lost the selection.
+            if let Some((si, _, _)) = self.selected_point {
+                if si != sel_now {
+                    self.selected_point = None;
+                }
+            }
+            if let Some(d) = &self.drag {
+                if d.surface_idx != sel_now {
+                    self.drag = None;
+                }
+            }
+        }
+        if let Some((si, kind, idx)) = self.selected_point {
+            let ok = si == sel_now
+                && self.surfaces.get(si).is_some_and(|s| match kind {
+                    HandleKind::Point | HandleKind::Midpoint => idx < s.points.len(),
+                    HandleKind::Warp => idx < 4,
+                    _ => false,
+                });
+            if !ok {
+                self.selected_point = None;
+            }
+        }
+        if let Some(d) = &self.drag {
+            let valid = self
+                .surfaces
+                .get(d.surface_idx)
+                .is_some_and(|s| match d.kind {
+                    HandleKind::Point | HandleKind::Midpoint => d.index < s.points.len(),
+                    HandleKind::Warp => d.index < 4,
+                    _ => true,
+                });
+            if !valid {
+                self.drag = None;
+            }
+        }
+        if self.layout_save_pending && self.last_layout_save.elapsed() >= Duration::from_millis(250)
+        {
+            self.save_layout();
+            self.layout_save_pending = false;
+            self.last_layout_save = now;
+        }
 
         // FPS + Adaptive RenderTarget scaling.
         // Priority: sharpness at a stable 60 fps. Steps are 1.0 -> 0.85 -> 0.8
@@ -801,15 +1022,30 @@ impl WallPortalApp {
             }
         }
 
-        // Smooth bookmark flight
-        if let Some(ref f) = self.flight {
-            let t_raw = ((now - f.start).as_secs_f32() / f.duration_sec).min(1.0);
+        // Smooth bookmark flight (BlueMap only; cancel if the world changed so
+        // it cannot keep mutating bm_origin in the background).
+        if self.flight.is_some() && self.render_state.world != WorldKind::BlueMap {
+            self.flight = None;
+        }
+        if let Some(f) = self.flight.take() {
+            let t_raw = ((now - f.start).as_secs_f32() / f.duration_sec.max(0.05)).min(1.0);
             let t = 1.0 - (1.0 - t_raw).powi(3);
+            // Rotate the short way around (170 -> -170 is +20 deg, not -340).
+            let dyaw = ((f.to_yaw - f.from_yaw + 180.0).rem_euclid(360.0)) - 180.0;
             self.render_state.bm_origin = f.from_origin.lerp(f.to_origin, t);
-            self.render_state.bm_yaw_deg = f.from_yaw + (f.to_yaw - f.from_yaw) * t;
+            self.render_state.bm_yaw_deg =
+                ((f.from_yaw + dyaw * t + 180.0).rem_euclid(360.0)) - 180.0;
             self.render_state.bm_pitch_deg = f.from_pitch + (f.to_pitch - f.from_pitch) * t;
             if t_raw >= 1.0 {
-                self.flight = None;
+                // Persist the bookmark arrival position.
+                self.layout_save_pending = true;
+                if self.last_layout_save.elapsed() >= Duration::from_millis(250) {
+                    self.save_layout();
+                    self.layout_save_pending = false;
+                    self.last_layout_save = now;
+                }
+            } else {
+                self.flight = Some(f);
             }
         }
 
@@ -907,7 +1143,16 @@ impl WallPortalApp {
         let base_rate = self.smoothing * 42.0;
         let rate = if self.pose_fast { base_rate.max(45.0) } else { base_rate };
         let alpha = 1.0 - (-rate * dt).exp();
+        if !self.target_eye.is_finite() {
+            self.target_eye = self.default_eye;
+        }
+        if !self.smoothed_eye.is_finite() {
+            self.smoothed_eye = self.default_eye;
+        }
         self.smoothed_eye = self.smoothed_eye.lerp(self.target_eye, alpha);
+        if !self.smoothed_eye.is_finite() {
+            self.smoothed_eye = self.default_eye;
+        }
         self.render_state.eye = self.smoothed_eye;
 
         // Push the selected surface corners to phones when they change (also
@@ -959,8 +1204,11 @@ impl WallPortalApp {
     }
 
     fn compute_stage_rects(&self, win_logical: EguiVec2) -> (Option<Rect>, Rect) {
-        let left_w = if self.panel_visible { 288.0 } else { 0.0 };
-        let right_w = if self.panel_visible { 264.0 } else { 0.0 };
+        // Must match the SidePanel::exact_width() values in build_egui_ui,
+        // otherwise the preview stage slips under the right panel and the
+        // pointer/NDC mapping is off by the difference.
+        let left_w = if self.panel_visible { LEFT_PANEL_W } else { 0.0 };
+        let right_w = if self.panel_visible { RIGHT_PANEL_W } else { 0.0 };
         let pad = 16.0;
         let top_h = 62.0;
         let avail_x = left_w + pad;
@@ -1107,11 +1355,10 @@ impl WallPortalApp {
         let ppp = win.scale_factor() as f32;
         let win_logical = EguiVec2::new(size.width as f32 / ppp, size.height as f32 / ppp);
 
-        let raw_input = self
-            .egui_state
-            .as_mut()
-            .expect("egui state")
-            .take_egui_input(&win);
+        let Some(es) = self.egui_state.as_mut() else {
+            return Default::default();
+        };
+        let raw_input = es.take_egui_input(&win);
 
         let mut open_projector_requested = false;
         let mut toggle_fullscreen_requested = false;
@@ -1409,7 +1656,7 @@ impl WallPortalApp {
             // 3. Left MadMapper Surfaces & Calibration Sidebar
             if self.panel_visible {
                 egui::SidePanel::left("mapping_panel")
-                    .exact_width(288.0)
+                    .exact_width(LEFT_PANEL_W)
                     .frame(
                         egui::Frame::none()
                             .fill(Color32::from_rgb(15, 15, 16))
@@ -1596,16 +1843,21 @@ impl WallPortalApp {
                                         }
                                     });
                                     ui.horizontal(|ui| {
+                                        let mut rect_changed = false;
                                         if ui.add(egui::DragValue::new(&mut s.input_rect.x).speed(0.01).range(0.0..=0.95).prefix("X:")).changed() {
-                                            layout_changed = true;
+                                            rect_changed = true;
                                         }
                                         if ui.add(egui::DragValue::new(&mut s.input_rect.y).speed(0.01).range(0.0..=0.95).prefix("Y:")).changed() {
-                                            layout_changed = true;
+                                            rect_changed = true;
                                         }
                                         if ui.add(egui::DragValue::new(&mut s.input_rect.w).speed(0.01).range(0.05..=1.0).prefix("W:")).changed() {
-                                            layout_changed = true;
+                                            rect_changed = true;
                                         }
                                         if ui.add(egui::DragValue::new(&mut s.input_rect.h).speed(0.01).range(0.05..=1.0).prefix("H:")).changed() {
+                                            rect_changed = true;
+                                        }
+                                        if rect_changed {
+                                            clamp_input_rect(&mut s.input_rect);
                                             layout_changed = true;
                                         }
                                     });
@@ -1649,7 +1901,7 @@ impl WallPortalApp {
 
                 // 4. Right Inspector: 3D Scene & Phone Tracking
                 egui::SidePanel::right("scene_panel")
-                    .exact_width(300.0)
+                    .exact_width(RIGHT_PANEL_W)
                     .frame(
                         egui::Frame::none()
                             .fill(Color32::from_rgb(15, 15, 16))
@@ -1952,6 +2204,25 @@ impl WallPortalApp {
                                             .size(10.5)
                                             .color(Color32::from_rgb(161, 161, 166)),
                                     );
+                                    if let Some(err) = self.tracker_info.error() {
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "Сервер трекинга недоступен: {err}"
+                                            ))
+                                            .size(10.0)
+                                            .color(Color32::from_rgb(235, 87, 87)),
+                                        );
+                                    } else if self.tracker_info.ip == "127.0.0.1"
+                                        || self.tracker_info.ip.is_empty()
+                                    {
+                                        ui.label(
+                                            egui::RichText::new(
+                                                "Локальный IP не найден — телефон сможет подключиться только с этого компьютера",
+                                            )
+                                            .size(10.0)
+                                            .color(Color32::from_rgb(229, 160, 64)),
+                                        );
+                                    }
                                     ui.label(
                                         egui::RichText::new(format!(
                                             "X {:.2}  Y {:.2}  Z {:.2}",
@@ -2134,9 +2405,24 @@ impl WallPortalApp {
                 ));
                 let win = Arc::new(win);
                 if let Some(ref r) = self.renderer {
-                    let surf = r.create_window_surface(win, false);
-                    self.projector_win = Some(surf);
-                    self.apply_render_scale();
+                    match r.create_window_surface(win, false) {
+                        Ok(surf) => {
+                            self.projector_win = Some(surf);
+                            // Pace to the projector only once it is actually open.
+                            if let Some(hz) = ext_mon
+                                .as_ref()
+                                .and_then(|m| m.refresh_rate_millihertz())
+                                .map(|mhz| (mhz as f32 / 1000.0).clamp(30.0, 240.0))
+                            {
+                                self.refresh_hz = hz;
+                            }
+                            self.apply_render_scale();
+                        }
+                        Err(e) => {
+                            log_diag(&format!("[projector surface error] {e}"));
+                            eprintln!("[projector surface error] {e}");
+                        }
+                    }
                 }
                 if focus_control_back {
                     if let Some(ref cw) = self.control_win {
@@ -2150,10 +2436,30 @@ impl WallPortalApp {
         }
     }
 
+    fn control_refresh_hz(&self, event_loop: &ActiveEventLoop) -> f32 {
+        self.control_win
+            .as_ref()
+            .and_then(|cw| cw.window.current_monitor())
+            .and_then(|m| m.refresh_rate_millihertz())
+            .or_else(|| {
+                event_loop
+                    .primary_monitor()
+                    .and_then(|m| m.refresh_rate_millihertz())
+            })
+            .or_else(|| {
+                event_loop
+                    .available_monitors()
+                    .find_map(|m| m.refresh_rate_millihertz())
+            })
+            .map(|mhz| (mhz as f32 / 1000.0).clamp(30.0, 240.0))
+            .unwrap_or(60.0)
+    }
+
     fn toggle_projector_window(&mut self, event_loop: &ActiveEventLoop) {
         if self.projector_win.is_some() {
             self.projector_win = None;
             self.user_closed_projector = true;
+            self.refresh_hz = self.control_refresh_hz(event_loop);
             self.apply_render_scale();
             return;
         }
@@ -2237,6 +2543,7 @@ impl WallPortalApp {
                     }
                 }
                 self.fly_vel = Vec3::ZERO;
+                self.flight = None;
                 self.save_layout();
             }
             KeyCode::ArrowUp
@@ -2245,7 +2552,9 @@ impl WallPortalApp {
             | KeyCode::ArrowRight => {
                 if self.render_state.edit_mode {
                     if let Some((si, kind, idx)) = self.selected_point {
-                        if let Some(ref cw) = self.control_win {
+                        if si != self.render_state.selected_idx {
+                            self.selected_point = None;
+                        } else if let Some(ref cw) = self.control_win {
                             let sz = cw.window.inner_size();
                             let ppp = cw.window.scale_factor() as f32;
                             let (_, preview) = self.compute_stage_rects(EguiVec2::new(
@@ -2289,6 +2598,20 @@ impl WallPortalApp {
             self.drain_tracker_events();
             self.tick_simulation();
 
+            // Minimized/occluded windows may keep receiving RedrawRequested;
+            // skip all GPU work when there is no drawable target at all.
+            let control_drawable = self.control_win.as_ref().is_some_and(|cw| {
+                let s = cw.window.inner_size();
+                s.width > 0 && s.height > 0
+            });
+            let projector_drawable = self.projector_win.as_ref().is_some_and(|pw| {
+                let s = pw.window.inner_size();
+                s.width > 0 && s.height > 0
+            });
+            if !control_drawable && !projector_drawable {
+                return;
+            }
+
             let egui_out = self.build_egui_ui(event_loop);
             self.apply_render_scale();
             let (input_vp, preview_vp) = if let Some(ref cw) = self.control_win {
@@ -2312,10 +2635,10 @@ impl WallPortalApp {
             };
 
             if let Some(ref mut r) = self.renderer {
-                if self.render_state.world == WorldKind::Village {
-                    r.ensure_village_loaded(&self.assets_dir);
-                }
-                if self.show_laptop_preview || self.projector_win.is_some() {
+                if (self.show_laptop_preview && control_drawable) || projector_drawable {
+                    if self.render_state.world == WorldKind::Village {
+                        r.ensure_village_loaded(&self.assets_dir);
+                    }
                     r.render_scene(&self.render_state);
                 }
 
@@ -2368,6 +2691,88 @@ impl WallPortalApp {
                 }
             }
 }
+}
+
+/// Keeps an input crop rectangle inside the unit stage with a usable size.
+/// Also guarantees `f32::clamp(0.0, 1.0 - w)` elsewhere can never get
+/// inverted bounds.
+fn clamp_input_rect(r: &mut mapper::InputRect) {
+    let finite = |v: f32, default: f32| if v.is_finite() { v } else { default };
+    r.w = finite(r.w, 1.0).clamp(0.05, 1.0);
+    r.h = finite(r.h, 1.0).clamp(0.05, 1.0);
+    r.x = finite(r.x, 0.0).max(0.0).min(1.0 - r.w);
+    r.y = finite(r.y, 0.0).max(0.0).min(1.0 - r.h);
+}
+
+/// Filters and clamps surfaces loaded from layout.json so a hand-edited or
+/// corrupt file cannot feed NaN/degenerate geometry into the mapper, the
+/// hit-test code or the earcut triangulator (which panics on bad input).
+fn sanitize_surfaces(list: Vec<Surface>) -> Vec<Surface> {
+    let finite = |v: f32, default: f32| if v.is_finite() { v } else { default };
+    let valid_pt = |p: &Point2| p.x.is_finite() && p.y.is_finite();
+    let clamp_pt = |p: Point2| Point2 {
+        x: finite(p.x, 0.0).clamp(0.0, 1.0),
+        y: finite(p.y, 0.0).clamp(0.0, 1.0),
+    };
+    let mut out = Vec::with_capacity(list.len());
+    for mut s in list {
+        if !s.points.iter().all(valid_pt) {
+            // Keep the surface but drop the broken geometry: fall back to its
+            // default shape rather than discarding the user's layer entirely.
+            let fresh = if s.surface_type == SurfaceType::Mask {
+                Surface::new_mask(s.id.clone(), s.name.clone())
+            } else {
+                Surface::new_quad(s.id.clone(), s.name.clone())
+            };
+            s.points = fresh.points;
+            s.warp_corners = fresh.warp_corners;
+            s.surface_type = fresh.surface_type;
+        }
+        match s.surface_type {
+            SurfaceType::Quad | SurfaceType::Mask => {
+                if s.points.len() < 4 {
+                    let fresh = if s.surface_type == SurfaceType::Mask {
+                        Surface::new_mask(s.id.clone(), s.name.clone())
+                    } else {
+                        Surface::new_quad(s.id.clone(), s.name.clone())
+                    };
+                    s.points = fresh.points;
+                    s.warp_corners = fresh.warp_corners;
+                }
+            }
+            SurfaceType::Polygon => {
+                if s.points.len() < 3 {
+                    continue;
+                }
+            }
+        }
+        s.points = s.points.into_iter().map(clamp_pt).collect();
+        // Canonical lengths: Quads/Masks are always 4 points, polygons are
+        // capped to the 16 handles the editor/drag code supports.
+        match s.surface_type {
+            SurfaceType::Quad | SurfaceType::Mask => s.points.truncate(4),
+            SurfaceType::Polygon => s.points.truncate(16),
+        }
+        for c in &mut s.warp_corners {
+            *c = clamp_pt(*c);
+        }
+        s.feather = finite(s.feather, 0.0).clamp(0.0, 0.15);
+        s.brightness = finite(s.brightness, 1.0).clamp(0.2, 1.6);
+        s.vignette = finite(s.vignette, 0.16).clamp(0.0, 0.6);
+        s.warmth = finite(s.warmth, 0.0).clamp(-0.3, 0.3);
+        s.opacity = finite(s.opacity, 1.0).clamp(0.0, 1.0);
+        s.uv_rot %= 4;
+        let r = &mut s.input_rect;
+        r.w = finite(r.w, 1.0).clamp(0.01, 1.0);
+        r.h = finite(r.h, 1.0).clamp(0.01, 1.0);
+        r.x = finite(r.x, 0.0).clamp(0.0, 1.0 - r.w);
+        r.y = finite(r.y, 0.0).clamp(0.0, 1.0 - r.h);
+        out.push(s);
+    }
+    if out.is_empty() {
+        out.push(Surface::new_quad("surface-1".into(), "Портал 1".into()));
+    }
+    out
 }
 
 fn reset_village_camera(state: &mut RenderState) {
@@ -2423,13 +2828,32 @@ impl ApplicationHandler for WallPortalApp {
                 .with_position(LogicalPosition::new(ppos.x + 20.0, ppos.y + 30.0))
                 .with_inner_size(LogicalSize::new(w, h));
         }
-        let win = Arc::new(event_loop.create_window(attrs).expect("create main window"));
+        let win = match event_loop.create_window(attrs) {
+            Ok(w) => Arc::new(w),
+            Err(e) => {
+                log_diag(&format!("[resumed] create_window failed: {e}"));
+                eprintln!("[resumed] create_window failed: {e}");
+                event_loop.exit();
+                return;
+            }
+        };
         log_diag(&format!(
             "[control_win created] outer_pos={:?} inner_size={:?} current_mon={:?}",
             win.outer_position(),
             win.inner_size(),
             win.current_monitor().and_then(|m| m.name())
         ));
+        self.refresh_hz = win
+            .current_monitor()
+            .and_then(|m| m.refresh_rate_millihertz())
+            .or_else(|| {
+                event_loop
+                    .available_monitors()
+                    .find_map(|m| m.refresh_rate_millihertz())
+            })
+            .map(|mhz| (mhz as f32 / 1000.0).clamp(30.0, 240.0))
+            .unwrap_or(60.0);
+        log_diag(&format!("[pacing] refresh_hz={:.1}", self.refresh_hz));
 
         let bluemap = if self.bluemap_available {
             load_bluemap_assets(&self.assets_dir.join("bluemap")).ok()
@@ -2438,7 +2862,15 @@ impl ApplicationHandler for WallPortalApp {
         };
 
         let renderer = PortalRenderer::new(win.clone(), bluemap.as_ref());
-        let cw = renderer.create_window_surface(win.clone(), true);
+        let cw = match renderer.create_window_surface(win.clone(), true) {
+            Ok(cw) => cw,
+            Err(e) => {
+                log_diag(&format!("[control surface error] {e}"));
+                eprintln!("[control surface error] {e}");
+                event_loop.exit();
+                return;
+            }
+        };
         let egui_state = egui_winit::State::new(
             self.egui_ctx.clone(),
             egui::ViewportId::ROOT,
@@ -2491,6 +2923,7 @@ impl ApplicationHandler for WallPortalApp {
                 WindowEvent::CloseRequested => {
                     self.projector_win = None;
                     self.user_closed_projector = true;
+                    self.refresh_hz = self.control_refresh_hz(event_loop);
                     self.apply_render_scale();
                 }
                 WindowEvent::Resized(sz) => {
@@ -2503,6 +2936,10 @@ impl ApplicationHandler for WallPortalApp {
                     if let PhysicalKey::Code(code) = event.physical_key {
                         self.handle_key_input(code, event.state, event.repeat);
                     }
+                }
+                WindowEvent::ModifiersChanged(m) => {
+                    self.alt_held = m.state().alt_key();
+                    self.shift_held = m.state().shift_key();
                 }
                 WindowEvent::Focused(false) => {
                     self.held_keys.clear();
@@ -2533,6 +2970,10 @@ impl ApplicationHandler for WallPortalApp {
 
         match event {
             WindowEvent::CloseRequested => {
+                if self.layout_save_pending {
+                    self.save_layout();
+                    self.layout_save_pending = false;
+                }
                 log_diag("[control_win] CloseRequested -> exiting");
                 event_loop.exit();
             }
@@ -2553,7 +2994,20 @@ impl ApplicationHandler for WallPortalApp {
                 self.fly_vel = Vec3::ZERO;
                 self.alt_held = false;
                 self.shift_held = false;
-                self.drag = None;
+                if self.drag.take().is_some() {
+                    self.save_layout();
+                }
+                self.look_drag_last = None;
+                self.look_press_start = None;
+                self.look_dragged = false;
+            }
+            WindowEvent::CursorLeft { .. } => {
+                // Wayland/X11 may not deliver the release once the pointer
+                // leaves the window mid-drag; end the gesture instead of
+                // leaving the point/look drag stuck on the next pointer move.
+                if self.drag.take().is_some() {
+                    self.save_layout();
+                }
                 self.look_drag_last = None;
                 self.look_press_start = None;
                 self.look_dragged = false;
@@ -2613,10 +3067,20 @@ impl ApplicationHandler for WallPortalApp {
                                     let ih = in_stage.height().max(1.0);
                                     let nx = ((pos.x - in_stage.min.x) / iw).clamp(0.0, 1.0);
                                     let ny = ((pos.y - in_stage.min.y) / ih).clamp(0.0, 1.0);
-                                    let mut left = d.orig_input.x;
-                                    let mut top = d.orig_input.y;
-                                    let mut right = d.orig_input.x + d.orig_input.w;
-                                    let mut bottom = d.orig_input.y + d.orig_input.h;
+                                    let mut left = d.orig_input.x.clamp(0.0, 1.0);
+                                    let mut top = d.orig_input.y.clamp(0.0, 1.0);
+                                    let mut right = (d.orig_input.x + d.orig_input.w).clamp(0.0, 1.0);
+                                    let mut bottom = (d.orig_input.y + d.orig_input.h).clamp(0.0, 1.0);
+                                    // Keep a valid rectangle even if the stored
+                                    // input rect was inconsistent.
+                                    if right - left < 0.05 {
+                                        right = (left + 0.05).min(1.0);
+                                        left = (right - 0.05).max(0.0);
+                                    }
+                                    if bottom - top < 0.05 {
+                                        bottom = (top + 0.05).min(1.0);
+                                        top = (bottom - 0.05).max(0.0);
+                                    }
                                     match d.index {
                                         0 => {
                                             left = nx.min(right - 0.05);
@@ -2635,12 +3099,14 @@ impl ApplicationHandler for WallPortalApp {
                                             bottom = ny.max(top + 0.05);
                                         }
                                     }
-                                    s.input_rect = mapper::InputRect {
+                                    let mut r = mapper::InputRect {
                                         x: left,
                                         y: top,
                                         w: right - left,
                                         h: bottom - top,
                                     };
+                                    clamp_input_rect(&mut r);
+                                    s.input_rect = r;
                                 }
                             }
                             HandleKind::InputMove => {
@@ -2649,8 +3115,14 @@ impl ApplicationHandler for WallPortalApp {
                                     let ih = in_stage.height().max(1.0);
                                     let dx = (pos.x - d.start_mouse.x) / iw;
                                     let dy = (pos.y - d.start_mouse.y) / ih;
-                                    s.input_rect.x = (d.orig_input.x + dx).clamp(0.0, 1.0 - d.orig_input.w);
-                                    s.input_rect.y = (d.orig_input.y + dy).clamp(0.0, 1.0 - d.orig_input.h);
+                                    // Never call f32::clamp with reversed bounds
+                                    // (panics in release) when w/h > 1.
+                                    let w = d.orig_input.w.clamp(0.05, 1.0);
+                                    let h = d.orig_input.h.clamp(0.05, 1.0);
+                                    s.input_rect.w = w;
+                                    s.input_rect.h = h;
+                                    s.input_rect.x = (d.orig_input.x + dx).max(0.0).min(1.0 - w);
+                                    s.input_rect.y = (d.orig_input.y + dy).max(0.0).min(1.0 - h);
                                 }
                             }
                             HandleKind::Point | HandleKind::Midpoint => {
@@ -2678,12 +3150,12 @@ impl ApplicationHandler for WallPortalApp {
                                 let dx = (pos.x - d.start_mouse.x) / pw;
                                 let dy = (pos.y - d.start_mouse.y) / ph;
                                 for i in 0..d.orig_len.min(s.points.len()) {
-                                    s.points[i].x = d.orig_points[i].x + dx;
-                                    s.points[i].y = d.orig_points[i].y + dy;
+                                    s.points[i].x = (d.orig_points[i].x + dx).clamp(0.0, 1.0);
+                                    s.points[i].y = (d.orig_points[i].y + dy).clamp(0.0, 1.0);
                                 }
                                 for i in 0..4 {
-                                    s.warp_corners[i].x = d.orig_warp[i].x + dx;
-                                    s.warp_corners[i].y = d.orig_warp[i].y + dy;
+                                    s.warp_corners[i].x = (d.orig_warp[i].x + dx).clamp(0.0, 1.0);
+                                    s.warp_corners[i].y = (d.orig_warp[i].y + dy).clamp(0.0, 1.0);
                                 }
                             }
                         }
@@ -2724,7 +3196,9 @@ impl ApplicationHandler for WallPortalApp {
             WindowEvent::MouseInput { state, button, .. } => {
                 if consumed_by_egui {
                     if state == ElementState::Released {
-                        self.drag = None;
+                        if self.drag.take().is_some() {
+                            self.save_layout();
+                        }
                         self.look_drag_last = None;
                         self.look_press_start = None;
                         self.look_dragged = false;
@@ -2852,6 +3326,21 @@ impl ApplicationHandler for WallPortalApp {
                 self.open_projector_window(event_loop, true);
             }
         }
+        // Pace redraws to the display refresh instead of `ControlFlow::Poll`:
+        // the control window uses AutoNoVsync, so polling rendered unbounded
+        // (hundreds of fps) when no vsynced projector was open, burning CPU,
+        // heating the laptop and adding scheduling jitter to phone poses.
+        let now = Instant::now();
+        if now < self.next_frame_at {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(self.next_frame_at));
+            return;
+        }
+        // Refresh rate is cached (queried at startup / projector open): on
+        // Wayland querying monitors every frame would be a roundtrip.
+        // Schedule from "now" (not from the previous deadline) so a slow
+        // frame does not cause a burst of catch-up frames.
+        self.next_frame_at = now + Duration::from_secs_f32(1.0 / self.refresh_hz.max(30.0));
+        event_loop.set_control_flow(ControlFlow::WaitUntil(self.next_frame_at));
         self.frame_scheduled = true;
         if let Some(ref cw) = self.control_win {
             cw.window.request_redraw();
@@ -2901,7 +3390,69 @@ fn main() {
         .unwrap_or_else(|| PathBuf::from("assets"));
 
     let event_loop = EventLoop::new().expect("create event loop");
-    event_loop.set_control_flow(ControlFlow::Poll);
+    event_loop.set_control_flow(ControlFlow::Wait);
     let mut app = WallPortalApp::new(assets_dir);
-    let _ = event_loop.run_app(&mut app);
+    if let Err(e) = event_loop.run_app(&mut app) {
+        log_diag(&format!("[event_loop] run_app failed: {e}"));
+        eprintln!("[event_loop] run_app failed: {e}");
+    }
+}
+
+#[cfg(test)]
+mod layout_sanitize_tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_surfaces_repairs_corrupt_entries() {
+        // Empty list falls back to one valid quad.
+        let out = sanitize_surfaces(Vec::new());
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].points.len(), 4);
+
+        // Polygon with too few points is dropped; NaN points reset the quad.
+        let mut poly = Surface::new_quad("poly".into(), "poly".into());
+        poly.surface_type = SurfaceType::Polygon;
+        poly.points.truncate(2);
+        let mut quad = Surface::new_quad("q".into(), "q".into());
+        quad.points[1].x = f32::NAN;
+        quad.feather = 9.0;
+        quad.input_rect = mapper::InputRect {
+            x: 0.9,
+            y: -5.0,
+            w: 0.5,
+            h: f32::NAN,
+        };
+        quad.uv_rot = 7;
+        let out = sanitize_surfaces(vec![poly, quad]);
+        assert_eq!(out.len(), 1);
+        let q = &out[0];
+        assert_eq!(q.points.len(), 4);
+        assert!(q.points.iter().all(|p| p.x.is_finite() && p.y.is_finite()));
+        assert!(q.feather <= 0.15);
+        assert_eq!(q.uv_rot, 3);
+        let r = q.input_rect;
+        assert!(r.w.is_finite() && r.h.is_finite());
+        assert!(r.x + r.w <= 1.0001 && r.y + r.h <= 1.0001 && r.x >= 0.0 && r.y >= 0.0);
+    }
+
+    #[test]
+    fn clamp_input_rect_never_leaves_inverted_bounds() {
+        // The P0 drag panic happened when w/h were > 1 and the move handler
+        // called f32::clamp(0.0, 1.0 - w). The rect must always be valid.
+        let mut r = mapper::InputRect {
+            x: 0.8,
+            y: -2.0,
+            w: 1.7,
+            h: f32::NAN,
+        };
+        clamp_input_rect(&mut r);
+        assert!(r.w <= 1.0 && r.w >= 0.05);
+        assert!(r.h <= 1.0 && r.h >= 0.05);
+        assert!(r.x >= 0.0 && r.x + r.w <= 1.0001);
+        assert!(r.y >= 0.0 && r.y + r.h <= 1.0001);
+        let mut r2 = mapper::InputRect { x: 0.9, y: 0.9, w: 0.5, h: 0.5 };
+        clamp_input_rect(&mut r2);
+        assert!((r2.x + r2.w - 1.0).abs() < 1e-5);
+        assert!((r2.y + r2.h - 1.0).abs() < 1e-5);
+    }
 }
