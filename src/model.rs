@@ -7,6 +7,7 @@
 
 use glam::{Mat4, Quat, Vec3};
 use serde_json::Value;
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -148,6 +149,8 @@ struct AccessorView<'a> {
     components: usize,
 }
 
+const MAX_ACCESSOR_COUNT: usize = 100_000_000;
+
 fn accessor_view<'a>(
     json: &Value,
     bin: &'a [u8],
@@ -156,37 +159,101 @@ fn accessor_view<'a>(
     let acc = json["accessors"]
         .get(accessor_idx)
         .ok_or_else(|| format!("accessor {accessor_idx} missing"))?;
-    let count = acc["count"].as_u64().unwrap_or(0) as usize;
+    if acc.get("sparse").map(|v| !v.is_null()).unwrap_or(false) {
+        return Err(format!("accessor {accessor_idx} uses unsupported sparse storage"));
+    }
+    let count_u64 = acc["count"].as_u64().unwrap_or(0);
+    if count_u64 > MAX_ACCESSOR_COUNT as u64 {
+        return Err(format!(
+            "accessor {accessor_idx} count {count_u64} exceeds cap {MAX_ACCESSOR_COUNT}"
+        ));
+    }
+    let count = usize::try_from(count_u64)
+        .map_err(|_| format!("accessor {accessor_idx} count does not fit usize"))?;
     let component_type = acc["componentType"].as_u64().unwrap_or(5126);
     let components = type_components(acc["type"].as_str().unwrap_or("SCALAR"));
-    let bv_idx = acc["bufferView"]
+    let bv_idx_u64 = acc["bufferView"]
         .as_u64()
-        .ok_or_else(|| format!("accessor {accessor_idx} has no bufferView"))?
-        as usize;
+        .ok_or_else(|| format!("accessor {accessor_idx} has no bufferView"))?;
+    let bv_idx = usize::try_from(bv_idx_u64)
+        .map_err(|_| format!("accessor {accessor_idx} bufferView index too large"))?;
     let bv = json["bufferViews"]
         .get(bv_idx)
         .ok_or_else(|| format!("bufferView {bv_idx} missing"))?;
-    let acc_off = acc["byteOffset"].as_u64().unwrap_or(0) as usize;
-    let bv_off = bv["byteOffset"].as_u64().unwrap_or(0) as usize;
-    let elem_size = component_size(component_type) * components;
-    let stride = bv["byteStride"]
-        .as_u64()
-        .map(|v| v as usize)
-        .filter(|&v| v >= elem_size && v > 0)
-        .unwrap_or(elem_size);
-    let start = bv_off
-        .checked_add(acc_off)
-        .ok_or_else(|| "accessor offset overflow".to_string())?;
+    let acc_off = usize::try_from(acc["byteOffset"].as_u64().unwrap_or(0))
+        .map_err(|_| "accessor byteOffset too large".to_string())?;
+    let bv_off = usize::try_from(bv["byteOffset"].as_u64().unwrap_or(0))
+        .map_err(|_| "bufferView byteOffset too large".to_string())?;
+    let bv_len = usize::try_from(
+        bv["byteLength"]
+            .as_u64()
+            .ok_or_else(|| format!("bufferView {bv_idx} missing byteLength"))?,
+    )
+    .map_err(|_| format!("bufferView {bv_idx} byteLength too large"))?;
+    let elem_size = component_size(component_type)
+        .checked_mul(components)
+        .ok_or_else(|| format!("accessor {accessor_idx} element size overflow"))?;
+    let stride = match bv["byteStride"].as_u64() {
+        Some(v) => {
+            let v = usize::try_from(v).map_err(|_| "byteStride too large".to_string())?;
+            if v >= elem_size && v > 0 {
+                v
+            } else {
+                elem_size
+            }
+        }
+        None => elem_size,
+    };
+    if stride == 0 {
+        return Err(format!("accessor {accessor_idx} has zero stride"));
+    }
     let needed = if count == 0 {
         0
     } else {
-        (count - 1) * stride + elem_size
+        (count - 1)
+            .checked_mul(stride)
+            .and_then(|v| v.checked_add(elem_size))
+            .ok_or_else(|| format!("accessor {accessor_idx} byte size overflow"))?
     };
-    if start > bin.len() || start.saturating_add(needed) > bin.len() {
+    let rel_end = acc_off
+        .checked_add(needed)
+        .ok_or_else(|| format!("accessor {accessor_idx} offset overflow"))?;
+    if rel_end > bv_len {
+        return Err(format!(
+            "accessor {accessor_idx} exceeds bufferView byteLength"
+        ));
+    }
+    let buf_idx_u64 = bv["buffer"].as_u64().unwrap_or(0);
+    let buf_idx = usize::try_from(buf_idx_u64)
+        .map_err(|_| format!("bufferView {bv_idx} buffer index too large"))?;
+    let buf = json["buffers"]
+        .get(buf_idx)
+        .ok_or_else(|| format!("buffer {buf_idx} missing"))?;
+    let buf_len = usize::try_from(
+        buf["byteLength"]
+            .as_u64()
+            .ok_or_else(|| format!("buffer {buf_idx} missing byteLength"))?,
+    )
+    .map_err(|_| format!("buffer {buf_idx} byteLength too large"))?;
+    let bv_end = bv_off
+        .checked_add(bv_len)
+        .ok_or_else(|| format!("bufferView {bv_idx} range overflow"))?;
+    if bv_end > buf_len {
+        return Err(format!(
+            "bufferView {bv_idx} exceeds buffer {buf_idx} byteLength"
+        ));
+    }
+    let start = bv_off
+        .checked_add(acc_off)
+        .ok_or_else(|| "accessor offset overflow".to_string())?;
+    let end = start
+        .checked_add(needed)
+        .ok_or_else(|| format!("accessor {accessor_idx} out of bounds"))?;
+    if end > bin.len() || end > buf_len {
         return Err(format!("accessor {accessor_idx} out of bounds"));
     }
     Ok(AccessorView {
-        bytes: &bin[start..start + needed],
+        bytes: &bin[start..end],
         count,
         stride,
         component_type,
@@ -195,10 +262,12 @@ fn accessor_view<'a>(
 }
 
 impl AccessorView<'_> {
-    fn row(&self, i: usize) -> &[u8] {
-        let off = i * self.stride;
-        let len = self.components * component_size(self.component_type);
-        &self.bytes[off..off + len]
+    /// Returns the bytes for row `i`, or `None` if the row is out of bounds.
+    fn row(&self, i: usize) -> Option<&[u8]> {
+        let len = self.components.checked_mul(component_size(self.component_type))?;
+        let off = i.checked_mul(self.stride)?;
+        let end = off.checked_add(len)?;
+        self.bytes.get(off..end)
     }
 
     fn vec3_f32(&self) -> Result<Vec<Vec3>, String> {
@@ -207,7 +276,12 @@ impl AccessorView<'_> {
         }
         let mut out = Vec::with_capacity(self.count);
         for i in 0..self.count {
-            let r = self.row(i);
+            let r = self
+                .row(i)
+                .ok_or_else(|| "accessor row out of bounds".to_string())?;
+            if r.len() < 12 {
+                return Err("accessor VEC3 row too short".into());
+            }
             out.push(Vec3::new(f32_at(r, 0), f32_at(r, 4), f32_at(r, 8)));
         }
         Ok(out)
@@ -219,7 +293,12 @@ impl AccessorView<'_> {
         }
         let mut out = Vec::with_capacity(self.count);
         for i in 0..self.count {
-            let r = self.row(i);
+            let r = self
+                .row(i)
+                .ok_or_else(|| "accessor row out of bounds".to_string())?;
+            if r.len() < 8 {
+                return Err("accessor VEC2 row too short".into());
+            }
             out.push([f32_at(r, 0), f32_at(r, 4)]);
         }
         Ok(out)
@@ -231,11 +310,22 @@ impl AccessorView<'_> {
         }
         let mut out = Vec::with_capacity(self.count);
         for i in 0..self.count {
-            let r = self.row(i);
+            let r = self
+                .row(i)
+                .ok_or_else(|| "accessor row out of bounds".to_string())?;
             let v = match self.component_type {
-                5125 => u32::from_le_bytes([r[0], r[1], r[2], r[3]]),
-                5123 => u16::from_le_bytes([r[0], r[1]]) as u32,
-                5121 => r[0] as u32,
+                5125 => {
+                    let b = r.get(0..4).ok_or("index row too short")?;
+                    u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+                }
+                5123 => {
+                    let b = r.get(0..2).ok_or("index row too short")?;
+                    u16::from_le_bytes([b[0], b[1]]) as u32
+                }
+                5121 => {
+                    let b = r.get(0).ok_or("index row too short")?;
+                    *b as u32
+                }
                 _ => return Err("unsupported index component type".into()),
             };
             out.push(v);
@@ -329,7 +419,13 @@ fn node_local_matrix(node: &Value) -> Mat4 {
             )
         })
         .unwrap_or(Vec3::ONE);
-    Mat4::from_scale_rotation_translation(s, Quat::from_xyzw(r[0], r[1], r[2], r[3]), t)
+    let quat = Quat::from_xyzw(r[0], r[1], r[2], r[3]);
+    let q = if quat.length_squared().is_finite() && quat.length_squared() > 1e-12 {
+        quat.normalize()
+    } else {
+        Quat::IDENTITY
+    };
+    Mat4::from_scale_rotation_translation(s, q, t)
 }
 
 struct Accum {
@@ -338,6 +434,9 @@ struct Accum {
     uvs: Vec<[f32; 2]>,
     indices: Vec<u32>,
 }
+
+const MAX_TOTAL_VERTICES: usize = 30_000_000;
+const MAX_TOTAL_TRIANGLES: usize = 30_000_000;
 
 fn load_mesh(
     json: &Value,
@@ -357,8 +456,20 @@ fn load_mesh(
         let Some(pos_idx) = attrs.get("POSITION").and_then(|v| v.as_u64()) else {
             continue;
         };
-        let pos = accessor_view(json, bin, pos_idx as usize)?.vec3_f32()?;
+        let pos = match accessor_view(json, bin, pos_idx as usize)
+            .and_then(|av| av.vec3_f32())
+        {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("model: skipping primitive (POSITION accessor {pos_idx}): {e}");
+                continue;
+            }
+        };
         if pos.is_empty() {
+            continue;
+        }
+        if pos.iter().any(|p| !p.is_finite()) {
+            eprintln!("model: skipping primitive with non-finite positions");
             continue;
         }
         let normals = attrs
@@ -374,30 +485,74 @@ fn load_mesh(
             .and_then(|av| av.vec2_f32().ok())
             .filter(|v| v.len() == pos.len());
         let raw_indices = match pr.get("indices").and_then(|v| v.as_u64()) {
-            Some(ii) => Some(accessor_view(json, bin, ii as usize)?.indices()?),
+            Some(ii) => match accessor_view(json, bin, ii as usize)
+                .and_then(|av| av.indices())
+            {
+                Ok(v) => Some(v),
+                Err(e) => {
+                    eprintln!("model: skipping primitive (index accessor {ii}): {e}");
+                    continue;
+                }
+            },
             None => None,
         };
-        let vbase = acc.positions.len() as u32;
+        let new_verts = acc
+            .positions
+            .len()
+            .checked_add(pos.len())
+            .ok_or_else(|| "model vertex count overflow".to_string())?;
+        if new_verts > MAX_TOTAL_VERTICES {
+            return Err(format!(
+                "model exceeds vertex cap ({MAX_TOTAL_VERTICES})"
+            ));
+        }
+        let mut new_positions = Vec::with_capacity(pos.len());
+        let mut new_normals = Vec::with_capacity(pos.len());
+        let mut new_uvs = Vec::with_capacity(pos.len());
+        let mut bad_position = false;
         for i in 0..pos.len() {
             let p = world.transform_point3(pos[i]);
+            if !p.is_finite() {
+                bad_position = true;
+                break;
+            }
             let n = normals
                 .as_ref()
                 .and_then(|v| v.get(i))
                 .map(|&n| world.transform_vector3(n).normalize_or_zero())
-                .filter(|n| n.length_squared() > 0.25)
+                .filter(|n| n.length_squared() > 0.25 && n.is_finite())
                 .unwrap_or(Vec3::Z);
-            let uv = uvs.as_ref().and_then(|v| v.get(i)).copied().unwrap_or([0.0, 0.0]);
-            acc.positions.push([p.x, p.y, p.z]);
-            acc.normals.push([
+            let uv = uvs
+                .as_ref()
+                .and_then(|v| v.get(i))
+                .copied()
+                .filter(|uv| uv[0].is_finite() && uv[1].is_finite())
+                .unwrap_or([0.0, 0.0]);
+            new_positions.push([p.x, p.y, p.z]);
+            new_normals.push([
                 (n.x * 127.0).round().clamp(-127.0, 127.0) as i8,
                 (n.y * 127.0).round().clamp(-127.0, 127.0) as i8,
                 (n.z * 127.0).round().clamp(-127.0, 127.0) as i8,
                 0,
             ]);
-            acc.uvs.push(uv);
+            new_uvs.push(uv);
         }
+        if bad_position {
+            eprintln!("model: skipping primitive with non-finite transformed positions");
+            continue;
+        }
+        let vbase = acc.positions.len() as u32;
+        acc.positions.extend(new_positions);
+        acc.normals.extend(new_normals);
+        acc.uvs.extend(new_uvs);
         let vlen = pos.len() as u32;
         if let Some(ri) = raw_indices {
+            let new_tris = ri.len() / 3;
+            if new_tris > MAX_TOTAL_TRIANGLES.saturating_sub(acc.indices.len() / 3) {
+                return Err(format!(
+                    "model exceeds triangle cap ({MAX_TOTAL_TRIANGLES})"
+                ));
+            }
             for k in (0..ri.len()).step_by(3) {
                 if k + 2 < ri.len() {
                     let (a, b, c) = (ri[k], ri[k + 1], ri[k + 2]);
@@ -409,6 +564,12 @@ fn load_mesh(
                 }
             }
         } else {
+            let new_tris = pos.len() / 3;
+            if new_tris > MAX_TOTAL_TRIANGLES.saturating_sub(acc.indices.len() / 3) {
+                return Err(format!(
+                    "model exceeds triangle cap ({MAX_TOTAL_TRIANGLES})"
+                ));
+            }
             for i in (0..pos.len()).step_by(3) {
                 if i + 2 < pos.len() {
                     acc.indices.push(vbase + i as u32);
@@ -428,9 +589,15 @@ fn visit_node(
     parent: Mat4,
     acc: &mut Accum,
     depth: usize,
+    visited: &mut HashSet<usize>,
 ) -> Result<(), String> {
     if depth > 256 {
         return Err("node hierarchy too deep".into());
+    }
+    if !visited.insert(node_idx) {
+        return Err(format!(
+            "node {node_idx} revisited (cycle or shared node reference)"
+        ));
     }
     let node = json["nodes"]
         .get(node_idx)
@@ -445,7 +612,7 @@ fn visit_node(
     if let Some(children) = node.get("children").and_then(|v| v.as_array()) {
         for c in children {
             if let Some(ci) = c.as_u64() {
-                visit_node(json, bin, ci as usize, world, acc, depth + 1)?;
+                visit_node(json, bin, ci as usize, world, acc, depth + 1, visited)?;
             }
         }
     }
@@ -493,10 +660,18 @@ fn decode_texture(json: &Value, bin: &[u8]) -> Result<(u32, Vec<u8>), String> {
         .map_err(|e| format!("texture decode failed: {e}"))?;
     let rgba = decoded.to_rgba8();
     let (w, h) = rgba.dimensions();
-    if w == h && w.is_power_of_two() {
+    if w == 0 || h == 0 {
+        return Err("texture image has zero dimensions".into());
+    }
+    const MAX_TEXTURE_SIDE: u32 = 4096;
+    if w == h && w.is_power_of_two() && w <= MAX_TEXTURE_SIDE {
         Ok((w, rgba.into_raw()))
     } else {
-        let side = w.max(h).next_power_of_two().clamp(1, 2048);
+        let side = w
+            .max(h)
+            .checked_next_power_of_two()
+            .unwrap_or(MAX_TEXTURE_SIDE)
+            .clamp(1, MAX_TEXTURE_SIDE);
         let resized =
             image::imageops::resize(&rgba, side, side, image::imageops::FilterType::Triangle);
         Ok((side, resized.into_raw()))
@@ -680,9 +855,18 @@ pub fn load_glb_model(path: &Path) -> Result<ModelAssets, String> {
             .and_then(|s| s["nodes"].as_array())
             .or_else(|| scenes.first().and_then(|s| s["nodes"].as_array()));
         if let Some(roots) = roots {
+            let mut visited = HashSet::new();
             for r in roots {
                 if let Some(ri) = r.as_u64() {
-                    visit_node(json, bin, ri as usize, Mat4::IDENTITY, &mut acc, 0)?;
+                    visit_node(
+                        json,
+                        bin,
+                        ri as usize,
+                        Mat4::IDENTITY,
+                        &mut acc,
+                        0,
+                        &mut visited,
+                    )?;
                 }
             }
         }
@@ -728,31 +912,58 @@ pub fn load_glb_model(path: &Path) -> Result<ModelAssets, String> {
     })
 }
 
-/// Builds a power-of-two mip chain (2x2 box filter) concatenated in mip order
-/// for `create_texture_with_data` (LayerMajor).
+/// Builds a power-of-two mip chain (box filter, including odd-dimension tails)
+/// concatenated in mip order for `create_texture_with_data` (LayerMajor).
 pub fn build_mip_chain(rgba: &[u8], width: u32, height: u32) -> (Vec<u8>, u32) {
-    let mut levels: Vec<Vec<u8>> = Vec::new();
+    const MAX_MIP_BYTES: usize = 256 * 1024 * 1024;
     let (mut w, mut h) = (width.max(1), height.max(1));
+    let base_len = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|v| v.checked_mul(4));
+    let Some(base_len) = base_len else {
+        return (Vec::new(), 0);
+    };
+    if rgba.len() != base_len {
+        return (rgba.to_vec(), 1);
+    }
+    if base_len > MAX_MIP_BYTES {
+        return (Vec::new(), 0);
+    }
+    let mut levels: Vec<Vec<u8>> = Vec::new();
     levels.push(rgba.to_vec());
     let mut level_count = 1u32;
+    let mut total_bytes = base_len;
     while w > 1 || h > 1 {
-        let nw = (w / 2).max(1);
-        let nh = (h / 2).max(1);
+        let nw = if w > 1 { w / 2 + (w & 1) } else { 1 };
+        let nh = if h > 1 { h / 2 + (h & 1) } else { 1 };
         let prev_len = (w as usize) * (h as usize) * 4;
         let prev: &[u8] = &levels[levels.len() - 1];
         if prev.len() != prev_len {
             break;
         }
-        let mut next = vec![0u8; (nw as usize) * (nh as usize) * 4];
+        let Some(next_len) = (nw as usize)
+            .checked_mul(nh as usize)
+            .and_then(|v| v.checked_mul(4))
+        else {
+            break;
+        };
+        if total_bytes.saturating_add(next_len) > MAX_MIP_BYTES {
+            break;
+        }
+        let mut next = vec![0u8; next_len];
+        let wu = w as usize;
+        let hu = h as usize;
         for y in 0..nh as usize {
+            let sy0 = y * 2;
+            let sy1 = (sy0 + 2).min(hu);
             for x in 0..nw as usize {
+                let sx0 = x * 2;
+                let sx1 = (sx0 + 2).min(wu);
                 let mut sums = [0u32; 4];
                 let mut cnt = 0u32;
-                for dy in 0..2 {
-                    for dx in 0..2 {
-                        let sx = (x * 2 + dx).min(w as usize - 1);
-                        let sy = (y * 2 + dy).min(h as usize - 1);
-                        let idx = (sy * w as usize + sx) * 4;
+                for sy in sy0..sy1 {
+                    for sx in sx0..sx1 {
+                        let idx = (sy * wu + sx) * 4;
                         for c in 0..4 {
                             sums[c] += prev[idx + c] as u32;
                         }
@@ -761,10 +972,11 @@ pub fn build_mip_chain(rgba: &[u8], width: u32, height: u32) -> (Vec<u8>, u32) {
                 }
                 let o = (y * nw as usize + x) * 4;
                 for c in 0..4 {
-                    next[o + c] = (sums[c] / cnt) as u8;
+                    next[o + c] = if cnt > 0 { (sums[c] / cnt) as u8 } else { 0 };
                 }
             }
         }
+        total_bytes += next_len;
         levels.push(next);
         w = nw;
         h = nh;
@@ -846,12 +1058,28 @@ pub fn raycast_model(
             continue;
         }
         let s = ch.index_start as usize;
+        if s >= indices.len() {
+            continue;
+        }
         let e = s.saturating_add(ch.index_count as usize).min(indices.len());
         let vs = ch.vertex_start as usize;
         for tri in indices[s..e].chunks_exact(3) {
-            let a = Vec3::from_array(positions[vs + tri[0] as usize]);
-            let b = Vec3::from_array(positions[vs + tri[1] as usize]);
-            let c = Vec3::from_array(positions[vs + tri[2] as usize]);
+            let (Some(a), Some(b), Some(c)) = (
+                vs.checked_add(tri[0] as usize)
+                    .and_then(|i| positions.get(i))
+                    .copied(),
+                vs.checked_add(tri[1] as usize)
+                    .and_then(|i| positions.get(i))
+                    .copied(),
+                vs.checked_add(tri[2] as usize)
+                    .and_then(|i| positions.get(i))
+                    .copied(),
+            ) else {
+                continue;
+            };
+            let a = Vec3::from_array(a);
+            let b = Vec3::from_array(b);
+            let c = Vec3::from_array(c);
             if let Some(t) = ray_tri(origin, dir, a, b, c) {
                 if t < best_t {
                     best_t = t;
@@ -876,6 +1104,163 @@ mod tests {
         assert_eq!(levels, 4); // 8, 4, 2, 1
         let total: usize = (8 * 8 + 4 * 4 + 2 * 2 + 1) * 4;
         assert_eq!(data.len(), total);
+    }
+
+    #[test]
+    fn mip_chain_handles_odd_dimensions_and_tail() {
+        // 3x1 row: last column must belong to the last destination pixel.
+        let mut rgba = Vec::new();
+        for r in [10u8, 20, 30] {
+            rgba.extend_from_slice(&[r, 0, 0, 255]);
+        }
+        let (data, levels) = build_mip_chain(&rgba, 3, 1);
+        assert_eq!(levels, 3); // 3x1, 2x1, 1x1
+        assert_eq!(data.len(), (3 + 2 + 1) * 4);
+        // Level 1 starts at byte 12: avg(10,20)=15, tail col 30.
+        assert_eq!(data[12], 15);
+        assert_eq!(data[16], 30);
+        // Level 2 starts at byte 20: avg(15,30)=22.
+        assert_eq!(data[20], 22);
+
+        // 3x5 -> 2x3 -> 1x2 -> 1x1, constant color preserved.
+        let rgba = vec![200u8; 3 * 5 * 4];
+        let (data, levels) = build_mip_chain(&rgba, 3, 5);
+        assert_eq!(levels, 4);
+        let total = (15 + 6 + 2 + 1) * 4;
+        assert_eq!(data.len(), total);
+        assert!(data.iter().all(|&b| b == 200));
+    }
+
+    #[test]
+    fn accessor_view_rejects_sparse_overflow_and_bad_bounds() {
+        let json = serde_json::json!({
+            "buffers": [{"byteLength": 12}],
+            "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": 12}],
+            "accessors": [{
+                "bufferView": 0, "componentType": 5126, "count": 1, "type": "VEC3"
+            }]
+        });
+        let bin = vec![0u8; 12];
+        assert!(accessor_view(&json, &bin, 0).is_ok());
+
+        let mut sparse = json.clone();
+        sparse["accessors"][0]["sparse"] = serde_json::json!({"count": 1});
+        assert!(accessor_view(&sparse, &bin, 0).is_err());
+
+        let mut short_bv = json.clone();
+        short_bv["bufferViews"][0]["byteLength"] = serde_json::json!(8);
+        assert!(accessor_view(&short_bv, &bin, 0).is_err());
+
+        let mut short_buf = json.clone();
+        short_buf["buffers"][0]["byteLength"] = serde_json::json!(8);
+        assert!(accessor_view(&short_buf, &bin, 0).is_err());
+
+        let mut huge = json.clone();
+        huge["accessors"][0]["count"] = serde_json::json!(100_000_001u64);
+        assert!(accessor_view(&huge, &bin, 0).is_err());
+
+        let mut overflow = json.clone();
+        overflow["accessors"][0]["count"] = serde_json::json!(2);
+        overflow["bufferViews"][0]["byteStride"] = serde_json::json!(u64::MAX);
+        assert!(accessor_view(&overflow, &bin, 0).is_err());
+    }
+
+    #[test]
+    fn load_mesh_skips_bad_primitives_and_nonfinite_positions() {
+        let mut bin = Vec::new();
+        for v in [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
+            bin.extend_from_slice(&v.to_le_bytes());
+        }
+        for _ in 0..3 {
+            for v in [f32::NAN, 0.0f32, 0.0] {
+                bin.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        let json = serde_json::json!({
+            "buffers": [{"byteLength": 72}],
+            "bufferViews": [{"buffer": 0, "byteOffset": 0, "byteLength": 72}],
+            "accessors": [
+                {"bufferView": 0, "byteOffset": 0, "componentType": 5126, "count": 3, "type": "VEC3"},
+                {"bufferView": 0, "byteOffset": 0, "componentType": 5123, "count": 3, "type": "VEC3"},
+                {"bufferView": 0, "byteOffset": 36, "componentType": 5126, "count": 3, "type": "VEC3"}
+            ]
+        });
+        let mesh = serde_json::json!({
+            "primitives": [
+                {"attributes": {"POSITION": 1}},
+                {"attributes": {"POSITION": 0}},
+                {"attributes": {"POSITION": 2}}
+            ]
+        });
+        let mut acc = Accum {
+            positions: Vec::new(),
+            normals: Vec::new(),
+            uvs: Vec::new(),
+            indices: Vec::new(),
+        };
+        load_mesh(&json, &bin, &mesh, Mat4::IDENTITY, &mut acc).expect("valid primitive loads");
+        assert_eq!(acc.positions.len(), 3);
+        assert_eq!(acc.indices, vec![0, 1, 2]);
+        assert!(acc.positions.iter().all(|p| p.iter().all(|v| v.is_finite())));
+    }
+
+    #[test]
+    fn node_rotation_quaternion_is_normalized_or_falls_back() {
+        for rot in [
+            [0.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 2.0, 0.0],
+            [f32::NAN, 0.0, 0.0, 1.0],
+        ] {
+            let node = serde_json::json!({"rotation": rot});
+            let m = node_local_matrix(&node);
+            assert!(m.to_cols_array().iter().all(|v| v.is_finite()));
+        }
+        let scaled = serde_json::json!({"rotation": [0.0, 0.0, 2.0, 0.0]});
+        let m = node_local_matrix(&scaled);
+        let cols = m.to_cols_array();
+        // Pure 180-degree rotation around Z after normalization.
+        assert!((cols[0] + 1.0).abs() < 1e-5);
+        assert!((cols[5] + 1.0).abs() < 1e-5);
+        assert!((cols[10] - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn raycast_ignores_corrupt_chunk_ranges() {
+        let positions = vec![[-1.0, -1.0, 0.0], [1.0, -1.0, 0.0], [1.0, 1.0, 0.0]];
+        let indices = vec![0u16, 1, 2];
+        let aabb_min = Vec3::splat(-2.0);
+        let aabb_max = Vec3::splat(2.0);
+        let chunks = vec![
+            ModelChunk {
+                index_start: 10,
+                index_count: 9,
+                vertex_start: 0,
+                aabb_min,
+                aabb_max,
+            },
+            ModelChunk {
+                index_start: 0,
+                index_count: 3,
+                vertex_start: 100,
+                aabb_min,
+                aabb_max,
+            },
+            ModelChunk {
+                index_start: 0,
+                index_count: u32::MAX,
+                vertex_start: 0,
+                aabb_min,
+                aabb_max: Vec3::new(0.0, 0.0, 1.0),
+            },
+        ];
+        let hit = raycast_model(
+            &positions,
+            &indices,
+            &chunks,
+            Vec3::new(0.0, 0.0, 10.0),
+            Vec3::new(0.0, 0.0, -1.0),
+        );
+        assert!(hit.is_some(), "corrupt chunks must be skipped, not panic");
     }
 
     #[test]

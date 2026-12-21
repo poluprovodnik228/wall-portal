@@ -42,15 +42,21 @@ impl Default for InputRect {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Surface {
+    #[serde(default)]
     pub id: String,
+    #[serde(default)]
     pub name: String,
-    #[serde(rename = "type")]
+    #[serde(rename = "type", default = "default_surface_type")]
     pub surface_type: SurfaceType,
+    #[serde(default = "default_enabled")]
     pub enabled: bool,
+    #[serde(default = "default_quad_points")]
     pub points: Vec<Point2>,
-    #[serde(rename = "warpCorners")]
+    #[serde(rename = "warpCorners", default = "default_warp_corners")]
     pub warp_corners: [Point2; 4],
+    #[serde(default)]
     pub feather: f32,
+    #[serde(default = "default_one")]
     pub brightness: f32,
     #[serde(default = "default_vignette")]
     pub vignette: f32,
@@ -64,8 +70,16 @@ pub struct Surface {
     pub flip_y: bool,
     #[serde(default)]
     pub uv_rot: u8,
-    #[serde(rename = "inputRect")]
+    #[serde(rename = "inputRect", default)]
     pub input_rect: InputRect,
+}
+
+fn default_surface_type() -> SurfaceType {
+    SurfaceType::Quad
+}
+
+fn default_enabled() -> bool {
+    true
 }
 
 fn default_vignette() -> f32 {
@@ -74,6 +88,23 @@ fn default_vignette() -> f32 {
 
 fn default_one() -> f32 {
     1.0
+}
+
+fn fullscreen_corners() -> [Point2; 4] {
+    [
+        Point2 { x: 0.0, y: 0.0 },
+        Point2 { x: 1.0, y: 0.0 },
+        Point2 { x: 1.0, y: 1.0 },
+        Point2 { x: 0.0, y: 1.0 },
+    ]
+}
+
+fn default_warp_corners() -> [Point2; 4] {
+    fullscreen_corners()
+}
+
+fn default_quad_points() -> Vec<Point2> {
+    fullscreen_corners().to_vec()
 }
 
 impl Surface {
@@ -200,6 +231,15 @@ impl Surface {
             max_x = max_x.max(p.x);
             max_y = max_y.max(p.y);
         }
+        if !min_x.is_finite()
+            || !min_y.is_finite()
+            || !max_x.is_finite()
+            || !max_y.is_finite()
+            || max_x <= min_x
+            || max_y <= min_y
+        {
+            return;
+        }
         self.warp_corners = [
             Point2 { x: min_x, y: min_y },
             Point2 { x: max_x, y: min_y },
@@ -209,6 +249,19 @@ impl Surface {
     }
 
     pub fn triangulate_clip_space(&self) -> Vec<[f32; 4]> {
+        const MAX_POINTS: usize = 64;
+        const MAX_COORD: f32 = 1e6;
+        if self.points.len() < 3 || self.points.len() > MAX_POINTS {
+            return Vec::new();
+        }
+        if self.points.iter().any(|p| {
+            !p.x.is_finite()
+                || !p.y.is_finite()
+                || p.x.abs() > MAX_COORD
+                || p.y.abs() > MAX_COORD
+        }) {
+            return Vec::new();
+        }
         let mut flat = Vec::with_capacity(self.points.len() * 2);
         for p in &self.points {
             flat.push(p.x as f64);
@@ -217,8 +270,13 @@ impl Surface {
         let indices = earcutr::earcut(&flat, &[], 2).unwrap_or_default();
         let mut verts = Vec::with_capacity(indices.len());
         for idx in indices {
-            let p = self.points[idx];
-            verts.push([p.x * 2.0 - 1.0, 1.0 - p.y * 2.0, p.x, p.y]);
+            let Some(p) = self.points.get(idx) else {
+                continue;
+            };
+            let v = [p.x * 2.0 - 1.0, 1.0 - p.y * 2.0, p.x, p.y];
+            if v.iter().all(|c| c.is_finite()) {
+                verts.push(v);
+            }
         }
         verts
     }
@@ -269,5 +327,51 @@ mod tests {
         assert_eq!(parsed.opacity, 1.0);
         assert!(!parsed.flip_x);
         assert_eq!(parsed.uv_rot, 0);
+    }
+
+    #[test]
+    fn minimal_json_defaults_optional_fields() {
+        let minimal = r#"{"id":"s2","name":"Minimal","type":"quad"}"#;
+        let parsed: Surface = serde_json::from_str(minimal).expect("parse minimal surface");
+        assert!(parsed.enabled);
+        assert_eq!(parsed.points.len(), 4);
+        assert_eq!(parsed.warp_corners[2], Point2 { x: 1.0, y: 1.0 });
+        assert_eq!(parsed.feather, 0.0);
+        assert_eq!(parsed.brightness, 1.0);
+        assert_eq!(parsed.vignette, 0.16);
+        assert_eq!(parsed.warmth, 0.0);
+        assert_eq!(parsed.opacity, 1.0);
+        assert!(!parsed.flip_x && !parsed.flip_y);
+        assert_eq!(parsed.uv_rot, 0);
+        assert_eq!(parsed.input_rect.w, 1.0);
+        assert_eq!(parsed.triangulate_clip_space().len(), 6);
+
+        // Missing id/name/type also falls back to a fullscreen quad.
+        let bare: Surface = serde_json::from_str("{}").expect("parse bare surface");
+        assert_eq!(bare.surface_type, SurfaceType::Quad);
+        assert_eq!(bare.points.len(), 4);
+    }
+
+    #[test]
+    fn triangulate_rejects_bad_points_and_fit_ignores_degenerate() {
+        let mut s = Surface::new_quad("q".into(), "q".into());
+        s.points[0].x = f32::NAN;
+        assert!(s.triangulate_clip_space().is_empty());
+
+        s.points = vec![
+            Point2 { x: 0.5, y: 0.5 },
+            Point2 { x: 0.5, y: 0.5 },
+            Point2 { x: 0.5, y: 0.5 },
+        ];
+        let before = s.warp_corners;
+        s.fit_warp_to_bounds();
+        assert_eq!(s.warp_corners, before);
+
+        s.points = vec![
+            Point2 { x: 1e7, y: 0.0 },
+            Point2 { x: 1e7, y: 1.0 },
+            Point2 { x: 1e7, y: 0.5 },
+        ];
+        assert!(s.triangulate_clip_space().is_empty());
     }
 }

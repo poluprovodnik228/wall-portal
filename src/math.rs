@@ -3,7 +3,49 @@ use glam::{Mat3, Mat4, Vec2, Vec3, Vec4};
 /// Computes an asymmetric right-handed off-axis perspective matrix (wgpu `[0, 1]` depth)
 /// whose frustum passes strictly through the physical window rectangle at `z = 0`.
 pub fn off_axis_view_proj(eye: Vec3, portal_w: f32, portal_h: f32, near: f32, far: f32) -> Mat4 {
-    let eye = Vec3::new(eye.x, eye.y, eye.z.max(0.2));
+    let eye = if eye.x.is_finite() && eye.y.is_finite() && eye.z.is_finite() {
+        Vec3::new(
+            eye.x.clamp(-100.0, 100.0),
+            eye.y.clamp(-100.0, 100.0),
+            eye.z.clamp(0.2, 1e4),
+        )
+    } else {
+        Vec3::new(0.0, 0.0, 2.0)
+    };
+    let portal_w = if portal_w.is_finite() {
+        portal_w.clamp(0.1, 100.0)
+    } else {
+        1.0
+    };
+    let portal_h = if portal_h.is_finite() {
+        portal_h.clamp(0.1, 100.0)
+    } else {
+        1.0
+    };
+    let near = if near.is_finite() && near > 0.0 {
+        near
+    } else {
+        0.05
+    };
+    let far = if far.is_finite() {
+        far.max(near + 1.0)
+    } else {
+        near + 1.0
+    };
+    let matrix = off_axis_matrix(eye, portal_w, portal_h, near, far);
+    if matrix.to_cols_array().iter().all(|v| v.is_finite()) {
+        matrix
+    } else {
+        let fallback = off_axis_matrix(Vec3::new(0.0, 0.0, 2.0), 1.0, 1.0, 0.05, 600.0);
+        if fallback.to_cols_array().iter().all(|v| v.is_finite()) {
+            fallback
+        } else {
+            Mat4::IDENTITY
+        }
+    }
+}
+
+fn off_axis_matrix(eye: Vec3, portal_w: f32, portal_h: f32, near: f32, far: f32) -> Mat4 {
     let half_w = (portal_w * 0.5).max(0.1);
     let half_h = (portal_h * 0.5).max(0.1);
     let scale = near / eye.z;
@@ -35,6 +77,29 @@ pub fn off_axis_view_proj(eye: Vec3, portal_w: f32, portal_h: f32, near: f32, fa
 /// Solves an 8x8 linear system for the 2D projective homography mapping 4 destination
 /// points `(x, y)` in `[0..1]` screen space to the unit square `(0,0),(1,0),(1,1),(0,1)`.
 pub fn compute_homography_to_unit_square(dst: [Vec2; 4]) -> Mat3 {
+    if dst
+        .iter()
+        .any(|p| !p.x.is_finite() || !p.y.is_finite())
+    {
+        return Mat3::IDENTITY;
+    }
+    for i in 0..4 {
+        for j in (i + 1)..4 {
+            if (dst[i] - dst[j]).length_squared() < 1e-12 {
+                return Mat3::IDENTITY;
+            }
+        }
+    }
+    let mut twice_area = 0.0_f64;
+    for i in 0..4 {
+        let p = dst[i];
+        let q = dst[(i + 1) % 4];
+        twice_area += p.x as f64 * q.y as f64 - p.y as f64 * q.x as f64;
+    }
+    if !twice_area.is_finite() || twice_area.abs() < 1e-12 {
+        return Mat3::IDENTITY;
+    }
+
     const SRC: [[f64; 2]; 4] = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
     let mut a = [[0.0_f64; 8]; 8];
     let mut b = [0.0_f64; 8];
@@ -62,7 +127,7 @@ pub fn compute_homography_to_unit_square(dst: [Vec2; 4]) -> Mat3 {
                 max_row = row;
             }
         }
-        if max_val < 1e-9 {
+        if !max_val.is_finite() || max_val < 1e-9 {
             return Mat3::IDENTITY;
         }
         if max_row != col {
@@ -71,6 +136,9 @@ pub fn compute_homography_to_unit_square(dst: [Vec2; 4]) -> Mat3 {
         }
 
         let pivot = a[col][col];
+        if !pivot.is_finite() || pivot.abs() < 1e-12 {
+            return Mat3::IDENTITY;
+        }
         for j in col..8 {
             a[col][j] /= pivot;
         }
@@ -91,11 +159,28 @@ pub fn compute_homography_to_unit_square(dst: [Vec2; 4]) -> Mat3 {
         }
     }
 
+    if b.iter().any(|v| !v.is_finite()) {
+        return Mat3::IDENTITY;
+    }
+    let cast = [
+        b[0] as f32,
+        b[3] as f32,
+        b[6] as f32,
+        b[1] as f32,
+        b[4] as f32,
+        b[7] as f32,
+        b[2] as f32,
+        b[5] as f32,
+        1.0_f32,
+    ];
+    if cast.iter().any(|v| !v.is_finite()) {
+        return Mat3::IDENTITY;
+    }
     // Column-major Mat3 from row-major homography coefficients
     Mat3::from_cols(
-        Vec3::new(b[0] as f32, b[3] as f32, b[6] as f32),
-        Vec3::new(b[1] as f32, b[4] as f32, b[7] as f32),
-        Vec3::new(b[2] as f32, b[5] as f32, 1.0),
+        Vec3::new(cast[0], cast[1], cast[2]),
+        Vec3::new(cast[3], cast[4], cast[5]),
+        Vec3::new(cast[6], cast[7], cast[8]),
     )
 }
 
@@ -111,8 +196,20 @@ fn srgb_hex(r: u8, g: u8, b: u8) -> Vec3 {
     Vec3::new(r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0)
 }
 
+fn finite_vec3(v: Vec3, fallback: Vec3) -> Vec3 {
+    if v.x.is_finite() && v.y.is_finite() && v.z.is_finite() {
+        v
+    } else {
+        fallback
+    }
+}
+
 pub fn compute_atmosphere(sun_strength: f32) -> Atmosphere {
-    let t = sun_strength.clamp(0.0, 1.0);
+    let t = if sun_strength.is_finite() {
+        sun_strength.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     let sun_elev = -0.18 + t * 0.90;
     let sun_dir = Vec3::new(-0.42, sun_elev, -0.78).normalize();
     let day_factor = ((t - 0.08) / 0.52).clamp(0.0, 1.0);
@@ -133,10 +230,14 @@ pub fn compute_atmosphere(sun_strength: f32) -> Atmosphere {
         .lerp(sunset_horizon, sunset_factor * 0.72);
 
     Atmosphere {
-        sun_dir,
-        zenith_color,
-        horizon_color,
-        sunset_factor,
+        sun_dir: finite_vec3(sun_dir, Vec3::Z),
+        zenith_color: finite_vec3(zenith_color, night_zenith),
+        horizon_color: finite_vec3(horizon_color, night_horizon),
+        sunset_factor: if sunset_factor.is_finite() {
+            sunset_factor
+        } else {
+            0.0
+        },
     }
 }
 
@@ -176,5 +277,73 @@ mod tests {
             let uv = Vec2::new(p.x / p.z, p.y / p.z);
             assert!((uv - expected[i]).length() < 1e-4);
         }
+    }
+
+    #[test]
+    fn off_axis_sanitizes_nonfinite_and_out_of_range_inputs() {
+        let vp = off_axis_view_proj(
+            Vec3::new(f32::NAN, f32::INFINITY, -5.0),
+            f32::NAN,
+            f32::INFINITY,
+            f32::NAN,
+            f32::NAN,
+        );
+        assert!(vp.to_cols_array().iter().all(|v| v.is_finite()));
+        let defaulted =
+            off_axis_view_proj(Vec3::new(0.0, 0.0, 2.0), 1.0, 1.0, 0.05, 1.05);
+        assert_eq!(vp, defaulted);
+
+        let extreme = off_axis_view_proj(
+            Vec3::new(1e9, -1e9, 1e9),
+            0.0,
+            -3.0,
+            -1.0,
+            -5.0,
+        );
+        assert!(extreme.to_cols_array().iter().all(|v| v.is_finite()));
+    }
+
+    #[test]
+    fn homography_rejects_nonfinite_and_degenerate_quads() {
+        let nan_quad = [
+            Vec2::new(f32::NAN, 0.0),
+            Vec2::new(1.0, 0.0),
+            Vec2::new(1.0, 1.0),
+            Vec2::new(0.0, 1.0),
+        ];
+        assert_eq!(compute_homography_to_unit_square(nan_quad), Mat3::IDENTITY);
+
+        let collapsed = [
+            Vec2::new(0.5, 0.5),
+            Vec2::new(0.5, 0.5),
+            Vec2::new(1.0, 1.0),
+            Vec2::new(0.0, 1.0),
+        ];
+        assert_eq!(
+            compute_homography_to_unit_square(collapsed),
+            Mat3::IDENTITY
+        );
+
+        let collinear = [
+            Vec2::new(0.0, 0.0),
+            Vec2::new(0.5, 0.0),
+            Vec2::new(1.0, 0.0),
+            Vec2::new(0.5, 0.0),
+        ];
+        assert_eq!(
+            compute_homography_to_unit_square(collinear),
+            Mat3::IDENTITY
+        );
+    }
+
+    #[test]
+    fn atmosphere_handles_nan_sun_strength() {
+        let a = compute_atmosphere(f32::NAN);
+        let zero = compute_atmosphere(0.0);
+        assert!(a.sun_dir.x.is_finite() && a.sun_dir.y.is_finite() && a.sun_dir.z.is_finite());
+        assert_eq!(a.sun_dir, zero.sun_dir);
+        assert_eq!(a.zenith_color, zero.zenith_color);
+        assert_eq!(a.horizon_color, zero.horizon_color);
+        assert_eq!(a.sunset_factor, zero.sunset_factor);
     }
 }

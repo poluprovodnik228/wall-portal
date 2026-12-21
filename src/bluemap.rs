@@ -37,34 +37,49 @@ pub struct LowresVertex {
 
 #[derive(Deserialize)]
 pub struct Manifest {
+    #[serde(default = "default_origin")]
     pub origin: [f32; 3],
-    #[serde(rename = "yawDeg")]
+    #[serde(rename = "yawDeg", default)]
     pub yaw_deg: f32,
-    #[serde(rename = "pitchDeg")]
+    #[serde(rename = "pitchDeg", default)]
     pub pitch_deg: f32,
+    #[serde(default)]
     pub tiles: Vec<HiresTileEntry>,
+    #[serde(default)]
     pub lowres: Vec<LowresTileEntry>,
+}
+
+fn default_origin() -> [f32; 3] {
+    [0.0, 0.0, 0.0]
 }
 
 #[derive(Deserialize)]
 pub struct HiresTileEntry {
+    #[serde(default)]
     pub tx: i32,
+    #[serde(default)]
     pub tz: i32,
+    #[serde(default)]
     pub file: String,
 }
 
 #[derive(Deserialize)]
 pub struct LowresTileEntry {
+    #[serde(default)]
     pub tx: i32,
+    #[serde(default)]
     pub tz: i32,
+    #[serde(default)]
     pub file: String,
 }
 
 #[derive(Deserialize)]
 struct TextureEntry {
-    texture: String,
+    #[serde(default)]
+    texture: Option<String>,
     #[serde(rename = "halfTransparent", default)]
     half_transparent: bool,
+    #[serde(default)]
     animation: Option<serde_json::Value>,
 }
 
@@ -72,7 +87,9 @@ struct TextureEntry {
 struct SettingsJson {
     #[serde(rename = "ambientLight", default = "default_ambient")]
     ambient_light: f32,
+    #[serde(default)]
     hires: HiresSettings,
+    #[serde(default)]
     lowres: LowresSettings,
 }
 
@@ -82,16 +99,52 @@ fn default_ambient() -> f32 {
 
 #[derive(Deserialize)]
 struct HiresSettings {
-    #[serde(rename = "tileSize")]
+    #[serde(rename = "tileSize", default = "default_hires_tile_size")]
     tile_size: [f32; 2],
+    #[serde(default = "default_scale")]
     scale: [f32; 2],
+    #[serde(default = "default_translate")]
     translate: [f32; 2],
+}
+
+impl Default for HiresSettings {
+    fn default() -> Self {
+        Self {
+            tile_size: default_hires_tile_size(),
+            scale: default_scale(),
+            translate: default_translate(),
+        }
+    }
+}
+
+fn default_hires_tile_size() -> [f32; 2] {
+    [32.0, 32.0]
+}
+
+fn default_scale() -> [f32; 2] {
+    [1.0, 1.0]
+}
+
+fn default_translate() -> [f32; 2] {
+    [0.0, 0.0]
 }
 
 #[derive(Deserialize)]
 struct LowresSettings {
-    #[serde(rename = "tileSize")]
+    #[serde(rename = "tileSize", default = "default_lowres_tile_size")]
     tile_size: [f32; 2],
+}
+
+impl Default for LowresSettings {
+    fn default() -> Self {
+        Self {
+            tile_size: default_lowres_tile_size(),
+        }
+    }
+}
+
+fn default_lowres_tile_size() -> [f32; 2] {
+    [500.0, 500.0]
 }
 
 pub struct TextureAtlasLayerInfo {
@@ -157,8 +210,34 @@ fn align4(n: usize) -> usize {
     (n + 3) & !3
 }
 
+fn take<'a>(bytes: &'a [u8], off: usize, n: usize) -> Result<&'a [u8], String> {
+    let end = off
+        .checked_add(n)
+        .ok_or_else(|| format!("PRBM offset overflow at {off} + {n}"))?;
+    bytes.get(off..end).ok_or_else(|| {
+        format!(
+            "PRBM truncated: need {n} bytes at offset {off}, only {} available",
+            bytes.len()
+        )
+    })
+}
+
 fn read_i32_le(data: &[u8], off: usize) -> i32 {
     i32::from_le_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]])
+}
+
+fn is_safe_file_name(file: &str) -> bool {
+    if file.is_empty() || file == "." || file == ".." {
+        return false;
+    }
+    if file.contains('/') || file.contains('\\') || file.contains('\0') {
+        return false;
+    }
+    let mut comps = Path::new(file).components();
+    matches!(
+        (comps.next(), comps.next()),
+        (Some(std::path::Component::Normal(_)), None)
+    )
 }
 
 pub fn parse_prbm_vertices(
@@ -169,76 +248,122 @@ pub fn parse_prbm_vertices(
     scale_z: f32,
     mat_lookup: &HashMap<i32, TextureAtlasLayerInfo>,
 ) -> Result<(Vec<BlockVertex>, Vec<u32>, Vec3, Vec3), String> {
-    if bytes.len() < 8 {
-        return Err("PRBM too short".into());
+    const MAX_PRBM_VERTS: usize = 4_000_000;
+    let header = take(bytes, 0, 8)?;
+    if header[0] != 1 {
+        return Err(format!("Unsupported PRBM version {}", header[0]));
     }
-    if bytes[0] != 1 {
-        return Err(format!("Unsupported PRBM version {}", bytes[0]));
-    }
-    let flags = bytes[1];
+    let flags = header[1];
     let indexed = ((flags >> 7) & 1) != 0;
-    let index32 = ((flags >> 6) & 1) != 0;
     let big_endian = ((flags >> 5) & 1) != 0;
     let num_attrs = (flags & 31) as usize;
 
     let num_verts = if big_endian {
-        ((bytes[2] as usize) << 16) | ((bytes[3] as usize) << 8) | (bytes[4] as usize)
+        ((header[2] as usize) << 16) | ((header[3] as usize) << 8) | (header[4] as usize)
     } else {
-        (bytes[2] as usize) | ((bytes[3] as usize) << 8) | ((bytes[4] as usize) << 16)
+        (header[2] as usize) | ((header[3] as usize) << 8) | ((header[4] as usize) << 16)
     };
-    let num_idx = if big_endian {
-        ((bytes[5] as usize) << 16) | ((bytes[6] as usize) << 8) | (bytes[7] as usize)
+    let _num_idx = if big_endian {
+        ((header[5] as usize) << 16) | ((header[6] as usize) << 8) | (header[7] as usize)
     } else {
-        (bytes[5] as usize) | ((bytes[6] as usize) << 8) | ((bytes[7] as usize) << 16)
+        (header[5] as usize) | ((header[6] as usize) << 8) | ((header[7] as usize) << 16)
     };
+    if indexed {
+        return Err("indexed PRBM unsupported".into());
+    }
+    if num_verts > MAX_PRBM_VERTS {
+        return Err(format!(
+            "PRBM vertex count {num_verts} exceeds cap {MAX_PRBM_VERTS}"
+        ));
+    }
+    let min_bytes = num_verts
+        .checked_mul(12)
+        .and_then(|v| v.checked_add(8))
+        .ok_or_else(|| "PRBM vertex byte count overflow".to_string())?;
+    if bytes.len() < min_bytes {
+        return Err(format!(
+            "PRBM too short for {num_verts} vertices: {} < {min_bytes}",
+            bytes.len()
+        ));
+    }
 
     let mut off = 8usize;
     let mut attrs: HashMap<String, AttrData> = HashMap::new();
 
     for _ in 0..num_attrs {
-        let start = off;
-        while off < bytes.len() && bytes[off] != 0 {
-            off += 1;
+        let name_start = off;
+        let mut cursor = off;
+        loop {
+            let b = *take(bytes, cursor, 1)?
+                .first()
+                .ok_or_else(|| "PRBM attribute name missing NUL".to_string())?;
+            if b == 0 {
+                break;
+            }
+            cursor = cursor
+                .checked_add(1)
+                .ok_or_else(|| "PRBM attribute name offset overflow".to_string())?;
+            if cursor.saturating_sub(name_start) > 256 {
+                return Err("PRBM attribute name too long".into());
+            }
         }
-        let name = String::from_utf8_lossy(&bytes[start..off]).to_string();
-        off += 1;
+        let name_slice = take(bytes, name_start, cursor - name_start)?;
+        let name = String::from_utf8_lossy(name_slice).to_string();
+        off = cursor
+            .checked_add(1)
+            .ok_or_else(|| "PRBM attribute offset overflow".to_string())?;
 
-        let af = bytes[off];
-        off += 1;
+        let af = *take(bytes, off, 1)?
+            .first()
+            .ok_or_else(|| "PRBM attribute flags missing".to_string())?;
+        off = off
+            .checked_add(1)
+            .ok_or_else(|| "PRBM attribute offset overflow".to_string())?;
         let normalized = ((af >> 6) & 1) != 0;
         let card = (((af >> 4) & 3) + 1) as usize;
         let enc = af & 15;
         off = align4(off);
 
-        let count = card * num_verts;
+        let count = card
+            .checked_mul(num_verts)
+            .ok_or_else(|| format!("PRBM attribute {name} count overflow"))?;
         let parsed = match enc {
             1 => {
                 // Float32
+                let byte_len = count
+                    .checked_mul(4)
+                    .ok_or_else(|| format!("PRBM attribute {name} byte size overflow"))?;
+                let data = take(bytes, off, byte_len)?;
                 let mut v = Vec::with_capacity(count);
-                for i in 0..count {
-                    let b = &bytes[off + i * 4..off + i * 4 + 4];
+                for chunk in data.chunks_exact(4) {
+                    let b = [chunk[0], chunk[1], chunk[2], chunk[3]];
                     let val = if big_endian {
-                        f32::from_be_bytes([b[0], b[1], b[2], b[3]])
+                        f32::from_be_bytes(b)
                     } else {
-                        f32::from_le_bytes([b[0], b[1], b[2], b[3]])
+                        f32::from_le_bytes(b)
                     };
                     v.push(val);
                 }
-                off += count * 4;
+                off = off
+                    .checked_add(byte_len)
+                    .ok_or_else(|| "PRBM attribute offset overflow".to_string())?;
                 AttrData::F32(v)
             }
             3 => {
                 // Int8
+                let data = take(bytes, off, count)?;
                 let mut v = Vec::with_capacity(count);
-                for i in 0..count {
-                    let raw = bytes[off + i] as i8;
+                for &byte in data {
+                    let raw = byte as i8;
                     if normalized {
                         v.push((raw as f32 / 127.0).max(-1.0));
                     } else {
                         v.push(raw as f32);
                     }
                 }
-                off += count;
+                off = off
+                    .checked_add(count)
+                    .ok_or_else(|| "PRBM attribute offset overflow".to_string())?;
                 if normalized {
                     AttrData::I8Norm(v)
                 } else {
@@ -247,16 +372,18 @@ pub fn parse_prbm_vertices(
             }
             7 => {
                 // Uint8
+                let data = take(bytes, off, count)?;
                 let mut v = Vec::with_capacity(count);
-                for i in 0..count {
-                    let raw = bytes[off + i];
+                for &byte in data {
                     if normalized {
-                        v.push(raw as f32 / 255.0);
+                        v.push(byte as f32 / 255.0);
                     } else {
-                        v.push(raw as f32);
+                        v.push(byte as f32);
                     }
                 }
-                off += count;
+                off = off
+                    .checked_add(count)
+                    .ok_or_else(|| "PRBM attribute offset overflow".to_string())?;
                 AttrData::U8Norm(v)
             }
             _ => return Err(format!("Unsupported attribute encoding {enc}")),
@@ -264,23 +391,33 @@ pub fn parse_prbm_vertices(
         attrs.insert(name, parsed);
     }
 
-    if indexed {
-        off = align4(off);
-        let bpe = if index32 { 4 } else { 2 };
-        off += num_idx * bpe;
-    }
-
     off = align4(off);
-    let mut groups = Vec::new();
-    while off + 4 <= bytes.len() {
-        let mat_idx = read_i32_le(bytes, off);
+    let mut groups: Vec<(i32, usize, usize)> = Vec::new();
+    while off < bytes.len() {
+        let remaining = bytes.len() - off;
+        if remaining < 4 {
+            return Err(format!("PRBM truncated group table at offset {off}"));
+        }
+        let entry4 = take(bytes, off, 4)?;
+        let mat_idx = read_i32_le(entry4, 0);
         if mat_idx == -1 {
             break;
         }
-        let start = read_i32_le(bytes, off + 4) as usize;
-        let count = read_i32_le(bytes, off + 8) as usize;
-        groups.push((mat_idx, start, count));
-        off += 12;
+        if remaining < 12 {
+            return Err(format!("PRBM truncated group entry at offset {off}"));
+        }
+        let entry = take(bytes, off, 12)?;
+        let start_i = read_i32_le(entry, 4);
+        let count_i = read_i32_le(entry, 8);
+        if start_i < 0 || count_i < 0 {
+            return Err(format!(
+                "PRBM negative group range (start {start_i}, count {count_i})"
+            ));
+        }
+        groups.push((mat_idx, start_i as usize, count_i as usize));
+        off = off
+            .checked_add(12)
+            .ok_or_else(|| "PRBM group table offset overflow".to_string())?;
     }
 
     let get_slice = |k: &str| -> &[f32] {
@@ -294,6 +431,18 @@ pub fn parse_prbm_vertices(
     };
 
     let pos = get_slice("position");
+    let required_pos = num_verts
+        .checked_mul(3)
+        .ok_or_else(|| "PRBM position size overflow".to_string())?;
+    if !attrs.contains_key("position") {
+        return Err("PRBM missing position attribute".into());
+    }
+    if pos.len() < required_pos {
+        return Err(format!(
+            "PRBM position attribute too short: {} < {required_pos}",
+            pos.len()
+        ));
+    }
     let norm = get_slice("normal");
     let col = get_slice("color");
     let uv = get_slice("uv");
@@ -308,7 +457,13 @@ pub fn parse_prbm_vertices(
             frame_count: 1,
             half_transparent: false,
         });
-        let end = (start + count).min(num_verts);
+        let Some(raw_end) = start.checked_add(count) else {
+            continue;
+        };
+        let end = raw_end.min(num_verts);
+        if start >= end || start >= num_verts {
+            continue;
+        }
         for v in &mut vert_layer[start..end] {
             *v = (info.base_layer as f32, info.frame_count as f32);
         }
@@ -382,15 +537,47 @@ fn decode_data_url_png(url: &str) -> Option<image::RgbaImage> {
 }
 
 pub fn load_bluemap_assets(dir: &Path) -> Result<BlueMapAssets, String> {
-    let manifest: Manifest = serde_json::from_str(
+    let mut manifest: Manifest = serde_json::from_str(
         &fs::read_to_string(dir.join("manifest.json")).map_err(|e| e.to_string())?,
     )
     .map_err(|e| e.to_string())?;
+    if manifest.origin.iter().any(|v| !v.is_finite()) {
+        manifest.origin = default_origin();
+    }
+    if !manifest.yaw_deg.is_finite() {
+        manifest.yaw_deg = 0.0;
+    }
+    if !manifest.pitch_deg.is_finite() {
+        manifest.pitch_deg = 0.0;
+    }
 
-    let settings: SettingsJson = serde_json::from_str(
+    let mut settings: SettingsJson = serde_json::from_str(
         &fs::read_to_string(dir.join("settings.json")).map_err(|e| e.to_string())?,
     )
     .map_err(|e| e.to_string())?;
+    if !settings.ambient_light.is_finite() {
+        settings.ambient_light = default_ambient();
+    }
+    for v in &mut settings.hires.tile_size {
+        if !v.is_finite() || *v <= 0.0 {
+            *v = 32.0;
+        }
+    }
+    for v in &mut settings.hires.scale {
+        if !v.is_finite() {
+            *v = 1.0;
+        }
+    }
+    for v in &mut settings.hires.translate {
+        if !v.is_finite() {
+            *v = 0.0;
+        }
+    }
+    for v in &mut settings.lowres.tile_size {
+        if !v.is_finite() || *v <= 0.0 {
+            *v = 500.0;
+        }
+    }
 
     let textures_raw: Vec<Option<TextureEntry>> = serde_json::from_str(
         &fs::read_to_string(dir.join("textures.json")).map_err(|e| e.to_string())?,
@@ -399,6 +586,7 @@ pub fn load_bluemap_assets(dir: &Path) -> Result<BlueMapAssets, String> {
 
     // Pack all present textures into a 32x32 Texture2DArray
     let layer_size = 32u32;
+    const MAX_ATLAS_LAYERS: u32 = 256;
     let mut atlas_rgba: Vec<u8> = Vec::new();
     let mut mat_lookup: HashMap<i32, TextureAtlasLayerInfo> = HashMap::new();
     let mut next_layer = 0u32;
@@ -407,16 +595,30 @@ pub fn load_bluemap_assets(dir: &Path) -> Result<BlueMapAssets, String> {
         let Some(entry) = maybe_entry else {
             continue;
         };
-        let Some(rgba) = decode_data_url_png(&entry.texture) else {
+        let Some(texture_url) = entry.texture.as_deref() else {
             continue;
         };
-        let w = rgba.width().max(1);
-        let h = rgba.height().max(1);
+        let Some(rgba) = decode_data_url_png(texture_url) else {
+            continue;
+        };
+        if rgba.width() == 0 || rgba.height() == 0 {
+            continue;
+        }
+        let w = rgba.width();
+        let h = rgba.height();
         let frames = if entry.animation.is_some() && h > w {
             (h / w).max(1).min(16)
         } else {
             1
         };
+        if next_layer
+            .checked_add(frames)
+            .map(|n| n > MAX_ATLAS_LAYERS)
+            .unwrap_or(true)
+        {
+            eprintln!("bluemap: skipping texture {idx}: atlas layer cap reached");
+            continue;
+        }
 
         let base_layer = next_layer;
         for f in 0..frames {
@@ -449,6 +651,10 @@ pub fn load_bluemap_assets(dir: &Path) -> Result<BlueMapAssets, String> {
     let mut hires_mask = vec![0u8; 32 * 32 * 4];
 
     for t in &manifest.tiles {
+        if !is_safe_file_name(&t.file) {
+            eprintln!("bluemap: skipping unsafe tile file {:?}", t.file);
+            continue;
+        }
         let p = dir.join("tiles").join(&t.file);
         let Ok(bytes) = fs::read(&p) else {
             continue;
@@ -464,8 +670,8 @@ pub fn load_bluemap_assets(dir: &Path) -> Result<BlueMapAssets, String> {
             &mat_lookup,
         ) {
             if !vertices.is_empty() {
-                let ix = t.tx + 16;
-                let iz = t.tz + 16;
+                let ix = t.tx.saturating_add(16);
+                let iz = t.tz.saturating_add(16);
                 if (0..32).contains(&ix) && (0..32).contains(&iz) {
                     let m = ((iz as usize) * 32 + (ix as usize)) * 4;
                     hires_mask[m] = 255;
@@ -484,9 +690,16 @@ pub fn load_bluemap_assets(dir: &Path) -> Result<BlueMapAssets, String> {
                         buckets[0].extend_from_slice(tri);
                         continue;
                     }
-                    let p0 = vertices[tri[0] as usize].position;
-                    let p1 = vertices[tri[1] as usize].position;
-                    let p2 = vertices[tri[2] as usize].position;
+                    let (Some(&p0), Some(&p1), Some(&p2)) = (
+                        vertices.get(tri[0] as usize),
+                        vertices.get(tri[1] as usize),
+                        vertices.get(tri[2] as usize),
+                    ) else {
+                        continue;
+                    };
+                    let p0 = p0.position;
+                    let p1 = p1.position;
+                    let p2 = p2.position;
                     let cx = (p0[0] + p1[0] + p2[0]) / 3.0;
                     let cz = (p0[2] + p1[2] + p2[2]) / 3.0;
                     let b = ((cx >= center_x) as usize) | (((cz >= center_z) as usize) << 1);
@@ -501,11 +714,14 @@ pub fn load_bluemap_assets(dir: &Path) -> Result<BlueMapAssets, String> {
                     let mut b_verts: Vec<BlockVertex> = Vec::new();
                     let mut b_idx: Vec<u32> = Vec::with_capacity(bucket.len());
                     for vi in bucket {
+                        let Some(&vert) = vertices.get(vi as usize) else {
+                            continue;
+                        };
                         let n = match remap.entry(vi) {
                             std::collections::hash_map::Entry::Occupied(e) => *e.get(),
                             std::collections::hash_map::Entry::Vacant(e) => {
                                 let n = b_verts.len() as u32;
-                                b_verts.push(vertices[vi as usize]);
+                                b_verts.push(vert);
                                 e.insert(n);
                                 n
                             }
@@ -540,6 +756,10 @@ pub fn load_bluemap_assets(dir: &Path) -> Result<BlueMapAssets, String> {
     let lowres_size = settings.lowres.tile_size[0];
     let mut lowres_tiles = Vec::new();
     for lt in &manifest.lowres {
+        if !is_safe_file_name(&lt.file) {
+            eprintln!("bluemap: skipping unsafe lowres file {:?}", lt.file);
+            continue;
+        }
         let p = dir.join("lowres").join(&lt.file);
         let Ok(img) = image::open(&p) else {
             continue;
@@ -547,10 +767,25 @@ pub fn load_bluemap_assets(dir: &Path) -> Result<BlueMapAssets, String> {
         let rgba = img.to_rgba8();
         let img_w = rgba.width() as i32;
         let img_h = rgba.height() as i32;
+        if img_w < 2 || img_h < 2 {
+            eprintln!("bluemap: skipping lowres tile {:?}: too small", lt.file);
+            continue;
+        }
+        let max_x = (img_w - 1).max(0);
+        let max_y = (img_h - 1).max(0);
+        let max_yc = (img_h / 2 - 1).max(0);
+        let coord = |v: f32, hi: i32| -> u32 {
+            let raw: i64 = if v.is_finite() {
+                v.round().clamp(i32::MIN as f32, i32::MAX as f32) as i64
+            } else {
+                0
+            };
+            raw.clamp(0, hi.max(0) as i64) as u32
+        };
 
         let decode_height = |px: f32, pz: f32| -> f32 {
-            let x = (px.round() as i32).clamp(0, img_w - 1) as u32;
-            let y = ((pz.round() as i32) + img_h / 2).clamp(0, img_h - 1) as u32;
+            let x = coord(px, max_x);
+            let y = coord(pz.round() + (img_h / 2) as f32, max_y);
             let p = rgba.get_pixel(x, y);
             let h = (p[1] as i32) * 256 + (p[2] as i32);
             if h >= 32768 {
@@ -561,9 +796,9 @@ pub fn load_bluemap_assets(dir: &Path) -> Result<BlueMapAssets, String> {
         };
 
         let decode_color_and_light = |px: f32, pz: f32| -> ([f32; 3], f32) {
-            let x = (px.round() as i32).clamp(0, img_w - 1) as u32;
-            let yc = (pz.round() as i32).clamp(0, img_h / 2 - 1) as u32;
-            let ym = ((pz.round() as i32) + img_h / 2).clamp(0, img_h - 1) as u32;
+            let x = coord(px, max_x);
+            let yc = coord(pz.round(), max_yc);
+            let ym = coord(pz.round() + (img_h / 2) as f32, max_y);
             let c = rgba.get_pixel(x, yc);
             let m = rgba.get_pixel(x, ym);
             (
@@ -576,7 +811,7 @@ pub fn load_bluemap_assets(dir: &Path) -> Result<BlueMapAssets, String> {
         // 0..15 blocklight from the bottom half's red channel in alpha.
         let tex_w = img_w as u32;
         let tex_h = (img_h / 2) as u32;
-        let mut texture_rgba = Vec::with_capacity((tex_w * tex_h * 4) as usize);
+        let mut texture_rgba = Vec::with_capacity((tex_w as usize) * (tex_h as usize) * 4);
         for ty in 0..tex_h {
             for tx in 0..tex_w {
                 let c = rgba.get_pixel(tx, ty);
@@ -708,5 +943,76 @@ mod tests {
         assert!(aabb_max.x >= aabb_min.x);
         assert!(aabb_max.y >= aabb_min.y);
         assert!(aabb_max.z >= aabb_min.z);
+    }
+
+    #[test]
+    fn take_helper_rejects_truncated_and_overflow() {
+        let data = [1u8, 2, 3, 4];
+        assert_eq!(take(&data, 0, 4).unwrap(), &data);
+        assert_eq!(take(&data, 2, 2).unwrap(), &[3, 4]);
+        assert!(take(&data, 3, 2).is_err());
+        assert!(take(&data, 0, usize::MAX).is_err());
+        assert!(take(&data, usize::MAX, 1).is_err());
+    }
+
+    #[test]
+    fn parse_prbm_rejects_bad_headers_and_indexed_tiles() {
+        assert!(parse_prbm_vertices(&[1, 0, 0, 0, 0, 0, 0, 0], 0.0, 0.0, 1.0, 1.0, &HashMap::new()).is_err());
+        assert!(parse_prbm_vertices(&[0], 0.0, 0.0, 1.0, 1.0, &HashMap::new()).is_err());
+
+        let indexed = [1u8, 0x80, 1, 0, 0, 3, 0, 0, 0];
+        let err = match parse_prbm_vertices(&indexed, 0.0, 0.0, 1.0, 1.0, &HashMap::new()) {
+            Err(e) => e,
+            Ok(_) => panic!("indexed PRBM must be rejected"),
+        };
+        assert!(err.contains("indexed PRBM unsupported"), "err = {err}");
+
+        // Too many vertices for the declared byte length.
+        let huge_vertex_count = [1u8, 0, 0xff, 0xff, 0x3f, 0, 0, 0];
+        assert!(parse_prbm_vertices(&huge_vertex_count, 0.0, 0.0, 1.0, 1.0, &HashMap::new()).is_err());
+
+        // Attribute name without NUL terminator.
+        let no_nul = [1u8, 1, 0, 0, 0, 0, 0, 0, b'p', b'o'];
+        assert!(parse_prbm_vertices(&no_nul, 0.0, 0.0, 1.0, 1.0, &HashMap::new()).is_err());
+
+        // Truncated real tile must return Err, not panic.
+        let tile_path = Path::new("assets/bluemap/tiles/x-1_z2.prbm");
+        if let Ok(bytes) = fs::read(tile_path) {
+            for cut in [4usize, 8, 12, 64, bytes.len() / 2] {
+                assert!(
+                    parse_prbm_vertices(&bytes[..cut], 0.0, 0.0, 1.0, 1.0, &HashMap::new())
+                        .is_err()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn manifest_file_name_helper_rejects_traversal() {
+        assert!(is_safe_file_name("x-1_z2.prbm"));
+        assert!(is_safe_file_name("lod1_x0_z0.png"));
+        assert!(!is_safe_file_name(""));
+        assert!(!is_safe_file_name("."));
+        assert!(!is_safe_file_name(".."));
+        assert!(!is_safe_file_name("../secret"));
+        assert!(!is_safe_file_name("/etc/passwd"));
+        assert!(!is_safe_file_name("sub/file"));
+        assert!(!is_safe_file_name("sub\\file"));
+        assert!(!is_safe_file_name("a\0b"));
+    }
+
+    #[test]
+    fn manifest_and_settings_have_defaults() {
+        let manifest: Manifest =
+            serde_json::from_str(r#"{"tiles":[],"lowres":[]}"#).expect("manifest defaults");
+        assert_eq!(manifest.origin, [0.0, 0.0, 0.0]);
+        assert_eq!(manifest.yaw_deg, 0.0);
+        let settings: SettingsJson =
+            serde_json::from_str("{}").expect("settings defaults");
+        assert_eq!(settings.ambient_light, 0.14);
+        assert_eq!(settings.hires.tile_size, [32.0, 32.0]);
+        assert_eq!(settings.lowres.tile_size, [500.0, 500.0]);
+        let tex: TextureEntry = serde_json::from_str("{}").expect("texture defaults");
+        assert!(tex.texture.is_none());
     }
 }
