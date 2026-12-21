@@ -13,7 +13,6 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.text.InputType
-import android.util.TypedValue
 import android.view.Gravity
 import android.view.WindowManager
 import android.widget.Button
@@ -406,6 +405,8 @@ class MainActivity : Activity() {
         cameraButton.text = if (next == CameraController.Lens.MAIN) "Камера: основная" else "Камера: фронтальная"
         if (trackerRunning.get()) {
             cam.start(next)
+        } else {
+            cam.selectLens(next)
         }
     }
 

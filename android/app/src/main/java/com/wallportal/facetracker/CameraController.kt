@@ -58,6 +58,10 @@ class CameraController(
     @Volatile private var iso = 0
     @Volatile private var smoothedCameraFps = 0f
 
+    fun selectLens(lens: Lens) {
+        desiredLens = lens
+    }
+
     fun start(lens: Lens) {
         desiredLens = lens
         running.set(true)
