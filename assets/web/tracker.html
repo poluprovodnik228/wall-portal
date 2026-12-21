@@ -364,7 +364,7 @@
           <span>Ширина портала</span>
           <span class="mono-val"><span id="wall-w-val">1.6</span> м</span>
         </span>
-        <input type="range" id="rng-wall-w" min="0.5" max="4.0" step="0.1" value="1.6" />
+        <input type="range" id="rng-wall-w" min="0.3" max="5.0" step="0.1" value="1.6" />
       </label>
       <p id="cam-status" class="hint">
         Включите «Метки на стене» (или [K] на компе) и наведите камеру: позиция абсолютная, от центра меток, в метрах. Дистанцию для калибровки FOV меряйте от глаз до стены.
@@ -492,6 +492,9 @@
     const touchDot = document.getElementById('touch-dot');
 
     let ws = null;
+    let wsReconnectTimer = 0;
+    let wsKeepaliveTimer = 0;
+    let wsBackoffMs = 800;
     let baseZ = 2.0;
     let fovDeg = 62;
     let wallW = 1.6;
@@ -507,7 +510,7 @@
       const sf = Number(localStorage.getItem(LS_FOV));
       if (isFinite(sf) && sf >= 45 && sf <= 85) fovDeg = sf;
       const sw = Number(localStorage.getItem(LS_WALL_W));
-      if (isFinite(sw) && sw >= 0.5 && sw <= 4.0) wallW = sw;
+      if (isFinite(sw) && sw >= 0.3 && sw <= 5.0) wallW = sw;
     } catch {}
     rngFov.value = String(Math.round(fovDeg));
     fovVal.textContent = fovDeg.toFixed(fovDeg % 1 ? 1 : 0);
@@ -522,6 +525,8 @@
     // Phone-side mapping: 4 corners of the selected surface in output coords.
     let mapPoints = [[0.03, 0.03], [0.97, 0.03], [0.97, 0.97], [0.03, 0.97]];
     let mapDrag = -1;
+    let mapDragOrig = null;
+    let pendingMapPoints = null;
 
     rngBaseZ.addEventListener('input', () => {
       baseZ = Number(rngBaseZ.value);
@@ -549,41 +554,127 @@
       arWsText.textContent = online ? 'В сети' : 'Нет связи';
     }
 
+    function wsSend(obj) {
+      if (!ws || ws.readyState !== 1) return false;
+      try {
+        ws.send(JSON.stringify(obj));
+        return true;
+      } catch {
+        const sock = ws;
+        setWsStatus(false);
+        try { sock?.close(); } catch {}
+        if (ws === sock) ws = null;
+        scheduleWsReconnect();
+        return false;
+      }
+    }
+
+    function scheduleWsReconnect() {
+      if (wsReconnectTimer) {
+        clearTimeout(wsReconnectTimer);
+        wsReconnectTimer = 0;
+      }
+      const delay = Math.min(6000, wsBackoffMs) + Math.random() * 250;
+      wsBackoffMs = Math.min(6000, wsBackoffMs * 1.6);
+      wsReconnectTimer = setTimeout(() => {
+        wsReconnectTimer = 0;
+        connectWS();
+      }, delay);
+    }
+
     function connectWS() {
+      if (wsReconnectTimer) {
+        clearTimeout(wsReconnectTimer);
+        wsReconnectTimer = 0;
+      }
+      if (ws && (ws.readyState === 0 || ws.readyState === 1)) return;
       const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-      ws = new WebSocket(`${proto}//${location.host}/ws`);
-      ws.addEventListener('open', () => {
-        ws.send(JSON.stringify({ type: 'hello', role: 'tracker' }));
-        setWsStatus(true);
+      let sock;
+      try {
+        sock = new WebSocket(`${proto}//${location.host}/ws`);
+      } catch {
+        ws = null;
+        setWsStatus(false);
+        scheduleWsReconnect();
+        return;
+      }
+      ws = sock;
+      sock.addEventListener('open', () => {
+        if (ws !== sock) return;
+        wsBackoffMs = 800;
+        if (wsSend({ type: 'hello', role: 'tracker' })) setWsStatus(true);
+        // Keepalive: the server closes idle sockets after 45 s; the phone is
+        // otherwise silent when no camera/touch input is active.
+        if (wsKeepaliveTimer) clearInterval(wsKeepaliveTimer);
+        wsKeepaliveTimer = setInterval(() => {
+          if (ws === sock && sock.readyState === 1) wsSend({ type: 'hello' });
+        }, 12000);
       });
-      ws.addEventListener('message', (ev) => {
+      sock.addEventListener('message', (ev) => {
+        if (ws !== sock) return;
         try {
           const msg = JSON.parse(ev.data);
           if (msg.type === 'config') {
-            if (msg.portalW > 0) {
-              wallW = msg.portalW;
+            const pw = Number(msg.portalW);
+            if (Number.isFinite(pw) && pw >= 0.3 && pw <= 5.0) {
+              wallW = pw;
               rngWallW.value = String(wallW);
               wallWVal.textContent = wallW.toFixed(1);
               saveCalib();
             }
-            if (msg.portalH > 0) portalH = msg.portalH;
-            if (Array.isArray(msg.surfacePoints) && msg.surfacePoints.length === 4 && mapDrag < 0) {
-              mapPoints = msg.surfacePoints.map((p) => [p[0], p[1]]);
-              renderMapDots();
+            const ph = Number(msg.portalH);
+            if (Number.isFinite(ph) && ph >= 0.3 && ph <= 4.0) portalH = ph;
+            if (Array.isArray(msg.surfacePoints) && msg.surfacePoints.length === 4) {
+              const pts = msg.surfacePoints.map((p) => [Number(p?.[0]), Number(p?.[1])]);
+              if (pts.every((p) => Number.isFinite(p[0]) && Number.isFinite(p[1]) && p[0] >= 0 && p[0] <= 1 && p[1] >= 0 && p[1] <= 1)) {
+                if (mapDrag < 0) {
+                  mapPoints = pts;
+                  renderMapDots();
+                } else {
+                  // Apply the newest server geometry after the drag finishes.
+                  pendingMapPoints = pts;
+                }
+              }
             }
-            if (msg.surfaceCount > 0) {
+            const sc = Number(msg.surfaceCount);
+            if (Number.isFinite(sc) && sc > 0) {
               const lbl = document.getElementById('surface-name');
-              if (lbl) lbl.textContent = `Поверхность ${(msg.surfaceIndex || 0) + 1} из ${msg.surfaceCount}`;
+              if (lbl) {
+                const si = Number(msg.surfaceIndex);
+                const idx = Number.isFinite(si) ? Math.max(0, Math.min(Math.trunc(sc) - 1, Math.trunc(si))) : 0;
+                lbl.textContent = `Поверхность ${idx + 1} из ${Math.trunc(sc)}`;
+              }
             }
           }
         } catch {}
       });
-      ws.addEventListener('close', () => {
+      sock.addEventListener('close', () => {
+        if (ws !== sock) return;
+        ws = null;
+        if (wsKeepaliveTimer) {
+          clearInterval(wsKeepaliveTimer);
+          wsKeepaliveTimer = 0;
+        }
         setWsStatus(false);
-        setTimeout(connectWS, 1200);
+        scheduleWsReconnect();
       });
     }
     connectWS();
+    window.addEventListener('online', () => {
+      if (ws && ws.readyState === 1) {
+        // Socket may be half-open after a network switch; sending also lets
+        // the browser notice a dead connection immediately.
+        wsSend({ type: 'hello' });
+        return;
+      }
+      if (ws && ws.readyState === 0) return;
+      if (wsReconnectTimer) {
+        clearTimeout(wsReconnectTimer);
+        wsReconnectTimer = 0;
+      }
+      wsBackoffMs = 800;
+      connectWS();
+    });
 
     let pendingPose = null;
     let pendingPoseTimer = 0;
@@ -592,6 +683,10 @@
       // NaN/Infinity serialize to null in JSON and the server silently drops
       // the message, so never send them.
       if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) return;
+      // Same physical bounds the server enforces (rejects outside).
+      x = Math.min(5, Math.max(-5, x));
+      y = Math.min(5, Math.max(-5, y));
+      z = Math.min(10, Math.max(0.35, z));
 
       const text = `X ${x.toFixed(2)}  Y ${y.toFixed(2)}  Z ${z.toFixed(2)}`;
       poseReadout.textContent = text;
@@ -612,15 +707,11 @@
       }
       lastSentMs = now;
 
-      if (ws && ws.readyState === 1) {
-        ws.send(JSON.stringify({ type: 'pose', x, y, z, source, ts: now }));
-      }
+      wsSend({ type: 'pose', x, y, z, source, ts: now });
     }
 
     function sendCommand(cmd) {
-      if (ws && ws.readyState === 1) {
-        ws.send(JSON.stringify({ type: 'command', command: cmd }));
-      }
+      wsSend({ type: 'command', command: cmd });
     }
 
     // ---------- Phone-side mapping ----------
@@ -649,40 +740,96 @@
     }
 
     function sendMapping() {
-      if (ws && ws.readyState === 1) {
-        ws.send(JSON.stringify({ type: 'mapping', points: mapPoints }));
-      }
+      wsSend({ type: 'mapping', points: mapPoints });
     }
 
     function mapPointFromEvent(e) {
       const r = mapPad.getBoundingClientRect();
+      if (!(r.width > 0) || !(r.height > 0)) return null;
       return [
         Math.min(1, Math.max(0, (e.clientX - r.left) / r.width)),
         Math.min(1, Math.max(0, (e.clientY - r.top) / r.height)),
       ];
     }
 
-    mapDots.forEach((dot) => {
-      dot.addEventListener('pointerdown', (e) => {
-        mapDrag = Number(dot.dataset.i);
+    let mapPointerId = null;
+    function mapDragUpdate(e) {
+      if (mapDrag < 0 || mapPointerId !== e.pointerId) return false;
+      const pt = mapPointFromEvent(e);
+      if (!pt) return false;
+      mapPoints[mapDrag] = pt;
+      renderMapDots();
+      return true;
+    }
+    function applyPendingMapPoints() {
+      if (mapDrag >= 0 || !pendingMapPoints) return;
+      mapPoints = pendingMapPoints;
+      pendingMapPoints = null;
+      renderMapDots();
+    }
+    function endMapDrag(e, usePos) {
+      if (mapDrag < 0) return;
+      if (e && mapPointerId !== null && e.pointerId !== mapPointerId) return;
+      if (usePos && e) mapDragUpdate(e);
+      mapDrag = -1;
+      mapPointerId = null;
+      mapDragOrig = null;
+      sendMapping();
+      applyPendingMapPoints();
+      navigator.vibrate?.(12);
+    }
+    function cancelMapDrag(e) {
+      if (e && mapPointerId !== null && e.pointerId !== mapPointerId) return;
+      if (mapDrag < 0 && mapPointerId === null) return;
+      // A canceled gesture must not leave the local map showing a half-drag
+      // that was never sent to the server.
+      if (mapDragOrig) {
+        mapPoints = mapDragOrig;
+        renderMapDots();
+      }
+      mapDrag = -1;
+      mapPointerId = null;
+      mapDragOrig = null;
+      applyPendingMapPoints();
+    }
+    function startMapDrag(dot, e) {
+      if (mapPointerId !== null || mapDrag >= 0) return;
+      if (!mapPointFromEvent(e)) return;
+      mapDrag = Number(dot.dataset.i);
+      mapPointerId = e.pointerId;
+      mapDragOrig = mapPoints.map((p) => [p[0], p[1]]);
+      try {
         dot.setPointerCapture(e.pointerId);
-        e.preventDefault();
-      });
+      } catch {
+        // Without capture, pointerup outside the dot would be lost; window
+        // fallback listeners below still end the drag.
+      }
+      e.preventDefault();
+    }
+
+    mapDots.forEach((dot) => {
+      dot.addEventListener('pointerdown', (e) => startMapDrag(dot, e));
+      dot.addEventListener('pointerup', (e) => endMapDrag(e, true));
+      dot.addEventListener('pointercancel', cancelMapDrag);
+      dot.addEventListener('lostpointercapture', cancelMapDrag);
     });
     mapPad.addEventListener('pointermove', (e) => {
-      if (mapDrag < 0) return;
-      mapPoints[mapDrag] = mapPointFromEvent(e);
-      renderMapDots();
-      sendMapping();
+      if (mapDrag < 0 || mapPointerId !== e.pointerId) return;
+      mapDragUpdate(e);
     });
-    mapPad.addEventListener('pointerup', () => {
-      if (mapDrag >= 0) {
-        mapDrag = -1;
-        sendMapping();
-        navigator.vibrate?.(12);
-      }
+    mapPad.addEventListener('pointerup', (e) => endMapDrag(e, true));
+    mapPad.addEventListener('pointercancel', cancelMapDrag);
+    mapPad.addEventListener('lostpointercapture', cancelMapDrag);
+    // Window-level fallbacks in case pointer capture failed or was lost.
+    window.addEventListener('pointermove', (e) => {
+      if (mapDrag >= 0 && mapPointerId === e.pointerId) mapDragUpdate(e);
     });
-    mapPad.addEventListener('pointercancel', () => { mapDrag = -1; });
+    window.addEventListener('pointerup', (e) => {
+      if (mapDrag >= 0 && mapPointerId === e.pointerId) endMapDrag(e, true);
+    });
+    window.addEventListener('pointercancel', (e) => {
+      if (mapDrag >= 0 && mapPointerId === e.pointerId) cancelMapDrag(e);
+    });
     window.addEventListener('resize', renderMapDots);
     renderMapDots();
 
@@ -695,6 +842,10 @@
       navigator.vibrate?.(12);
     });
     document.getElementById('btn-map-reset').addEventListener('click', () => {
+      mapDrag = -1;
+      mapPointerId = null;
+      mapDragOrig = null;
+      pendingMapPoints = null;
       mapPoints = [[0.03, 0.03], [0.97, 0.03], [0.97, 0.97], [0.03, 0.97]];
       renderMapDots();
       sendMapping();
@@ -703,21 +854,56 @@
 
     // ---------- Touchpad ----------
     let touching = false;
+    let touchPointerId = null;
     function handleTouchPad(clientX, clientY) {
       const rect = touchpad.getBoundingClientRect();
+      if (!(rect.width > 0) || !(rect.height > 0)) return;
       const nx = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
       const ny = Math.max(0, Math.min(1, (clientY - rect.top) / rect.height));
       touchDot.style.left = `${nx * 100}%`;
       touchDot.style.top = `${ny * 100}%`;
       sendPose((nx - 0.5) * 2.0, -(ny - 0.5) * 1.4, baseZ, 'touch');
     }
+    function endTouchPad(e) {
+      if (e && touchPointerId !== null && e.pointerId !== touchPointerId) return;
+      touching = false;
+      touchPointerId = null;
+    }
     touchpad.addEventListener('pointerdown', (e) => {
+      if (touchPointerId !== null) return;
       touching = true;
-      touchpad.setPointerCapture(e.pointerId);
+      touchPointerId = e.pointerId;
+      try { touchpad.setPointerCapture(e.pointerId); } catch {}
       handleTouchPad(e.clientX, e.clientY);
     });
-    touchpad.addEventListener('pointermove', (e) => { if (touching) handleTouchPad(e.clientX, e.clientY); });
-    touchpad.addEventListener('pointerup', () => { touching = false; });
+    touchpad.addEventListener('pointermove', (e) => {
+      if (!touching || (touchPointerId !== null && e.pointerId !== touchPointerId)) return;
+      handleTouchPad(e.clientX, e.clientY);
+    });
+    touchpad.addEventListener('pointerup', (e) => {
+      if (touchPointerId !== null && e.pointerId !== touchPointerId) return;
+      if (touching) handleTouchPad(e.clientX, e.clientY);
+      touching = false;
+      touchPointerId = null;
+    });
+    touchpad.addEventListener('pointercancel', endTouchPad);
+    touchpad.addEventListener('lostpointercapture', endTouchPad);
+    // Fallbacks when capture failed/was lost and the pointer ends outside the pad.
+    window.addEventListener('pointermove', (e) => {
+      if (touchPointerId !== null && e.pointerId === touchPointerId) {
+        touching = true;
+        handleTouchPad(e.clientX, e.clientY);
+      }
+    });
+    window.addEventListener('pointerup', (e) => {
+      if (touchPointerId !== null && e.pointerId === touchPointerId) {
+        handleTouchPad(e.clientX, e.clientY);
+        endTouchPad(e);
+      }
+    });
+    window.addEventListener('pointercancel', (e) => {
+      if (touchPointerId !== null && e.pointerId === touchPointerId) endTouchPad(e);
+    });
 
     document.getElementById('btn-zero').addEventListener('click', () => {
       touchDot.style.left = '50%';
@@ -847,7 +1033,7 @@
       return solveLinear8(A, b);
     }
 
-    // Wall marker corner coordinates (black 6x6 frame of each 24 cm fiducial).
+    // Wall marker corner coordinates (black 6x6 frame of each ~21 cm fiducial).
     // Must match marker_layout_uv in src/renderer.rs and fs_mapper in
     // src/shaders.wgsl: 20.8 cm markers at the frame corners (+-67.2, +-32.2) cm.
     function getMarkerWallCorners(id, W, H) {
@@ -876,10 +1062,15 @@
     }
 
     let camStream = null;
+    let camGen = 0;
+    let camStarting = false;
+    let camSchedule = null;
     let camRaf = 0;
     let camUseVfc = false;
     let camWatchdog = 0;
     let camLastStepAt = 0;
+    let camLastVideoTime = -1;
+    let camLastRafAt = 0;
     let camWakeLock = null;
     const CAM_DIAG = new URLSearchParams(location.search).has('diag');
     let camDiagCount = 0;
@@ -936,8 +1127,6 @@
     const DET_MAX_SIDE = 640;
     let detH = 270;
     let detBufW = 0;
-    const offCanvas = document.createElement('canvas');
-    const offCtx = offCanvas.getContext('2d', { willReadFrequently: true });
     let grayBuf = null;
     let integBuf = null;
     let binBuf = null;
@@ -946,12 +1135,18 @@
     const detHist = new Uint32Array(256);
     let detRetryAlt = 0;
     let detUseAlt = false;
-    // Per-column tables for the adaptive threshold loop, rebuilt only when the
-    // frame width or window radius changes.
-    let threshCache = null;
+    // Per-column tables for the adaptive threshold loop, cached per window
+    // radius for the current frame width so alternating scans reuse them.
+    let threshCache = new Map();
+    let threshCacheW = 0;
 
     function thresholdTables(w, rad) {
-      if (threshCache && threshCache.w === w && threshCache.rad === rad) return threshCache;
+      if (threshCacheW !== w) {
+        threshCache.clear();
+        threshCacheW = w;
+      }
+      const cached = threshCache.get(rad);
+      if (cached) return cached;
       const x0 = new Int32Array(w);
       const x1 = new Int32Array(w);
       const invW = new Float32Array(w);
@@ -960,16 +1155,15 @@
         x1[x] = Math.min(w - 1, x + rad) + 1;
         invW[x] = 1 / (x1[x] - x0[x]);
       }
-      threshCache = { w, rad, x0, x1, invW };
-      return threshCache;
+      const table = { w, rad, x0, x1, invW };
+      threshCache.set(rad, table);
+      return table;
     }
 
     function ensureBuffers(w, h) {
       if (grayBuf && detH === h && detBufW === w) return;
       detH = h;
       detBufW = w;
-      offCanvas.width = w;
-      offCanvas.height = h;
       grayBuf = new Uint8Array(w * h);
       integBuf = new Int32Array((w + 1) * (h + 1));
       binBuf = new Uint8Array(w * h);
@@ -1029,7 +1223,8 @@
         ? ((detRetryAlt++ & 1) === 0 ? [7, 6] : [17, 14])
         : [11, 10];
       for (const m of scanMarkers(w, h, params[0], params[1])) {
-        if (!byId.has(m.id)) byId.set(m.id, m);
+        const prev = byId.get(m.id);
+        if (!prev || m.err < prev.err) byId.set(m.id, m);
       }
       if (byId.size >= 2) detUseAlt = false;
       else detUseAlt = true;
@@ -1077,8 +1272,10 @@
           let minX = sx, maxX = sx, minY = sy, maxY = sy;
           let sumX = 0, sumY = 0;
           const borderPts = [];
+          let aborted = false;
 
           while (head < tail) {
+            if (tail > maxArea) { aborted = true; break; }
             const p = queueBuf[head++];
             const px = p % w;
             const py = (p / w) | 0;
@@ -1116,7 +1313,7 @@
             if (isEdge) borderPts.push([px, py]);
           }
 
-          if (tail < minArea || tail > maxArea || borderPts.length < 14) continue;
+          if (aborted || tail < minArea || tail > maxArea || borderPts.length < 14) continue;
           const bw = maxX - minX + 1;
           const bh = maxY - minY + 1;
           if (bw < 9 || bh < 9 || bw > bh * 3.5 || bh > bw * 3.5) continue;
@@ -1160,9 +1357,10 @@
 
           const sampleCell = (gx, gy) => {
             const denom = Hq[6] * gx + Hq[7] * gy + 1;
+            if (!Number.isFinite(denom) || Math.abs(denom) < 1e-9) return -1;
             const ix = Math.round((Hq[0] * gx + Hq[1] * gy + Hq[2]) / denom);
             const iy = Math.round((Hq[3] * gx + Hq[4] * gy + Hq[5]) / denom);
-            if (ix < 0 || ix >= w || iy < 0 || iy >= h) return -1;
+            if (!(ix >= 0 && ix < w && iy >= 0 && iy < h)) return -1;
             let sum = 0, cnt = 0;
             for (let dy = -1; dy <= 1; dy++) {
               const yy = iy + dy < 0 ? 0 : iy + dy >= h ? h - 1 : iy + dy;
@@ -1292,12 +1490,24 @@
             const l2 = lines[i];
             if (!l1 || !l2) return corner;
             const det = l1.dx * l2.dy - l1.dy * l2.dx;
-            if (Math.abs(det) < 1e-3) return corner;
+            if (Math.abs(det) < 0.15) return corner;
             const rx = l2.px - l1.px, ry = l2.py - l1.py;
             const t = (rx * l2.dy - ry * l2.dx) / det;
-            return [l1.px + t * l1.dx, l1.py + t * l1.dy];
+            const cx = l1.px + t * l1.dx;
+            const cy = l1.py + t * l1.dy;
+            if (!Number.isFinite(cx) || !Number.isFinite(cy)) return corner;
+            const prev = ordered[(i + 3) % 4];
+            const next = ordered[(i + 1) % 4];
+            const minSide = Math.min(
+              Math.hypot(corner[0] - prev[0], corner[1] - prev[1]),
+              Math.hypot(next[0] - corner[0], next[1] - corner[1])
+            );
+            if (Math.hypot(cx - corner[0], cy - corner[1]) > Math.min(3, 0.25 * minSide)) {
+              return corner;
+            }
+            return [cx, cy];
           });
-          detected.push({ id: best.id, corners: refined });
+          detected.push({ id: best.id, corners: refined, err: bestErr });
         }
       }
       return detected;
@@ -1392,7 +1602,8 @@
         z: cam.z - fwd[2] * EYE_BEHIND_PHONE_M,
       };
       const z = Math.max(0.35, Math.min(8.0, eye.z));
-      if (!Number.isFinite(eye.x) || !Number.isFinite(eye.y) || !Number.isFinite(z)) return null;
+      if (!Number.isFinite(eye.x) || !Number.isFinite(eye.y) || !Number.isFinite(eye.z) || !Number.isFinite(z)) return null;
+      if (Math.abs(eye.x) > 5 || Math.abs(eye.y) > 5) return null;
       return {
         x: eye.x,
         y: eye.y,
@@ -1404,22 +1615,55 @@
       };
     }
 
+    async function acquireCamWakeLock(gen) {
+      if (!navigator.wakeLock?.request) return null;
+      let lock;
+      try {
+        lock = await navigator.wakeLock.request('screen');
+      } catch {
+        return null;
+      }
+      if (gen !== camGen || !camStream || document.visibilityState !== 'visible') {
+        try { lock?.release?.(); } catch {}
+        return null;
+      }
+      const prev = camWakeLock;
+      if (prev && prev !== lock) {
+        camWakeLock = null;
+        try { prev.release?.(); } catch {}
+      }
+      camWakeLock = lock;
+      lock.addEventListener?.('release', () => {
+        if (camWakeLock === lock) camWakeLock = null;
+      });
+      return lock;
+    }
+
     function stopCameraTracker() {
+      camGen++;
+      camStarting = false;
+      btnCam.disabled = false;
       resetCamFilter();
       if (camWatchdog) {
         clearInterval(camWatchdog);
         camWatchdog = 0;
       }
       camLastStepAt = 0;
+      camLastVideoTime = -1;
+      camLastRafAt = 0;
+      camSchedule = null;
       if (camRaf) {
         if (camUseVfc) camVideo.cancelVideoFrameCallback?.(camRaf);
         else cancelAnimationFrame(camRaf);
         camRaf = 0;
       }
+      camUseVfc = false;
       if (camStream) {
         camStream.getTracks().forEach((t) => t.stop());
         camStream = null;
       }
+      camVideo.pause();
+      camVideo.srcObject = null;
       const rel = camWakeLock?.release?.();
       if (rel && rel.catch) rel.catch(() => {});
       camWakeLock = null;
@@ -1469,7 +1713,7 @@
     });
 
     btnCam.addEventListener('click', async () => {
-      if (camStream) {
+      if (camStream || camStarting) {
         stopCameraTracker();
         return;
       }
@@ -1477,8 +1721,22 @@
         camStatus.textContent = 'Камера недоступна — откройте страницу по HTTPS';
         return;
       }
+      const gen = ++camGen;
+      camStarting = true;
+      // Keep the button clickable: a second tap cancels a pending start.
+      camStatus.textContent = 'Запуск камеры…';
+      let stream = null;
+      const releaseLocal = () => {
+        if (stream) {
+          try { stream.getTracks().forEach((t) => t.stop()); } catch {}
+          if (camVideo.srcObject === stream) {
+            camVideo.pause();
+            camVideo.srcObject = null;
+          }
+        }
+      };
       try {
-        camStream = await navigator.mediaDevices.getUserMedia({
+        stream = await navigator.mediaDevices.getUserMedia({
           video: {
             facingMode: { ideal: 'environment' },
             width: { ideal: 640 },
@@ -1487,25 +1745,53 @@
           },
           audio: false,
         });
-        camVideo.srcObject = camStream;
+        if (gen !== camGen) {
+          releaseLocal();
+          return;
+        }
+        camVideo.srcObject = stream;
         await camVideo.play();
+        if (gen !== camGen) {
+          releaseLocal();
+          return;
+        }
+        camStream = stream;
         camBox.classList.add('active');
         btnCam.textContent = 'Остановить камеру';
         camStatus.textContent = 'Наведите камеру на метки на стене';
+        stream.getVideoTracks().forEach((track) => {
+          track.addEventListener('ended', () => {
+            if (camStream === stream) stopCameraTracker();
+          });
+        });
         // Without a wake lock the phone screen sleeps, rAF stops, the WS stays
         // connected ("Телефон (1)") and no more poses arrive.
-        try { camWakeLock = await navigator.wakeLock?.request('screen'); } catch {}
+        const lock = await acquireCamWakeLock(gen);
+        if (gen !== camGen) {
+          try { lock?.release?.(); } catch {}
+          if (camWakeLock === lock) camWakeLock = null;
+          releaseLocal();
+          return;
+        }
 
         camUseVfc = typeof camVideo.requestVideoFrameCallback === 'function';
-        const pCtx = camPreview.getContext('2d');
+        const pCtx = camPreview.getContext('2d', { willReadFrequently: true });
         const schedule = () => {
-          if (!camStream) return;
+          if (!camStream || gen !== camGen || camStream !== stream) return;
           camRaf = camUseVfc ? camVideo.requestVideoFrameCallback(step) : requestAnimationFrame(step);
         };
         const step = () => {
-          if (!camStream) return;
+          if (!camStream || gen !== camGen || camStream !== stream) return;
           schedule();
           const frameNow = performance.now();
+          if (!camUseVfc) {
+            // rAF runs at display rate while the camera often delivers fewer
+            // frames; skip redundant detection passes for unchanged frames.
+            const mediaTime = camVideo.currentTime;
+            if (mediaTime === camLastVideoTime && frameNow - camLastRafAt < 33) return;
+            camLastVideoTime = mediaTime;
+            camLastRafAt = frameNow;
+          }
           camLastStepAt = frameNow;
           try {
             const vw = camVideo.videoWidth || 640;
@@ -1548,7 +1834,11 @@
 
             // Two markers are enough for a usable planar pose (the homography LS
             // needs >= 4 points); three are kept for FOV calibration.
-            const pose = uniqMarkers.length >= 2 ? solvePoseFromMarkers(uniqMarkers, detW, detH, fovDeg) : null;
+            let pose = uniqMarkers.length >= 2 ? solvePoseFromMarkers(uniqMarkers, detW, detH, fovDeg) : null;
+            if (pose && (!Number.isFinite(pose.x) || !Number.isFinite(pose.y) || !Number.isFinite(pose.z) ||
+                Math.abs(pose.x) > 5 || Math.abs(pose.y) > 5)) {
+              pose = null;
+            }
             lastMarkers = uniqMarkers.length >= 3 ? uniqMarkers : null;
             lastMarkersW = detW;
             lastMarkersH = detH;
@@ -1612,9 +1902,9 @@
                     // from the last accepted pose along the current velocity.
                     const extDt = Math.min(0.1, (frameNow - camLastGoodMs) / 1000);
                     camSmoothed = {
-                      x: camSmoothed.x + camVel.x * extDt,
-                      y: camSmoothed.y + camVel.y * extDt,
-                      z: camSmoothed.z + camVel.z * extDt,
+                      x: Math.min(5, Math.max(-5, camSmoothed.x + camVel.x * extDt)),
+                      y: Math.min(5, Math.max(-5, camSmoothed.y + camVel.y * extDt)),
+                      z: Math.min(10, Math.max(0.35, camSmoothed.z + camVel.z * extDt)),
                     };
                     camLastGoodMs = frameNow;
                   }
@@ -1662,43 +1952,146 @@
               ` · поз ${camSentPerSec}/с · wake ${camWakeLock ? 'вкл' : 'выкл'}` +
               (reason ? ` · ${reason}` : '');
           } catch (err) {
-            camStatus.textContent = 'Ошибка трекинга: ' + (err && err.message ? err.message : err);
+            camStatus.textContent = 'Ошибка трекинга: ' + (err?.message ?? String(err));
           }
         };
+        camSchedule = schedule;
         // rVFC watchdog: if video frame callbacks stall for >800 ms (some
         // phones throttle them), fall back to requestAnimationFrame.
         if (camWatchdog) clearInterval(camWatchdog);
         camLastStepAt = performance.now();
         camWatchdog = setInterval(() => {
-          if (camStream && camUseVfc && performance.now() - camLastStepAt > 800) {
+          if (!camStream || gen !== camGen || document.hidden) return;
+          if (camUseVfc && performance.now() - camLastStepAt > 800) {
             camUseVfc = false;
             try { camVideo.cancelVideoFrameCallback?.(camRaf); } catch {}
+            camRaf = 0;
+            camLastVideoTime = -1;
+            camLastRafAt = 0;
             schedule();
           }
         }, 500);
         schedule();
       } catch (err) {
-        camStatus.textContent = 'Нет доступа к камере: ' + err.message;
-        stopCameraTracker();
+        if (gen === camGen) {
+          camStatus.textContent = 'Нет доступа к камере: ' + (err?.message ?? String(err));
+          stopCameraTracker();
+        }
+        releaseLocal();
+      } finally {
+        if (gen === camGen) {
+          camStarting = false;
+          btnCam.disabled = false;
+        }
       }
     });
 
-    // The browser releases the wake lock whenever the page is hidden.
+    // The browser releases wake locks whenever the page is hidden. Release our
+    // references too and reacquire only for an active camera/XR session.
     document.addEventListener('visibilitychange', async () => {
-      if (document.visibilityState === 'visible' && camStream) {
-        try { camWakeLock = await navigator.wakeLock?.request('screen'); } catch {}
+      camLastStepAt = performance.now();
+      if (document.visibilityState === 'hidden') {
+        const camLock = camWakeLock;
+        camWakeLock = null;
+        if (camLock) { try { camLock.release?.(); } catch {} }
+        const xrLock = wakeLock;
+        wakeLock = null;
+        if (xrLock) { try { xrLock.release?.(); } catch {} }
+        return;
+      }
+      if (document.visibilityState !== 'visible') return;
+      camLastStepAt = performance.now();
+      if (camStream) {
+        const gen = camGen;
         camVideo.play().catch(() => {});
+        await acquireCamWakeLock(gen);
+        if (gen !== camGen || !camStream) return;
+        if (typeof camVideo.requestVideoFrameCallback === 'function' && camSchedule) {
+          if (camRaf) {
+            if (camUseVfc) {
+              try { camVideo.cancelVideoFrameCallback?.(camRaf); } catch {}
+            } else {
+              cancelAnimationFrame(camRaf);
+            }
+            camRaf = 0;
+          }
+          camUseVfc = true;
+          camLastStepAt = performance.now();
+          camLastVideoTime = -1;
+          camLastRafAt = 0;
+          camSchedule();
+        } else {
+          camLastVideoTime = -1;
+          camLastRafAt = 0;
+        }
+      }
+      if (xrSession) {
+        await acquireXrWakeLock(xrGen);
       }
     });
 
     // ---------- WebXR 6DoF Fallback (with wrist-pivot compensation) ----------
     let xrSession = null;
+    let xrStarting = false;
+    let xrGen = 0;
     let xrRefSpace = null;
     let originPose = null;
     let latestRawPose = null;
     let lastValidPos = null;
     let wakeLock = null;
     let needZero = true;
+
+    async function acquireXrWakeLock(gen) {
+      if (!navigator.wakeLock?.request) return null;
+      let lock;
+      try {
+        lock = await navigator.wakeLock.request('screen');
+      } catch {
+        return null;
+      }
+      if (gen !== xrGen || !xrSession || document.visibilityState !== 'visible') {
+        try { lock?.release?.(); } catch {}
+        return null;
+      }
+      const prev = wakeLock;
+      if (prev && prev !== lock) {
+        wakeLock = null;
+        try { prev.release?.(); } catch {}
+      }
+      wakeLock = lock;
+      lock.addEventListener?.('release', () => {
+        if (wakeLock === lock) wakeLock = null;
+      });
+      return lock;
+    }
+
+    function cleanupXr(endSession = true) {
+      const sess = xrSession;
+      xrGen++;
+      xrSession = null;
+      xrRefSpace = null;
+      originPose = null;
+      latestRawPose = null;
+      lastValidPos = null;
+      needZero = true;
+      xrStarting = false;
+      const lock = wakeLock;
+      wakeLock = null;
+      if (lock) {
+        try {
+          const p = lock.release?.();
+          if (p && p.catch) p.catch(() => {});
+        } catch {}
+      }
+      arOverlay.classList.remove('active');
+      btnAr.disabled = false;
+      if (endSession && sess) {
+        try {
+          const p = sess.end?.();
+          if (p && p.catch) p.catch(() => {});
+        } catch {}
+      }
+    }
 
     function extractYaw(q) {
       const siny = 2 * (q.w * q.y + q.x * q.z);
@@ -1732,7 +2125,7 @@
     }
 
     async function checkXrSupport() {
-      if (!navigator.xr) {
+      if (!navigator.xr?.isSessionSupported) {
         arStatus.textContent = 'WebXR недоступен в этом браузере — используйте «Камера по меткам» выше';
         btnAr.disabled = true;
         return;
@@ -1744,89 +2137,149 @@
           btnAr.disabled = true;
         }
       } catch (err) {
-        arStatus.textContent = 'WebXR недоступен: ' + err.message;
+        arStatus.textContent = 'WebXR недоступен: ' + (err?.message ?? String(err));
+        btnAr.disabled = true;
       }
     }
     checkXrSupport();
 
     btnAr.addEventListener('click', async () => {
-      if (xrSession) return;
+      if (xrSession || xrStarting) return;
+      if (!navigator.xr?.requestSession) {
+        arStatus.textContent = 'WebXR недоступен в этом браузере — используйте «Камера по меткам» выше';
+        btnAr.disabled = true;
+        return;
+      }
       stopCameraTracker();
+      const gen = ++xrGen;
+      xrStarting = true;
+      btnAr.disabled = true;
+      let sess = null;
+      const endLocalSession = () => {
+        if (!sess) return;
+        try {
+          const p = sess.end?.();
+          if (p && p.catch) p.catch(() => {});
+        } catch {}
+      };
+      const releaseOwn = () => {
+        if (xrSession === sess) cleanupXr();
+        else endLocalSession();
+      };
       try {
         const canvas = document.createElement('canvas');
         const gl = canvas.getContext('webgl2', { xrCompatible: true }) ||
                    canvas.getContext('webgl', { xrCompatible: true });
+        if (!gl) throw new Error('WebGL недоступен');
 
-        xrSession = await navigator.xr.requestSession('immersive-ar', {
-          requiredFeatures: ['local'],
-          optionalFeatures: ['dom-overlay'],
+        sess = await navigator.xr.requestSession('immersive-ar', {
+          requiredFeatures: ['local', 'dom-overlay'],
           domOverlay: { root: arOverlay },
         });
-        await xrSession.updateRenderState({ baseLayer: new XRWebGLLayer(xrSession, gl) });
-        xrRefSpace = await xrSession.requestReferenceSpace('local');
+        sess.addEventListener('end', () => {
+          if (xrSession === sess) cleanupXr(false);
+        });
+        if (gen !== xrGen) {
+          endLocalSession();
+          return;
+        }
+        xrSession = sess;
+        await sess.updateRenderState({ baseLayer: new XRWebGLLayer(sess, gl) });
+        if (gen !== xrGen) { releaseOwn(); return; }
+        const refSpace = await sess.requestReferenceSpace('local');
+        if (gen !== xrGen) { releaseOwn(); return; }
+        xrRefSpace = refSpace;
         needZero = true;
         originPose = null;
+        latestRawPose = null;
         lastValidPos = null;
         arOverlay.classList.add('active');
-        try { wakeLock = await navigator.wakeLock?.request('screen'); } catch {}
+        const lock = await acquireXrWakeLock(gen);
+        if (gen !== xrGen) {
+          try { lock?.release?.(); } catch {}
+          releaseOwn();
+          return;
+        }
 
-        xrSession.addEventListener('end', () => {
-          xrSession = null;
-          xrRefSpace = null;
-          lastValidPos = null;
-          wakeLock?.release().catch(() => {});
-          wakeLock = null;
-          arOverlay.classList.remove('active');
-        });
-
+        let xrFrameErrors = 0;
         const onFrame = (time, frame) => {
-          if (!xrSession) return;
-          xrSession.requestAnimationFrame(onFrame);
+          if (xrSession !== sess) return;
+          try {
+            const layer = sess.renderState.baseLayer;
+            if (layer) {
+              gl.bindFramebuffer(gl.FRAMEBUFFER, layer.framebuffer);
+              gl.clearColor(0, 0, 0, 0);
+              gl.clear(gl.COLOR_BUFFER_BIT);
+            }
 
-          const layer = xrSession.renderState.baseLayer;
-          if (layer) {
-            gl.bindFramebuffer(gl.FRAMEBUFFER, layer.framebuffer);
-            gl.clearColor(0, 0, 0, 0);
-            gl.clear(gl.COLOR_BUFFER_BIT);
-          }
+            if (xrRefSpace) {
+              const pose = frame.getViewerPose(xrRefSpace);
+              if (pose) {
+                const p = pose.transform.position;
+                const q = pose.transform.orientation;
+                latestRawPose = { p, q };
+                const e = eyeCenterFromPhone(p, q);
 
-          const pose = frame.getViewerPose(xrRefSpace);
-          if (!pose) return;
+                if (needZero || !originPose) {
+                  setArOrigin(p, q);
+                  lastValidPos = { ...e };
+                }
+                if (lastValidPos) {
+                  const jump = Math.hypot(e.x - lastValidPos.x, e.y - lastValidPos.y, e.z - lastValidPos.z);
+                  if (jump > 0.45) {
+                    originPose.x += e.x - lastValidPos.x;
+                    originPose.y += e.y - lastValidPos.y;
+                    originPose.z += e.z - lastValidPos.z;
+                  }
+                }
+                lastValidPos = { ...e };
 
-          const p = pose.transform.position;
-          const q = pose.transform.orientation;
-          latestRawPose = { p, q };
-          const e = eyeCenterFromPhone(p, q);
+                const dx = e.x - originPose.x;
+                const dy = e.y - originPose.y;
+                const dz = e.z - originPose.z;
 
-          if (needZero || !originPose) {
-            setArOrigin(p, q);
-            lastValidPos = { ...e };
-          }
-          if (lastValidPos) {
-            const jump = Math.hypot(e.x - lastValidPos.x, e.y - lastValidPos.y, e.z - lastValidPos.z);
-            if (jump > 0.45) {
-              originPose.x += e.x - lastValidPos.x;
-              originPose.y += e.y - lastValidPos.y;
-              originPose.z += e.z - lastValidPos.z;
+                const c = Math.cos(-originPose.yaw);
+                const s = Math.sin(-originPose.yaw);
+                const localX = dx * c - dz * s;
+                const localZ = dx * s + dz * c;
+
+                const px = Math.max(-5, Math.min(5, localX));
+                const py = Math.max(-5, Math.min(5, dy));
+                const pz = Math.max(0.35, Math.min(10, baseZ + localZ));
+                sendPose(px, py, pz, 'webxr');
+              }
+            }
+            xrFrameErrors = 0;
+          } catch (err) {
+            xrFrameErrors++;
+            if (xrFrameErrors >= 30) {
+              arStatus.textContent = 'Ошибка AR: ' + (err?.message ?? String(err));
+              if (xrSession === sess) cleanupXr();
+              return;
             }
           }
-          lastValidPos = { ...e };
-
-          const dx = e.x - originPose.x;
-          const dy = e.y - originPose.y;
-          const dz = e.z - originPose.z;
-
-          const c = Math.cos(-originPose.yaw);
-          const s = Math.sin(-originPose.yaw);
-          const localX = dx * c - dz * s;
-          const localZ = dx * s + dz * c;
-
-          sendPose(localX, dy, Math.max(0.35, baseZ + localZ), 'webxr');
+          if (xrSession === sess) {
+            try {
+              sess.requestAnimationFrame(onFrame);
+            } catch (err) {
+              arStatus.textContent = 'Ошибка AR: ' + (err?.message ?? String(err));
+              if (xrSession === sess) cleanupXr();
+            }
+          }
         };
-        xrSession.requestAnimationFrame(onFrame);
+        sess.requestAnimationFrame(onFrame);
       } catch (err) {
-        arStatus.textContent = 'Не удалось запустить AR: ' + err.message;
-        if (xrSession) { xrSession.end().catch(() => {}); xrSession = null; }
+        if (gen === xrGen) {
+          arStatus.textContent = 'Не удалось запустить AR: ' + (err?.message ?? String(err));
+          cleanupXr();
+        } else {
+          endLocalSession();
+        }
+      } finally {
+        if (gen === xrGen) {
+          xrStarting = false;
+          btnAr.disabled = false;
+        }
       }
     });
 
@@ -1841,7 +2294,46 @@
       }
     });
     document.getElementById('btn-ar-stop').addEventListener('click', () => {
-      if (xrSession) xrSession.end().catch(() => {});
+      const sess = xrSession;
+      if (!sess) return;
+      try {
+        const p = sess.end?.();
+        if (p && p.catch) p.catch(() => { if (xrSession === sess) cleanupXr(false); });
+      } catch {
+        if (xrSession === sess) cleanupXr(false);
+      }
+    });
+
+    window.addEventListener('pagehide', () => {
+      stopCameraTracker();
+      // Invalidate an in-flight XR start even when no session exists yet.
+      xrGen++;
+      xrStarting = false;
+      if (wsReconnectTimer) {
+        clearTimeout(wsReconnectTimer);
+        wsReconnectTimer = 0;
+      }
+      if (wsKeepaliveTimer) {
+        clearInterval(wsKeepaliveTimer);
+        wsKeepaliveTimer = 0;
+      }
+      const sock = ws;
+      ws = null;
+      try { sock?.close(); } catch {}
+      const camLock = camWakeLock;
+      camWakeLock = null;
+      try { camLock?.release?.(); } catch {}
+      const xrLock = wakeLock;
+      wakeLock = null;
+      try { xrLock?.release?.(); } catch {}
+      if (xrSession) cleanupXr();
+    });
+    window.addEventListener('pageshow', (e) => {
+      // Returning from bfcache after pagehide closed the socket.
+      if (e.persisted && (!ws || ws.readyState > 1)) {
+        wsBackoffMs = 800;
+        connectWS();
+      }
     });
   </script>
 </body>
