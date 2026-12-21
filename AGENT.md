@@ -23,6 +23,18 @@ cargo test
 cargo build --release
 ```
 
+Для нативного Android-трекера (`android/`) дополнительно:
+
+```bash
+cd android
+./tools/download_face_landmarker.sh
+./gradlew testDebugUnitTest assembleDebug
+```
+
+Модель `face_landmarker.task`, APK и каталоги сборки не коммитить. На NixOS
+динамически слинкованный `aapt2` из AGP требует патченного бинарника с именем
+`aapt2` через `-Pandroid.aapt2FromMavenOverride=...` или `nix-ld`.
+
 При работе с git:
 * Никогда не коммитить `/target/`, `crash.log`, `runtime.log`, `*.log`, `.DS_Store`.
 * Если `git push` по HTTPS падает с `HTTP 400` на большом пакете ассетов `assets/bluemap/`, использовать:
@@ -44,5 +56,15 @@ cargo build --release
 5. **Синхронизация 4x4 fiducial-меток:**
    * Коды `0x103f`, `0x11c7`, `0x11f8`, `0x164b` и геометрия меток в [src/shaders.wgsl](src/shaders.wgsl), [src/renderer.rs](src/renderer.rs), [src/tracker_server.rs](src/tracker_server.rs) (`/markers`) и [assets/web/tracker.html](assets/web/tracker.html) должны меняться синхронно.
    * Раскладка: 4 квадратные метки по ~21 см в углах рамки, центры на ±67 см по X и ±32 см по Y относительно центра портала (UV-полуразмеры/смещения считает `marker_layout_uv` в `src/renderer.rs`; телефон повторяет их в `getMarkerWallCorners`; шейдер читает `mp.markers`/`mp.markers2`). ID: 0 — верх-лево, 1 — верх-право, 2 — низ-право, 3 — низ-лево.
-6. **Никаких зашитых абсолютных путей пользователя:**
+6. **Синхронизация протокола Android-трекинга лица:**
+   * Формат бинарных кадров `WPF1` в [src/android_face_server.rs](src/android_face_server.rs) и
+     [android/app/src/main/java/com/wallportal/facetracker/PosePacket.kt](android/app/src/main/java/com/wallportal/facetracker/PosePacket.kt)
+     должен совпадать побайтно: magic `WPF1`, version `1`, little-endian, pose payload 56 байт
+     (sequence, capture/send timestamp µs, flags, x/y/z, yaw/pitch/roll, inference µs, FPS×10).
+   * Поток поз — строго latest-only: без очереди и повтора старых пакетов. Rust проверяет
+     конечность и границы X/Y ±5 м, Z 0.35–10 м; флаги `FLAG_FACE_VALID` и `FLAG_CALIBRATED`
+     обязательны для применения позы. Порт слушается только на `127.0.0.1:3445` (ADB reverse).
+   * Браузерный маркерный трекер остаётся запасным источником (`tracking_source = markers` по
+     умолчанию для старых `layout.json`). Не смешивать источники в одном кадре.
+7. **Никаких зашитых абсолютных путей пользователя:**
    * Для ассетов и логов использовать `resolve_assets_dir` / `resolve_log_path` (`CARGO_MANIFEST_DIR`, `current_exe()`, `./assets`, `/usr/share/wall-portal/assets`), чтобы бинарник работал и на macOS, и на любом Linux-дистрибутиве.

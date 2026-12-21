@@ -17,8 +17,19 @@ wall-portal-rs/
 │   ├── fetch_bluemap.py        # Скачивание тайлов/текстур с BlueMap-сервера в кэш (+manifest)
 │   ├── parse_diag.py          # Разбор логов [diag] в сводную таблицу FPS
 │   └── snap_web.swift         # Скриншот веб-страницы (WKWebView) для мобильного UI
+├── android/                    # Нативное Android-приложение трекинга лица (Kotlin, Camera2 + MediaPipe)
+│   ├── app/src/main/java/com/wallportal/facetracker/
+│   │   ├── MainActivity.kt          # UI, калибровка, диагностика, сборка PosePacket
+│   │   ├── CameraController.kt      # Camera2/ImageReader YUV→Bitmap, выбор 60 FPS, выдержка/ISO
+│   │   ├── FaceTracker.kt           # MediaPipe Face Landmarker LIVE_STREAM, один кадр в работе
+│   │   ├── CoordinateCalibration.kt # 3D-центр глаз → координаты портала, метры
+│   │   ├── PosePacket.kt            # Бинарный протокол WPF1 (совпадает с android_face_server.rs)
+│   │   ├── PoseTcpClient.kt         # latest-only TCP 127.0.0.1:3445, ping/pong, reconnect
+│   │   └── LatestValue.kt           # Слот «только последнее значение»
+│   └── tools/download_face_landmarker.sh  # Закреплённая модель + SHA-256
 ├── docs/
-│   └── marker-detection.md    # Отчёт по надёжности детекции меток (из marker-lab)
+│   ├── marker-detection.md    # Отчёт по надёжности детекции меток (из marker-lab)
+│   └── android-face-tracking-plan.md  # План и критерии проверки Android-трекинга лица
 ├── src/
 │   ├── main.rs                 # winit ApplicationHandler, 2 окна (macOS/Linux X11/Wayland), 3-колоночный UI (egui), рендер-цикл не зависит от окна настроек
 │   ├── renderer.rs             # wgpu-рендерер (Metal / Vulkan / GL), frustum culling + detail radius, окно-в-стене (стена/откосы/рама/стекло), RT до 1920×1080, dual-window present
@@ -28,7 +39,8 @@ wall-portal-rs/
 │   ├── mapper.rs               # Модель поверхностей (Quad / Polygon / Mask), триангуляция earcutr, inputRect
 │   ├── math.rs                 # Off-axis проекция, 2D проективная гомография (8x8), расчёт атмосферы день/ночь
 │   ├── scenes.rs              # Процедурная геометрия: Руины, Неоновый тоннель, небесная сфера, окно в стене (стена+откосы+рама+подоконник+стекло)
-│   └── tracker_server.rs       # Встроенный TLS (rustls+rcgen) + axum сервер (/tracker, /markers, /ws) + QR
+│   ├── tracker_server.rs       # Встроенный TLS (rustls+rcgen) + axum сервер (/tracker, /markers, /ws) + QR
+│   └── android_face_server.rs  # Локальный TCP 127.0.0.1:3445: WPF1-кадры, latest-only поза, ping/pong, тесты
 └── assets/
     ├── layout.json             # Сохранённая раскладка поверхностей, размеры портала, чувствительность и точки
     ├── web/
@@ -36,7 +48,7 @@ wall-portal-rs/
     │   └── shared.css          # Graphite-тема для мобильной страницы
     ├── models/                 # (опционально) village.glb — модель «Деревня» кладётся пользователем, в репозиторий не входит
     └── bluemap/
-        ├── manifest.json       # Индекс 63 hires-тайлов и 4 LOD1-тайлов мира Minecraft
+        ├── manifest.json       # Индекс 88 hires-тайлов и 4 LOD1-тайлов мира Minecraft
         ├── settings.json       # Размеры тайлов, смещения и ambientLight
         ├── textures.json       # Base64-текстуры блоков (упаковываются в 32x32 Texture2DArray)
         ├── tiles/              # 88 бинарных .prbm тайлов высокой детализации
@@ -48,7 +60,8 @@ wall-portal-rs/
 ## 2. Поток рендера и архитектура окон
 
 ```text
- [Телефон: HTTPS + WSS :3443] ──▶ tracker_rx ──▶ WallPortalApp (target_eye -> smoothed_eye)
+ [Телефон: HTTPS + WSS :3443] ──▶ tracker_rx ──┐
+ [OnePlus: ADB reverse TCP :3445] ─▶ latest slot ─┴─▶ WallPortalApp (источник: метки | лицо; target_eye -> smoothed_eye)
                                                         │
  [Клавиатура/Мышь + egui UI] ───────────────────────────▼
                                            PortalRenderer::render_scene(&render_state)
@@ -118,6 +131,7 @@ wall-portal-rs/
   * Входящее `{type:"mapping", points:[[x,y]×4]}` → `TrackerEvent::Mapping` (точки клампятся в 0..1 на сервере).
   * Маршруты: `/tracker`, `/markers` (страница печати 4 SVG-меток `0x103f, 0x11c7, 0x11f8, 0x164b`), `/shared.css`, `/ws`.
   * Раскладка меток: 4 квадратные метки ~21 см в углах рамки, центры ±67 см (X) и ±32 см (Y) от центра портала (`marker_layout_uv` в `renderer.rs`, `fs_mapper` в `shaders.wgsl`, `getMarkerWallCorners` в `tracker.html`, инструкция на `/markers`).
+  * **Android face tracker (`android/`, `src/android_face_server.rs`)**: `MainActivity` запускает `CameraController` (Camera2, `ImageReader` YUV_420_888, предпочтение 1280×720 → 960×540 → 640×480, диапазон AE 60 FPS если поддерживается) и `FaceTracker` (MediaPipe Face Landmarker LIVE_STREAM, одно лицо, facial transformation matrix, GPU с fallback CPU, один кадр в полёте + latest pending). `CoordinateCalibration` переводит 3D-центр глаз из канонической модели (середина углов глаз, см) в метры портала: камера `C + scale · signs · p_cam`, по умолчанию `signs=(-,+,−)`, `scale=0.01`; поддерживаются смещения и инверсия осей. `PoseTcpClient` шлёт только последний `WPF1`-пакет по `127.0.0.1:3445` (`adb reverse`), раз в 2 с ping/pong для RTT. Rust-модуль слушает только loopback, валидирует заголовок/длину/границы, отбрасывает дубли sequence, хранит один latest-слот и при разрыве очищает его; UI Wall Portal показывает статус/диагностику и выбирает источник `Метки (браузер)` / `Лицо (USB)` (поле `tracking_source` в layout, по умолчанию `markers`).
   * В `tracker.html`: три режима ввода позы — **Камера по меткам** (детектор 640 px: адаптивный порог + поиск 4 углов с субпиксельным уточнением + планарный PnP `solvePoseFromMarkers` с отсечкой по ошибке репроекции; дедупликация по id, нужно ≥3 меток, One Euro-фильтр с усиленным сглаживанием Z и гейтингом скачков; размеры портала приходят по WebSocket), **AR без меток (WebXR)** с компенсацией рычага кисти, и **Тачпад**.
 
 ---
