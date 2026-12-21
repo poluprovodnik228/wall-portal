@@ -39,7 +39,7 @@ wall-portal-rs/
         ├── manifest.json       # Индекс 63 hires-тайлов и 4 LOD1-тайлов мира Minecraft
         ├── settings.json       # Размеры тайлов, смещения и ambientLight
         ├── textures.json       # Base64-текстуры блоков (упаковываются в 32x32 Texture2DArray)
-        ├── tiles/              # 63 бинарных .prbm тайла высокой детализации
+        ├── tiles/              # 88 бинарных .prbm тайлов высокой детализации
         └── lowres/             # 4 PNG-тайла карты высот/цвета/света (LOD1)
 ```
 
@@ -95,7 +95,7 @@ wall-portal-rs/
   * `vs_mapper` / `fs_mapper` — проективная коррекция, сглаживание краёв (`feather`), виньетка, теплота стены, чёрные маски (`SurfaceType::Mask`), флип/поворот UV, калибровочная сетка с диагоналями и отрисовка 4 угловых fiducial-меток (`eval_fiducial_4x4`).
 
 * **[src/bluemap.rs](file:///Users/pidop/wall-portal-rs/src/bluemap.rs)**
-  * `load_bluemap_assets` — читает `manifest.json`, `settings.json`, декодирует PNG из `textures.json` в `32×32` `Texture2DArray`, парсит 63 `.prbm` файла (`parse_prbm_vertices`, по 1 вершинному буферу на тайл с готовым AABB) и запекает 4 `LOD1` PNG в `128×128` террейн-меши.
+  * `load_bluemap_assets` — читает `manifest.json`, `settings.json`, декодирует PNG из `textures.json` в `32×32` `Texture2DArray`, парсит 88 `.prbm` файлов (`parse_prbm_vertices`, по 1 вершинному буферу на тайл с готовым AABB) и запекает 4 `LOD1` PNG в `128×128` террейн-меши.
 
 * **[src/model.rs](file:///Users/pidop/wall-portal-rs/src/model.rs)**
   * `find_village_model` — поиск GLB: `WP_VILLAGE_MODEL`, `assets/models/{village,minecraft_village,minecraft_village__aldea_de_minecraft}.glb` и любой `*.glb` в `assets/models/`, затем `~/Downloads/minecraft_village__aldea_de_minecraft.glb` и `~/Downloads/*village*.glb`.
