@@ -261,10 +261,6 @@ struct WallPortalApp {
     control_occluded: bool,
     projector_occluded: bool,
     last_hdmi_check: Instant,
-    /// Next time a frame should be rendered (paced to the display refresh).
-    next_frame_at: Instant,
-    /// Cached display refresh rate for frame pacing (queried once, not per frame).
-    refresh_hz: f32,
     /// Tracker-driven geometry changes are saved at most ~4 times a second
     /// so a phone dragging/flooding cannot stall the UI with disk writes.
     layout_save_pending: bool,
@@ -621,8 +617,6 @@ impl WallPortalApp {
             control_occluded: false,
             projector_occluded: false,
             last_hdmi_check: Instant::now(),
-            next_frame_at: Instant::now(),
-            refresh_hz: 60.0,
             layout_save_pending: false,
             last_layout_save: Instant::now(),
             last_selected_idx: 0,
@@ -2534,14 +2528,6 @@ impl WallPortalApp {
                         Ok(surf) => {
                             self.projector_win = Some(surf);
                             self.projector_retry_at = None;
-                            // Pace to the projector only once it is actually open.
-                            if let Some(hz) = ext_mon
-                                .as_ref()
-                                .and_then(|m| m.refresh_rate_millihertz())
-                                .map(|mhz| (mhz as f32 / 1000.0).clamp(30.0, 240.0))
-                            {
-                                self.refresh_hz = hz;
-                            }
                             self.apply_render_scale();
                         }
                         Err(e) => {
@@ -2567,30 +2553,10 @@ impl WallPortalApp {
         }
     }
 
-    fn control_refresh_hz(&self, event_loop: &ActiveEventLoop) -> f32 {
-        self.control_win
-            .as_ref()
-            .and_then(|cw| cw.window.current_monitor())
-            .and_then(|m| m.refresh_rate_millihertz())
-            .or_else(|| {
-                event_loop
-                    .primary_monitor()
-                    .and_then(|m| m.refresh_rate_millihertz())
-            })
-            .or_else(|| {
-                event_loop
-                    .available_monitors()
-                    .find_map(|m| m.refresh_rate_millihertz())
-            })
-            .map(|mhz| (mhz as f32 / 1000.0).clamp(30.0, 240.0))
-            .unwrap_or(60.0)
-    }
-
     fn toggle_projector_window(&mut self, event_loop: &ActiveEventLoop) {
         if self.projector_win.is_some() {
             self.projector_win = None;
             self.user_closed_projector = true;
-            self.refresh_hz = self.control_refresh_hz(event_loop);
             self.apply_render_scale();
             return;
         }
@@ -2995,18 +2961,6 @@ impl ApplicationHandler for WallPortalApp {
             win.inner_size(),
             win.current_monitor().and_then(|m| m.name())
         ));
-        self.refresh_hz = win
-            .current_monitor()
-            .and_then(|m| m.refresh_rate_millihertz())
-            .or_else(|| {
-                event_loop
-                    .available_monitors()
-                    .find_map(|m| m.refresh_rate_millihertz())
-            })
-            .map(|mhz| (mhz as f32 / 1000.0).clamp(30.0, 240.0))
-            .unwrap_or(60.0);
-        log_diag(&format!("[pacing] refresh_hz={:.1}", self.refresh_hz));
-
         let bluemap = if self.bluemap_available {
             load_bluemap_assets(&self.assets_dir.join("bluemap")).ok()
         } else {
@@ -3075,7 +3029,6 @@ impl ApplicationHandler for WallPortalApp {
                 WindowEvent::CloseRequested => {
                     self.projector_win = None;
                     self.user_closed_projector = true;
-                    self.refresh_hz = self.control_refresh_hz(event_loop);
                     self.apply_render_scale();
                 }
                 WindowEvent::Resized(sz) => {
@@ -3137,12 +3090,6 @@ impl ApplicationHandler for WallPortalApp {
                     cw.resize(&r.device, sz.width, sz.height);
                 }
                 self.apply_render_scale();
-            }
-            WindowEvent::Moved(_) => {
-                // Dragging the control window to another refresh-rate monitor.
-                if self.projector_win.is_none() {
-                    self.refresh_hz = self.control_refresh_hz(event_loop);
-                }
             }
             WindowEvent::Occluded(v) => {
                 self.control_occluded = v;
@@ -3502,30 +3449,12 @@ impl ApplicationHandler for WallPortalApp {
                 self.open_projector_window(event_loop, true);
             }
         }
-        // Pace redraws to the display refresh instead of `ControlFlow::Poll`:
-        // the control window uses AutoNoVsync, so polling rendered unbounded
-        // (hundreds of fps) when no vsynced projector was open, burning CPU,
-        // heating the laptop and adding scheduling jitter to phone poses.
-        let now = Instant::now();
-        if now < self.next_frame_at {
-            event_loop.set_control_flow(ControlFlow::WaitUntil(self.next_frame_at));
-            return;
-        }
-        // Refresh rate is cached (queried at startup / projector open): on
-        // Wayland querying monitors every frame would be a roundtrip.
-        // Schedule from "now" (not from the previous deadline) so a slow
-        // frame does not cause a burst of catch-up frames.
-        // When nothing is visible, tick at 10 Hz instead of waking at refresh
-        // rate (still drains tracker events and flushes layout saves).
-        let nothing_visible = self.control_occluded
-            && (self.projector_win.is_none() || self.projector_occluded);
-        let frame_dt = if nothing_visible {
-            0.1
-        } else {
-            1.0 / self.refresh_hz.max(30.0)
-        };
-        self.next_frame_at = now + Duration::from_secs_f32(frame_dt);
-        event_loop.set_control_flow(ControlFlow::WaitUntil(self.next_frame_at));
+        // Do NOT gate redraws with an extra WaitUntil deadline here: Wayland
+        // already throttles request_redraw to compositor frame callbacks, and
+        // adding our own sleep after rendering dropped frames whenever a frame
+        // took close to the refresh interval. Poll + request_redraw matches the
+        // original fast loop; invisible windows still skip GPU work in
+        // render_frame.
         self.frame_scheduled = true;
         if let Some(ref cw) = self.control_win {
             cw.window.request_redraw();
@@ -3575,7 +3504,7 @@ fn main() {
         .unwrap_or_else(|| PathBuf::from("assets"));
 
     let event_loop = EventLoop::new().expect("create event loop");
-    event_loop.set_control_flow(ControlFlow::Wait);
+    event_loop.set_control_flow(ControlFlow::Poll);
     let mut app = WallPortalApp::new(assets_dir);
     if let Err(e) = event_loop.run_app(&mut app) {
         log_diag(&format!("[event_loop] run_app failed: {e}"));
