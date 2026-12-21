@@ -6,26 +6,38 @@
   <title>Wall Portal — Трекер</title>
   <link rel="stylesheet" href="/shared.css" />
   <style>
+    /* shared.css жёстко ставит html/body height:100% + overflow:hidden.
+       На телефоне html оставался фиксированным и обрезал выросший body,
+       поэтому страница не листалась. Возвращаем скролл корневому html. */
+    html {
+      height: auto;
+      min-height: 100%;
+      overflow-x: hidden;
+      overflow-y: auto;
+      -webkit-overflow-scrolling: touch;
+      touch-action: pan-y;
+    }
+
     html, body {
       background: var(--bg-page);
       font-size: 14px;
       line-height: 20px;
-      touch-action: manipulation;
     }
 
-    /* shared.css locks html/body to overflow:hidden; the tracker is taller than
-       one screen, so let it scroll instead of clipping the bottom controls. */
     body {
-      overflow-y: auto;
       height: auto;
-      min-height: 100%;
+      min-height: 100vh;
+      min-height: 100dvh;
+      overflow-x: hidden;
+      overflow-y: visible;
+      touch-action: pan-y;
     }
 
     .wrap {
       min-height: 100%;
       display: flex;
       flex-direction: column;
-      padding: 14px;
+      padding: 14px 14px calc(14px + env(safe-area-inset-bottom, 0px));
       gap: 10px;
       max-width: 460px;
       margin: 0 auto;
@@ -418,7 +430,7 @@
   </div>
 
   <!-- Hidden video capture element -->
-  <video id="cam-video" playsinline muted style="display:none;"></video>
+  <video id="cam-video" playsinline muted style="position:fixed;left:-4px;top:-4px;width:1px;height:1px;opacity:0;pointer-events:none;"></video>
 
   <!-- WebXR DOM Overlay -->
   <div id="ar-overlay">
@@ -573,17 +585,32 @@
     }
     connectWS();
 
+    let pendingPose = null;
+    let pendingPoseTimer = 0;
+
     function sendPose(x, y, z, source) {
-      const now = performance.now();
-      if (now - lastSentMs < 15) return;
       // NaN/Infinity serialize to null in JSON and the server silently drops
       // the message, so never send them.
       if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) return;
-      lastSentMs = now;
 
       const text = `X ${x.toFixed(2)}  Y ${y.toFixed(2)}  Z ${z.toFixed(2)}`;
       poseReadout.textContent = text;
       arCoords.textContent = text;
+
+      const now = performance.now();
+      if (now - lastSentMs < 15) {
+        pendingPose = { x, y, z, source };
+        if (!pendingPoseTimer) {
+          pendingPoseTimer = setTimeout(() => {
+            pendingPoseTimer = 0;
+            const p = pendingPose;
+            pendingPose = null;
+            if (p) sendPose(p.x, p.y, p.z, p.source);
+          }, Math.max(1, 15 - (now - lastSentMs)));
+        }
+        return;
+      }
+      lastSentMs = now;
 
       if (ws && ws.readyState === 1) {
         ws.send(JSON.stringify({ type: 'pose', x, y, z, source, ts: now }));
@@ -851,6 +878,8 @@
     let camStream = null;
     let camRaf = 0;
     let camUseVfc = false;
+    let camWatchdog = 0;
+    let camLastStepAt = 0;
     let camWakeLock = null;
     const CAM_DIAG = new URLSearchParams(location.search).has('diag');
     let camDiagCount = 0;
@@ -873,11 +902,17 @@
     let camSentClock = 0;
 
     function oneEuroAxis(st, x, dt, minCutoff, beta) {
+      if (st.prev === undefined) {
+        st.prev = x;
+        st.v = x;
+        st.d = 0;
+      }
       const alpha = (cutoff) => {
         const tau = 1 / (2 * Math.PI * cutoff);
         return 1 / (1 + tau / dt);
       };
-      const dx = (x - st.v) / dt;
+      const dx = (x - st.prev) / dt;
+      st.prev = x;
       const ad = alpha(1.0);
       st.d = ad * dx + (1 - ad) * st.d;
       const cutoff = minCutoff + beta * Math.abs(st.d);
@@ -910,6 +945,7 @@
     let queueBuf = null;
     const detHist = new Uint32Array(256);
     let detRetryAlt = 0;
+    let detUseAlt = false;
     // Per-column tables for the adaptive threshold loop, rebuilt only when the
     // frame width or window radius changes.
     let threshCache = null;
@@ -985,19 +1021,18 @@
         }
       }
 
-      // 3. Default threshold pass; retry with another window/threshold only when
-      // too few markers were found. Alternating the retry between a smaller and
-      // a larger window covers both cases across frames at bounded cost.
+      // 3. One threshold pass per frame. When tracking is poor, alternate the
+      // scan parameters across frames between a smaller and a larger window so
+      // we cover both cases without doubling per-frame detection cost.
       const byId = new Map();
-      for (const m of scanMarkers(w, h, 11, 10)) if (!byId.has(m.id)) byId.set(m.id, m);
-      // With 2-marker poses a retry is only useful when almost nothing was
-      // found; alternating windows on every other frame bounds the cost.
-      if (byId.size < 2 && (detRetryAlt++ & 1) === 0) {
-        const alt = (detRetryAlt & 2) === 0 ? [7, 6] : [17, 14];
-        for (const m of scanMarkers(w, h, alt[0], alt[1])) {
-          if (!byId.has(m.id)) byId.set(m.id, m);
-        }
+      const params = detUseAlt
+        ? ((detRetryAlt++ & 1) === 0 ? [7, 6] : [17, 14])
+        : [11, 10];
+      for (const m of scanMarkers(w, h, params[0], params[1])) {
+        if (!byId.has(m.id)) byId.set(m.id, m);
       }
+      if (byId.size >= 2) detUseAlt = false;
+      else detUseAlt = true;
       return [...byId.values()];
     }
 
@@ -1128,7 +1163,16 @@
             const ix = Math.round((Hq[0] * gx + Hq[1] * gy + Hq[2]) / denom);
             const iy = Math.round((Hq[3] * gx + Hq[4] * gy + Hq[5]) / denom);
             if (ix < 0 || ix >= w || iy < 0 || iy >= h) return -1;
-            return grayBuf[iy * w + ix];
+            let sum = 0, cnt = 0;
+            for (let dy = -1; dy <= 1; dy++) {
+              const yy = iy + dy < 0 ? 0 : iy + dy >= h ? h - 1 : iy + dy;
+              for (let dx = -1; dx <= 1; dx++) {
+                const xx = ix + dx < 0 ? 0 : ix + dx >= w ? w - 1 : ix + dx;
+                sum += grayBuf[yy * w + xx];
+                cnt++;
+              }
+            }
+            return sum / cnt;
           };
 
           // Measure border & inner threshold
@@ -1190,15 +1234,18 @@
             }
           }
 
-          let best = null, bestErr = 3;
+          let best = null, bestErr = 99, ambiguous = false;
           for (const entry of CODE_TABLE) {
             const err = popcount16(bits ^ entry.pat);
             if (err < bestErr) {
               bestErr = err;
               best = entry;
+              ambiguous = false;
+            } else if (err === bestErr && best && entry.id !== best.id) {
+              ambiguous = true;
             }
           }
-          if (!best) continue;
+          if (!best || ambiguous || bestErr >= 3) continue;
 
           // Rotate quad corners so corner 0 is marker's true Top-Left
           const ordered = [
@@ -1207,15 +1254,48 @@
             quad[(best.rot + 2) % 4],
             quad[(best.rot + 3) % 4],
           ];
-          // Subpixel-ish refinement: average border points within ~1.5px of each
-          // tip (integer extremes jitter by +-1px, which mostly shows up as Z noise).
-          const refined = ordered.map(([qx, qy]) => {
-            let sx = 0, sy = 0, n = 0;
+          // Subpixel corner refinement: fit a total-least-squares line to the
+          // outer edge points of each side (away from the rounded corners) and
+          // intersect adjacent fitted lines. Falls back to the original corner
+          // when a side fit fails or adjacent lines are near-parallel.
+          const lines = [];
+          for (let i = 0; i < 4; i++) {
+            const a = ordered[i];
+            const b = ordered[(i + 1) % 4];
+            const sdx = b[0] - a[0], sdy = b[1] - a[1];
+            const len2 = sdx * sdx + sdy * sdy;
+            if (len2 < 1e-6) { lines.push(null); continue; }
+            const len = Math.sqrt(len2);
+            const pts = [];
             for (const [bx, by] of borderPts) {
-              const dx = bx - qx, dy = by - qy;
-              if (dx * dx + dy * dy <= 2.5) { sx += bx; sy += by; n++; }
+              const px = bx - a[0], py = by - a[1];
+              const t = (px * sdx + py * sdy) / len2;
+              if (t < 0.15 || t > 0.85) continue;
+              const dist = Math.abs(px * sdy - py * sdx) / len;
+              if (dist > 1.6) continue;
+              pts.push([bx, by]);
             }
-            return n >= 2 ? [sx / n, sy / n] : [qx, qy];
+            if (pts.length < 4) { lines.push(null); continue; }
+            let mx = 0, my = 0;
+            for (const [bx, by] of pts) { mx += bx; my += by; }
+            mx /= pts.length; my /= pts.length;
+            let cxx = 0, cxy = 0, cyy = 0;
+            for (const [bx, by] of pts) {
+              const ux = bx - mx, uy = by - my;
+              cxx += ux * ux; cxy += ux * uy; cyy += uy * uy;
+            }
+            const theta = 0.5 * Math.atan2(2 * cxy, cxx - cyy);
+            lines.push({ px: mx, py: my, dx: Math.cos(theta), dy: Math.sin(theta) });
+          }
+          const refined = ordered.map((corner, i) => {
+            const l1 = lines[(i + 3) % 4];
+            const l2 = lines[i];
+            if (!l1 || !l2) return corner;
+            const det = l1.dx * l2.dy - l1.dy * l2.dx;
+            if (Math.abs(det) < 1e-3) return corner;
+            const rx = l2.px - l1.px, ry = l2.py - l1.py;
+            const t = (rx * l2.dy - ry * l2.dx) / det;
+            return [l1.px + t * l1.dx, l1.py + t * l1.dy];
           });
           detected.push({ id: best.id, corners: refined });
         }
@@ -1248,14 +1328,9 @@
       if (!H) return null;
 
       // K^-1 H columns = [h1, h2, h3]
-      let h1 = [H[0], H[3], H[6]];
-      let h2 = [H[1], H[4], H[7]];
-      let h3 = [H[2], H[5], 1.0];
-      if (h3[2] < 0) {
-        h1 = h1.map((v) => -v);
-        h2 = h2.map((v) => -v);
-        h3 = h3.map((v) => -v);
-      }
+      const h1 = [H[0], H[3], H[6]];
+      const h2 = [H[1], H[4], H[7]];
+      const h3 = [H[2], H[5], 1.0];
 
       const norm = (v) => Math.hypot(v[0], v[1], v[2]);
       const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
@@ -1297,7 +1372,7 @@
       // Real footage reprojects at 3-8 px (aspect mismatch, detector noise,
       // lens distortion). Only reject gross failures; the camera loop smooths
       // harder on high error instead of silently dropping the frame.
-      const maxErr = markers.length >= 3 ? 25.0 : 18.0;
+      const maxErr = markers.length >= 3 ? 16.0 : 14.0;
       if (!Number.isFinite(meanErr) || meanErr > maxErr) return null;
 
       // Camera (phone) 3D position in wall coordinates: C = -R^T * t.
@@ -1331,6 +1406,11 @@
 
     function stopCameraTracker() {
       resetCamFilter();
+      if (camWatchdog) {
+        clearInterval(camWatchdog);
+        camWatchdog = 0;
+      }
+      camLastStepAt = 0;
       if (camRaf) {
         if (camUseVfc) camVideo.cancelVideoFrameCallback?.(camRaf);
         else cancelAnimationFrame(camRaf);
@@ -1401,8 +1481,8 @@
         camStream = await navigator.mediaDevices.getUserMedia({
           video: {
             facingMode: { ideal: 'environment' },
-            width: { ideal: 1280 },
-            height: { ideal: 720 },
+            width: { ideal: 640 },
+            height: { ideal: 480 },
             frameRate: { ideal: 30 },
           },
           audio: false,
@@ -1425,6 +1505,8 @@
         const step = () => {
           if (!camStream) return;
           schedule();
+          const frameNow = performance.now();
+          camLastStepAt = frameNow;
           try {
             const vw = camVideo.videoWidth || 640;
             const vh = camVideo.videoHeight || 480;
@@ -1478,22 +1560,23 @@
                 : '';
             zLive.textContent = `Z: ${pose ? pose.z.toFixed(2) + ' м' : '—'} · меток ${uniqMarkers.length}/4` +
               (pose && pose.err !== undefined ? ` · ${pose.err.toFixed(1)} px` : reason ? ` · ${reason}` : '');
-            const nowMs = performance.now();
+            const nowMs = frameNow;
             if (pose) {
               // Absolute coordinates relative to the marker layout centre: no
               // origin offset here, the window perspective must stay anchored.
               const raw = { x: pose.x, y: pose.y, z: pose.z };
-              const dt = camLastMs ? Math.min(0.1, Math.max(1 / 240, (nowMs - camLastMs) / 1000)) : 1 / 60;
-              camLastMs = nowMs;
+              const dt = camLastMs ? Math.min(0.1, Math.max(1 / 240, (frameNow - camLastMs) / 1000)) : 1 / 30;
+              camLastMs = frameNow;
 
               if (!camFilt) {
                 camFilt = {
-                  x: { v: raw.x, d: 0 },
-                  y: { v: raw.y, d: 0 },
-                  z: { v: raw.z, d: 0 },
+                  x: { v: raw.x, d: 0, prev: raw.x },
+                  y: { v: raw.y, d: 0, prev: raw.y },
+                  z: { v: raw.z, d: 0, prev: raw.z },
                 };
                 camSmoothed = { ...raw };
                 camVel = { x: 0, y: 0, z: 0 };
+                camLastGoodMs = frameNow;
               } else {
                 // Compare with a velocity-predicted pose and a dt-scaled gate: the
                 // old fixed 0.35 m threshold held still during normal movement.
@@ -1502,7 +1585,7 @@
                   y: camSmoothed.y + camVel.y * dt,
                   z: camSmoothed.z + camVel.z * dt,
                 };
-                const gate = Math.max(0.22, 2.2 * dt);
+                const gate = Math.max(0.20, 2.5 * dt);
                 const jump = Math.hypot(raw.x - pred.x, raw.y - pred.y, raw.z - pred.z);
                 if (jump > gate) {
                   camJumpFrames++;
@@ -1512,19 +1595,28 @@
                     camPending = { ...raw };
                     camPendingCount = 1;
                   }
-                  // Accept after 3 agreeing frames, but never hold forever: a
-                  // real teleport must get through after ~6 frames.
-                  if (camPendingCount >= 3 || camJumpFrames > 6) {
+                  if (camPendingCount >= 2 || camJumpFrames > 4) {
                     camFilt = {
-                      x: { v: raw.x, d: 0 },
-                      y: { v: raw.y, d: 0 },
-                      z: { v: raw.z, d: 0 },
+                      x: { v: raw.x, d: 0, prev: raw.x },
+                      y: { v: raw.y, d: 0, prev: raw.y },
+                      z: { v: raw.z, d: 0, prev: raw.z },
                     };
                     camSmoothed = { ...raw };
                     camVel = { x: 0, y: 0, z: 0 };
                     camPending = null;
                     camPendingCount = 0;
                     camJumpFrames = 0;
+                    camLastGoodMs = frameNow;
+                  } else {
+                    // Never freeze output while a jump is pending: extrapolate
+                    // from the last accepted pose along the current velocity.
+                    const extDt = Math.min(0.1, (frameNow - camLastGoodMs) / 1000);
+                    camSmoothed = {
+                      x: camSmoothed.x + camVel.x * extDt,
+                      y: camSmoothed.y + camVel.y * extDt,
+                      z: camSmoothed.z + camVel.z * extDt,
+                    };
+                    camLastGoodMs = frameNow;
                   }
                 } else {
                   camPending = null;
@@ -1532,20 +1624,18 @@
                   camJumpFrames = 0;
                   const prev = { ...camSmoothed };
                   // One Euro: X/Y responsive, Z smoothed harder (marker noise hits Z most).
-                  // High reprojection error -> trust the pose less, smooth more.
-                  const trust = pose.err !== undefined && pose.err > 3.5 ? 0.6 : 1.0;
-                  camSmoothed.x = oneEuroAxis(camFilt.x, raw.x, dt, 1.5 * trust, 0.1);
-                  camSmoothed.y = oneEuroAxis(camFilt.y, raw.y, dt, 1.5 * trust, 0.1);
-                  camSmoothed.z = oneEuroAxis(camFilt.z, raw.z, dt, 1.0 * trust, 0.06);
-                  const vk = 1 - Math.exp(-12 * dt);
+                  camSmoothed.x = oneEuroAxis(camFilt.x, raw.x, dt, 2.5, 0.7);
+                  camSmoothed.y = oneEuroAxis(camFilt.y, raw.y, dt, 2.5, 0.7);
+                  camSmoothed.z = oneEuroAxis(camFilt.z, raw.z, dt, 1.8, 0.25);
+                  const vk = 1 - Math.exp(-14 * dt);
                   camVel = {
                     x: camVel.x + ((camSmoothed.x - prev.x) / dt - camVel.x) * vk,
                     y: camVel.y + ((camSmoothed.y - prev.y) / dt - camVel.y) * vk,
                     z: camVel.z + ((camSmoothed.z - prev.z) / dt - camVel.z) * vk,
                   };
+                  camLastGoodMs = frameNow;
                 }
               }
-              camLastGoodMs = nowMs;
               camSentCount++;
               sendPose(camSmoothed.x, camSmoothed.y, camSmoothed.z, 'markers');
               if (CAM_DIAG && ++camDiagCount % 30 === 0) {
@@ -1556,9 +1646,9 @@
                   ' filt=' + camSmoothed.x.toFixed(3) + ',' + camSmoothed.y.toFixed(3) + ',' + camSmoothed.z.toFixed(3)
                 );
               }
-            } else if (camFilt && nowMs - camLastGoodMs < 500) {
+            } else if (camFilt && frameNow - camLastGoodMs < 150) {
               // Short gaps: keep the last pose instead of freezing the
-              // projection; after 0.5 s stop sending stale data.
+              // projection; after 150 ms stop sending stale data.
               sendPose(camSmoothed.x, camSmoothed.y, camSmoothed.z, 'markers');
             }
 
@@ -1575,6 +1665,17 @@
             camStatus.textContent = 'Ошибка трекинга: ' + (err && err.message ? err.message : err);
           }
         };
+        // rVFC watchdog: if video frame callbacks stall for >800 ms (some
+        // phones throttle them), fall back to requestAnimationFrame.
+        if (camWatchdog) clearInterval(camWatchdog);
+        camLastStepAt = performance.now();
+        camWatchdog = setInterval(() => {
+          if (camStream && camUseVfc && performance.now() - camLastStepAt > 800) {
+            camUseVfc = false;
+            try { camVideo.cancelVideoFrameCallback?.(camRaf); } catch {}
+            schedule();
+          }
+        }, 500);
         schedule();
       } catch (err) {
         camStatus.textContent = 'Нет доступа к камере: ' + err.message;
