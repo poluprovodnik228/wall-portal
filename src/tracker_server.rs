@@ -907,14 +907,14 @@ async fn handle_ws(socket: WebSocket, state: Arc<ServerState>) {
                         let source = source
                             .map(|s| s.chars().take(MAX_SOURCE_CHARS).collect::<String>());
                         let event = TrackerEvent::Pose { x, y, z, source };
-                        // Let at most two messages queue so a pose flood cannot
-                        // crowd out control events and a stalled UI never
-                        // replays hundreds of stale poses when it resumes.
+                        // Keep control-event headroom and bound stale pose
+                        // replay after a stall, without dropping every second
+                        // pose when the renderer briefly dips below camera fps.
                         let queued = state
                             .tx
                             .max_capacity()
                             .saturating_sub(state.tx.capacity());
-                        if queued >= 2 {
+                        if queued >= 32 {
                             pose_dropped += 1;
                             if diag && pose_dropped == 1 {
                                 eprintln!("[tracker] event queue busy; dropping pose updates");

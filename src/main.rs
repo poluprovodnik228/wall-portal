@@ -663,7 +663,10 @@ impl WallPortalApp {
             },
             edit_warp_corners: false,
             panel_visible: true,
-            mouse_sim: true,
+            // Opt-in: cursor parallax moved the window/view whenever the
+            // laptop mouse crossed the preview in edit mode, which users read
+            // as the window moving on its own. Tick the checkbox to enable it.
+            mouse_sim: false,
             idle_sway: false,
             auto_day_cycle,
             day_cycle_phase,
@@ -1218,8 +1221,11 @@ impl WallPortalApp {
         // phone, so they get a faster follow filter, but still scaled by the
         // smoothness slider (the old hard 45/s floor made the slider dead).
         let base_rate = self.smoothing * 42.0;
+        // Marker poses are already One-Euro filtered on the phone: keep the
+        // app-side follow filter fast (tau ~10 ms at default smoothness, down
+        // to ~3.5 ms at max) so it does not add visible tracking latency.
         let rate = if self.pose_fast {
-            base_rate * 2.5 + 8.0
+            base_rate * 6.0 + 25.0
         } else {
             base_rate
         };
@@ -2709,11 +2715,29 @@ impl WallPortalApp {
     }
 
     fn render_frame(&mut self, event_loop: &ActiveEventLoop) {
-            self.drain_tracker_events();
-            self.tick_simulation();
-
             // Minimized/occluded windows may keep receiving RedrawRequested;
             // skip all GPU work when there is no drawable target at all.
+            let control_drawable0 = self.control_win.as_ref().is_some_and(|cw| {
+                let s = cw.window.inner_size();
+                s.width > 0 && s.height > 0 && !self.control_occluded
+            });
+            let projector_drawable0 = self.projector_win.as_ref().is_some_and(|pw| {
+                let s = pw.window.inner_size();
+                s.width > 0 && s.height > 0 && !self.projector_occluded
+            });
+            if !control_drawable0 && !projector_drawable0 {
+                self.drain_tracker_events();
+                self.tick_simulation();
+                return;
+            }
+
+            // Build the egui UI first, then drain the freshest phone pose and
+            // tick the camera right before rendering: the pose-to-photon age
+            // no longer includes UI layout time.
+            let egui_out = self.build_egui_ui(event_loop);
+            self.drain_tracker_events();
+            self.tick_simulation();
+            self.apply_render_scale();
             let control_drawable = self.control_win.as_ref().is_some_and(|cw| {
                 let s = cw.window.inner_size();
                 s.width > 0 && s.height > 0 && !self.control_occluded
@@ -2722,12 +2746,6 @@ impl WallPortalApp {
                 let s = pw.window.inner_size();
                 s.width > 0 && s.height > 0 && !self.projector_occluded
             });
-            if !control_drawable && !projector_drawable {
-                return;
-            }
-
-            let egui_out = self.build_egui_ui(event_loop);
-            self.apply_render_scale();
             let (input_vp, preview_vp) = if let Some(ref cw) = self.control_win {
                 let s = cw.window.inner_size();
                 let ppp = cw.window.scale_factor() as f32;
