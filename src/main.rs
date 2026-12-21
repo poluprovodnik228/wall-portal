@@ -1638,7 +1638,7 @@ impl WallPortalApp {
 
                 // 4. Right Inspector: 3D Scene & Phone Tracking
                 egui::SidePanel::right("scene_panel")
-                    .exact_width(264.0)
+                    .exact_width(300.0)
                     .frame(
                         egui::Frame::none()
                             .fill(Color32::from_rgb(15, 15, 16))
@@ -1648,13 +1648,15 @@ impl WallPortalApp {
                     .show(ctx, |ui| {
                         egui::ScrollArea::vertical().show(ui, |ui| {
                             ui.spacing_mut().item_spacing.y = 7.0;
+                            // Slider + label + value box must fit the panel width.
+                            ui.spacing_mut().slider_width = 92.0;
 
                             // Section 2: World
                             egui::CollapsingHeader::new("Источник: Мир 3D")
                                 .default_open(true)
                                 .show(ui, |ui| {
                                     let prev_world = self.render_state.world;
-                                    ui.horizontal(|ui| {
+                                    ui.horizontal_wrapped(|ui| {
                                         ui.selectable_value(&mut self.render_state.world, WorldKind::Voxel, "Руины");
                                         ui.selectable_value(&mut self.render_state.world, WorldKind::Neon, "Тоннель");
                                         if self.bluemap_available {
@@ -1686,7 +1688,7 @@ impl WallPortalApp {
                                         bm_changed |= ui
                                             .add(
                                                 egui::Slider::new(&mut self.render_state.bm_hires_radius, 16.0..=240.0)
-                                                    .text("Радиус детализации, блоки"),
+                                                    .text("Радиус, блоки"),
                                             )
                                             .changed();
                                         bm_changed |= ui.add(egui::Slider::new(&mut self.render_state.sun_strength, 0.0..=1.0).text("День/Ночь")).changed();
@@ -1879,7 +1881,7 @@ impl WallPortalApp {
                                                 &mut self.render_state.window_depth,
                                                 0.05..=0.40,
                                             )
-                                            .text("Глубина откоса, м"),
+                                            .text("Глубина, м"),
                                         )
                                         .changed()
                                     {
@@ -1888,7 +1890,7 @@ impl WallPortalApp {
                                     if ui
                                         .add(
                                             egui::Slider::new(&mut self.render_state.bm_fog, 0.2..=3.0)
-                                                .text("Дальность тумана"),
+                                                .text("Туман"),
                                         )
                                         .changed()
                                     {
