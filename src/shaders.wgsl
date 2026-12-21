@@ -100,7 +100,7 @@ fn vs_block(v: BlockIn) -> BlockOut {
 @fragment
 fn fs_block(in: BlockOut) -> @location(0) vec4<f32> {
     // Nothing may appear between the viewer and the window plane.
-    if (scene.window_meta.w > 0.5 && in.world_pos.z > 0.0) {
+    if (scene.window_meta.w > 0.5 && in.world_pos.z > -0.001) {
         discard;
     }
     let layer_i = i32(round(in.layer));
@@ -187,7 +187,7 @@ fn vs_lowres(v: LowresIn) -> LowresOut {
 
 @fragment
 fn fs_lowres(in: LowresOut) -> @location(0) vec4<f32> {
-    if (scene.window_meta.w > 0.5 && in.world_pos.z > 0.0) {
+    if (scene.window_meta.w > 0.5 && in.world_pos.z > -0.001) {
         discard;
     }
     let camera_xz = scene.bluemap_meta.xy;
@@ -261,7 +261,7 @@ fn vs_simple(v: SimpleIn) -> SimpleOut {
 
 @fragment
 fn fs_simple(in: SimpleOut) -> @location(0) vec4<f32> {
-    if (scene.window_meta.w > 0.5 && in.world_pos.z > 0.0) {
+    if (scene.window_meta.w > 0.5 && in.world_pos.z > -0.001) {
         discard;
     }
     let ndl = max(0.0, dot(in.norm, normalize(vec3<f32>(0.45, 0.8, 0.38))));
@@ -271,6 +271,9 @@ fn fs_simple(in: SimpleOut) -> @location(0) vec4<f32> {
 
 @fragment
 fn fs_unlit(in: SimpleOut) -> @location(0) vec4<f32> {
+    if (scene.window_meta.w > 0.5 && in.world_pos.z > -0.001) {
+        discard;
+    }
     return vec4<f32>(in.col, 1.0);
 }
 
@@ -402,6 +405,7 @@ struct ModelOut {
     @builtin(position) clip_pos: vec4<f32>,
     @location(0) uv: vec2<f32>,
     @location(1) shade: f32,
+    @location(2) world_z: f32,
 };
 
 @vertex
@@ -409,6 +413,10 @@ fn vs_model(v: ModelIn) -> ModelOut {
     var out: ModelOut;
     // One precomputed MVP multiply per vertex, no world_pos varying needed.
     out.clip_pos = scene.village_mvp * vec4<f32>(v.pos, 1.0);
+    // The w row of off_axis_view_proj is (0, 0, -1, eye.z): clip.w = eye.z - world.z,
+    // independent of fov_scale and the model transform, so recover world_z without
+    // a second MVP multiply per vertex.
+    out.world_z = scene.eye_pos.z - out.clip_pos.w;
     // Lighting is computed per-vertex in model space: the constant world-space
     // sun/up vectors are rotated back into model space on the CPU each frame.
     // This drops a normal mat4 multiply per vertex (Village is vertex-bound on
@@ -423,6 +431,9 @@ fn vs_model(v: ModelIn) -> ModelOut {
 
 @fragment
 fn fs_model(in: ModelOut) -> @location(0) vec4<f32> {
+    if (scene.window_meta.w > 0.5 && in.world_z > -0.001) {
+        discard;
+    }
     let tex = textureSample(model_tex, model_samp, in.uv);
     // The atlas uses alpha as a cutout (leaves, plants, windows): discard fully
     // transparent texels and render the rest opaque so no sorting is needed.

@@ -3,10 +3,10 @@ use glam::{Mat3, Mat4, Vec2, Vec3, Vec4};
 /// Computes an asymmetric right-handed off-axis perspective matrix (wgpu `[0, 1]` depth)
 /// whose frustum passes strictly through the physical window rectangle at `z = 0`.
 pub fn off_axis_view_proj(eye: Vec3, portal_w: f32, portal_h: f32, near: f32, far: f32) -> Mat4 {
-    let ez = eye.z.max(0.2);
+    let eye = Vec3::new(eye.x, eye.y, eye.z.max(0.2));
     let half_w = (portal_w * 0.5).max(0.1);
     let half_h = (portal_h * 0.5).max(0.1);
-    let scale = near / ez;
+    let scale = near / eye.z;
 
     let left = (-half_w - eye.x) * scale;
     let right = (half_w - eye.x) * scale;

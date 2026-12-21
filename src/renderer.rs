@@ -544,6 +544,12 @@ impl PortalRenderer {
             None => (1u32, 1u32, &[255u8, 255, 255, 255][..], &[0u8; 32 * 32 * 4][..], 0.14),
         };
 
+        // Mip chain: 32 -> 16 -> 8 -> 4 -> 2 -> 1 per layer (box filter).
+        let mut atlas_mips = 1u32;
+        while (layer_size >> atlas_mips) > 0 {
+            atlas_mips += 1;
+        }
+
         let atlas_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("BlockAtlasArray"),
             size: wgpu::Extent3d {
@@ -551,7 +557,7 @@ impl PortalRenderer {
                 height: layer_size,
                 depth_or_array_layers: layer_count.max(2),
             },
-            mip_level_count: 1,
+            mip_level_count: atlas_mips,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba8Unorm,
@@ -563,29 +569,56 @@ impl PortalRenderer {
         for layer in 0..layer_count {
             let start = layer as usize * bytes_per_layer;
             let end = start + bytes_per_layer;
-            queue.write_texture(
-                wgpu::ImageCopyTexture {
-                    texture: &atlas_tex,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d {
-                        x: 0,
-                        y: 0,
-                        z: layer,
+            let mut level = atlas_bytes[start..end].to_vec();
+            let mut dim = layer_size;
+            for mip in 0..atlas_mips {
+                queue.write_texture(
+                    wgpu::ImageCopyTexture {
+                        texture: &atlas_tex,
+                        mip_level: mip,
+                        origin: wgpu::Origin3d {
+                            x: 0,
+                            y: 0,
+                            z: layer,
+                        },
+                        aspect: wgpu::TextureAspect::All,
                     },
-                    aspect: wgpu::TextureAspect::All,
-                },
-                &atlas_bytes[start..end],
-                wgpu::ImageDataLayout {
-                    offset: 0,
-                    bytes_per_row: Some(layer_size * 4),
-                    rows_per_image: Some(layer_size),
-                },
-                wgpu::Extent3d {
-                    width: layer_size,
-                    height: layer_size,
-                    depth_or_array_layers: 1,
-                },
-            );
+                    &level,
+                    wgpu::ImageDataLayout {
+                        offset: 0,
+                        bytes_per_row: Some(dim * 4),
+                        rows_per_image: Some(dim),
+                    },
+                    wgpu::Extent3d {
+                        width: dim,
+                        height: dim,
+                        depth_or_array_layers: 1,
+                    },
+                );
+                if mip + 1 < atlas_mips {
+                    let next_dim = (dim / 2).max(1);
+                    let mut next = vec![0u8; (next_dim * next_dim * 4) as usize];
+                    for y in 0..next_dim {
+                        for x in 0..next_dim {
+                            for c in 0..4 {
+                                let mut sum = 0u32;
+                                for dy in 0..2 {
+                                    for dx in 0..2 {
+                                        let sx = (x * 2 + dx).min(dim - 1);
+                                        let sy = (y * 2 + dy).min(dim - 1);
+                                        let i = ((sy * dim + sx) * 4 + c) as usize;
+                                        sum += level[i] as u32;
+                                    }
+                                }
+                                next[((y * next_dim + x) * 4 + c) as usize] =
+                                    ((sum + 2) / 4) as u8;
+                            }
+                        }
+                    }
+                    level = next;
+                    dim = next_dim;
+                }
+            }
         }
 
         let atlas_view = atlas_tex.create_view(&wgpu::TextureViewDescriptor {
@@ -594,7 +627,8 @@ impl PortalRenderer {
         });
         let atlas_samp = device.create_sampler(&wgpu::SamplerDescriptor {
             mag_filter: wgpu::FilterMode::Nearest,
-            min_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
         let atlas_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -1333,7 +1367,7 @@ impl PortalRenderer {
             present_mode,
             alpha_mode,
             view_formats: vec![],
-            desired_maximum_frame_latency: 2,
+            desired_maximum_frame_latency: 1,
         };
         surface.configure(&self.device, &config);
 
@@ -1692,6 +1726,20 @@ impl PortalRenderer {
             rpass.set_bind_group(2, &self.lowres_bind_group, &[]);
             rpass.set_bind_group(3, &self.weather_bind_group, &[]);
 
+            // Confine the world pass to the window aperture: defence in depth on
+            // top of the shader z-clip, and avoids world fragment work outside it.
+            if state.window_effect {
+                let rt_w = self.rt_width;
+                let rt_h = self.rt_height;
+                let ax0 = ((0.5 - APERTURE_X_FRAC * 0.5) * rt_w as f32).floor().max(0.0) as u32;
+                let ay0 = ((0.5 - APERTURE_Y_FRAC * 0.5) * rt_h as f32).floor().max(0.0) as u32;
+                let ax1 = ((0.5 + APERTURE_X_FRAC * 0.5) * rt_w as f32).ceil().min(rt_w as f32) as u32;
+                let ay1 = ((0.5 + APERTURE_Y_FRAC * 0.5) * rt_h as f32).ceil().min(rt_h as f32) as u32;
+                let sw = ax1.saturating_sub(ax0).max(1);
+                let sh = ay1.saturating_sub(ay0).max(1);
+                rpass.set_scissor_rect(ax0, ay0, sw, sh);
+            }
+
             match state.world {
                 WorldKind::Voxel => {
                     rpass.set_pipeline(&self.simple_pipeline);
@@ -1764,6 +1812,9 @@ impl PortalRenderer {
                     }
                 }
             }
+
+            // Restore full-frame scissor for the wall/trim/sky/weather/glass passes.
+            rpass.set_scissor_rect(0, 0, self.rt_width, self.rt_height);
 
             // Window surround: wall with aperture + reveals, then protruding trim/sill.
             // Drawn with the identity-model frame bind group (all coordinates in meters).
@@ -1867,9 +1918,9 @@ impl PortalRenderer {
                 let tex_view = tex.create_view(&Default::default());
                 let sampler = self.device.create_sampler(&wgpu::SamplerDescriptor {
                     label: Some("VillageSampler"),
-                    address_mode_u: wgpu::AddressMode::Repeat,
-                    address_mode_v: wgpu::AddressMode::Repeat,
-                    address_mode_w: wgpu::AddressMode::Repeat,
+                    address_mode_u: wgpu::AddressMode::ClampToEdge,
+                    address_mode_v: wgpu::AddressMode::ClampToEdge,
+                    address_mode_w: wgpu::AddressMode::ClampToEdge,
                     mag_filter: wgpu::FilterMode::Nearest,
                     min_filter: wgpu::FilterMode::Linear,
                     mipmap_filter: wgpu::FilterMode::Linear,
