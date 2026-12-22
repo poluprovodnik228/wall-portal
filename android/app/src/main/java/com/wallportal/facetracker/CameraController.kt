@@ -315,7 +315,7 @@ class CameraController(
     ): HighSpeedChoice? {
         val highSizes = map.getHighSpeedVideoSizes()?.toList().orEmpty()
         if (highSizes.isEmpty()) return null
-        val preferred = listOf(Size(640, 480), Size(720, 480), Size(1280, 720), Size(1920, 1080))
+        val preferred = listOf(Size(1280, 720), Size(720, 480), Size(640, 480), Size(1920, 1080))
         for (p in preferred) {
             val actual = highSizes.firstOrNull { it.width == p.width && it.height == p.height } ?: continue
             val ranges = map.getHighSpeedVideoFpsRangesFor(actual)?.toList().orEmpty()
@@ -400,7 +400,9 @@ class CameraController(
                 "cam fps=${"%.1f".format(diagFrames * 1_000_000_000f / diagElapsed)} " +
                     "captureToArrival=${"%.1f".format(captureToArrivalMs)}ms " +
                     "exposure=${"%.1f".format(exposureMs())}ms iso=$iso " +
-                    "size=${bitmap.width}x${bitmap.height} highSpeed=${glReader != null}",
+                    "size=${bitmap.width}x${bitmap.height} highSpeed=${glReader != null} " +
+                    "gain=${"%.2f".format(glReader?.currentGain() ?: 1f)} " +
+                    "luma=${"%.0f".format(glReader?.lastLuma() ?: -1f)}",
             )
             diagFrames = 0
             diagWindowStartNs = arrivalNs

@@ -53,6 +53,8 @@ class MainActivity : Activity() {
     private val debugSequence = AtomicInteger(0)
     private val previewSequence = AtomicInteger(0)
     @Volatile private var lastDebugSentUs = 0L
+    private var lastFaceLogMs = 0L
+    private var lastFaceLogFound = false
     private var lastPreviewNs = 0L
     private var resumeTrackingOnStart = false
     private data class PreviewFrame(val bitmap: Bitmap, val captureTsUs: Long)
@@ -151,6 +153,17 @@ class MainActivity : Activity() {
             uiLastY = outPose.y
             uiLastZ = outPose.z
             uiLastSequence = seq
+            val nowMs = SystemClock.elapsedRealtime()
+            if (nowMs - lastFaceLogMs >= 1000L || geometryValid != lastFaceLogFound) {
+                lastFaceLogMs = nowMs
+                lastFaceLogFound = geometryValid
+                android.util.Log.i(
+                    "WallPortalFace",
+                    "face found=$geometryValid landmarks=${(observation.landmarks?.size ?: 0) / 2} " +
+                        "inference=${"%.1f".format(observation.inferenceMs)}ms " +
+                        "cameraFps=${"%.1f".format(observation.cameraFps)}",
+                )
+            }
         }
 
         override fun onError(message: String) {
@@ -211,7 +224,7 @@ class MainActivity : Activity() {
         if (rotationDegrees != 0) matrix.postRotate(rotationDegrees.toFloat())
         val rotatedW = if (rotationDegrees % 180 == 0) src.width else src.height
         val rotatedH = if (rotationDegrees % 180 == 0) src.height else src.width
-        val scale = 320f / maxOf(rotatedW, rotatedH).coerceAtLeast(1).toFloat()
+        val scale = 640f / maxOf(rotatedW, rotatedH).coerceAtLeast(1).toFloat()
         if (scale < 1f) matrix.postScale(scale, scale)
         return Bitmap.createBitmap(src, 0, 0, src.width, src.height, matrix, true)
     }

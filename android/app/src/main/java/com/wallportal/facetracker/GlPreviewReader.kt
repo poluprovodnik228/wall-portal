@@ -50,6 +50,8 @@ class GlPreviewReader(
     private var surfaceTexture: SurfaceTexture? = null
     private var surface: Surface? = null
     private var released = AtomicBoolean(false)
+    private var currentGain = 1.0f
+    @Volatile private var lastLuma = 0f
 
     private val matrix = FloatArray(16)
     private val bytes = ByteBuffer.allocateDirect(width * height * 4).order(ByteOrder.nativeOrder())
@@ -62,6 +64,10 @@ class GlPreviewReader(
 
     val cameraSurface: Surface
         get() = surface ?: throw IllegalStateException("GL reader is closed")
+
+    fun currentGain(): Float = currentGain
+
+    fun lastLuma(): Float = lastLuma
 
     init {
         try {
@@ -205,7 +211,7 @@ class GlPreviewReader(
             GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
             GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTexture)
             GLES20.glUniform1i(uTexture, 0)
-            GLES20.glUniform1f(uGain, 2.5f)
+            GLES20.glUniform1f(uGain, currentGain)
             GLES20.glUniformMatrix4fv(uMatrix, 1, false, matrix, 0)
             GLES20.glEnableVertexAttribArray(aPos)
             GLES20.glVertexAttribPointer(aPos, 2, GLES20.GL_FLOAT, false, 0, positions)
@@ -216,6 +222,13 @@ class GlPreviewReader(
             GLES20.glDisableVertexAttribArray(aTex)
             bytes.position(0)
             GLES20.glReadPixels(0, 0, width, height, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, bytes)
+            // Adaptive brightness: target mean luma ~95; dim room gets gain up
+            // to 3.5x, bright room gets gain below 1 instead of washed-out face.
+            bytes.position(0)
+            val luma = sampleLuma(bytes, width, height)
+            lastLuma = luma
+            val desired = (95f / luma.coerceAtLeast(8f)).coerceIn(0.3f, 3.5f)
+            currentGain = (currentGain * 0.8f + desired * 0.2f).coerceIn(0.3f, 3.5f)
             val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
             bytes.position(0)
             bitmap.copyPixelsFromBuffer(bytes)
@@ -225,6 +238,30 @@ class GlPreviewReader(
         } catch (e: Throwable) {
             Log.w(TAG, "GL frame failed: ${e.message}")
         }
+    }
+
+    private fun sampleLuma(buf: ByteBuffer, w: Int, h: Int): Float {
+        val step = 8
+        var sum = 0L
+        var count = 0
+        var y = 0
+        while (y < h) {
+            val row = y * w * 4
+            var x = 0
+            while (x < w) {
+                val i = row + x * 4
+                if (i + 2 < buf.limit()) {
+                    val r = buf.get(i).toInt() and 0xff
+                    val g = buf.get(i + 1).toInt() and 0xff
+                    val b = buf.get(i + 2).toInt() and 0xff
+                    sum += (r * 77 + g * 150 + b * 29) shr 8
+                    count += 1
+                }
+                x += step
+            }
+            y += step
+        }
+        return if (count > 0) sum.toFloat() / count else 0f
     }
 
     fun release() {
