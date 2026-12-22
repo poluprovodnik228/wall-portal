@@ -13,7 +13,6 @@ import com.google.mediapipe.tasks.core.Delegate
 import com.google.mediapipe.tasks.vision.core.RunningMode
 import com.google.mediapipe.tasks.vision.facedetector.FaceDetector
 import com.google.mediapipe.tasks.vision.facelandmarker.FaceLandmarker
-import com.google.mediapipe.tasks.vision.facelandmarker.FaceLandmarkerResult
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
@@ -35,8 +34,9 @@ data class FaceObservation(
 /**
  * Two-stage native tracker:
  *  1) BlazeFace full-range detector finds small/far faces on the full upright frame;
- *  2) Face Landmarker runs on a square crop around the detected face (much larger
- *     relative to the network input), so room-distance faces are trackable.
+ *  2) Face Landmarker tracks 478 landmarks on a 256 px square crop around the face.
+ * A found face is reported from landmarks alone; the transformation matrix is
+ * optional and is only needed for the 3D wall pose.
  * Frames are processed synchronously on one background thread; while busy, newer
  * camera frames replace a single pending slot (latest-only, no queue).
  */
@@ -70,6 +70,7 @@ class FaceTracker(
     private var lastInferenceFps = 0f
     private var lastStageLogMs = 0L
     private var lastStageFound = false
+    private var lastVideoTimestampMs = 0L
 
     fun droppedFrames(): Long = dropped.get()
 
@@ -126,6 +127,7 @@ class FaceTracker(
             )
             return
         }
+        lastVideoTimestampMs = 0L
         try {
             createModels(Delegate.GPU)
         } catch (gpuError: Throwable) {
@@ -155,8 +157,8 @@ class FaceTracker(
                 .setMinSuppressionThreshold(0.25f)
                 .build(),
         )
-        // MediaPipe's synchronous IMAGE-mode FaceLandmarker is unstable with
-        // the GPU delegate on a plain HandlerThread; run the 256px crop on CPU.
+        // Face Landmarker runs on a small 256 px crop; CPU VIDEO mode is
+        // synchronous, keeps temporal tracking and avoids GPU-thread issues.
         val lmBase = BaseOptions.builder()
             .setModelAssetPath(MODEL_ASSET)
             .setDelegate(Delegate.CPU)
@@ -165,7 +167,7 @@ class FaceTracker(
             context,
             FaceLandmarker.FaceLandmarkerOptions.builder()
                 .setBaseOptions(lmBase)
-                .setRunningMode(RunningMode.IMAGE)
+                .setRunningMode(RunningMode.VIDEO)
                 .setNumFaces(1)
                 .setMinFaceDetectionConfidence(0.35f)
                 .setMinFacePresenceConfidence(0.35f)
@@ -196,12 +198,12 @@ class FaceTracker(
         var stageBox: String = "none"
         var stageLm: String = "not-run"
         try {
+            val fullW = bitmap.width
+            val fullH = bitmap.height
             val fullImage = BitmapImageBuilder(bitmap).build()
-            val detections = try {
-                det.detect(fullImage).detections()
-            } finally {
-                fullImage.close()
-            }
+            // Do NOT close fullImage here: MPImage.close() recycles the wrapped
+            // bitmap, and we still need it to cut out the face crop below.
+            val detections = det.detect(fullImage).detections()
             val box = detections
                 .maxByOrNull { it.boundingBox().width() * it.boundingBox().height() }
                 ?.boundingBox()
@@ -211,45 +213,49 @@ class FaceTracker(
                 "dets=${detections.size}"
             }
             if (box != null) {
-                val fullW = bitmap.width
-                val fullH = bitmap.height
-                val side = (maxOf(box.width(), box.height()) * 1.9f).coerceAtLeast(32f)
-                val x0 = (box.centerX() - side / 2f).toInt().coerceIn(0, (fullW - 1).coerceAtLeast(0))
-                val y0 = (box.centerY() - side / 2f).toInt().coerceIn(0, (fullH - 1).coerceAtLeast(0))
-                val cw = side.toInt().coerceAtMost(fullW - x0).coerceAtLeast(1)
-                val ch = side.toInt().coerceAtMost(fullH - y0).coerceAtLeast(1)
-                if (cw >= 16 && ch >= 16) {
-                    val crop = Bitmap.createBitmap(bitmap, x0, y0, cw, ch)
-                    val scaled = try {
-                        Bitmap.createScaledBitmap(crop, 256, 256, true)
-                    } finally {
-                        crop.recycle()
-                    }
+                val minSide = minOf(fullW, fullH)
+                val side = (maxOf(box.width(), box.height()) * 1.9f)
+                    .coerceIn(32f, minSide.toFloat())
+                    .toInt()
+                    .coerceAtLeast(16)
+                if (side <= fullW && side <= fullH) {
+                    // Keep the crop a full square inside the frame so the face
+                    // stays centered even when it is near an image edge.
+                    val x0 = (box.centerX() - side / 2f).roundToInt().coerceIn(0, fullW - side)
+                    val y0 = (box.centerY() - side / 2f).roundToInt().coerceIn(0, fullH - side)
+                    val crop = Bitmap.createBitmap(bitmap, x0, y0, side, side)
+                    val scaled = Bitmap.createScaledBitmap(crop, LANDMARK_INPUT_SIZE, LANDMARK_INPUT_SIZE, true)
+                    crop.recycle()
+                    val frameTsMs = maxOf(frame.timestampUs / 1000L, lastVideoTimestampMs + 1L)
+                    lastVideoTimestampMs = frameTsMs
                     val mp: MPImage = BitmapImageBuilder(scaled).build()
-                    val result: FaceLandmarkerResult? = try {
-                        lm.detect(mp)
+                    val result = try {
+                        lm.detectForVideo(mp, frameTsMs)
                     } finally {
+                        // mp.close() recycles `scaled`.
                         mp.close()
-                        scaled.recycle()
                     }
-                    val face = result?.faceLandmarks()?.firstOrNull()
-                    val mats = result?.facialTransformationMatrixes()
-                    stageLm = "face=${face?.size ?: 0} mat=${mats?.isPresent == true} crop=${cw}x${ch}@$x0,$y0"
-                    if (face != null && mats != null && mats.isPresent && mats.get().isNotEmpty()) {
+                    val face = result.faceLandmarks().firstOrNull()
+                    val mats = result.facialTransformationMatrixes()
+                    val hasMatrix = mats.isPresent && mats.get().isNotEmpty()
+                    stageLm = "face=${face?.size ?: 0} mat=$hasMatrix crop=${side}@$x0,$y0"
+                    if (face != null && face.isNotEmpty()) {
                         found = true
-                        matrix = mats.get()[0].copyOf()
-                        val n = minOf(face.size, 478)
+                        if (hasMatrix) {
+                            matrix = mats.get()[0].copyOf()
+                        }
+                        val n = minOf(face.size, MAX_LANDMARKS)
                         val pts = ByteArray(n * 2)
                         for (i in 0 until n) {
-                            val lm = face[i]
-                            val fx = ((x0 + lm.x() * cw) / fullW).coerceIn(0f, 1f)
-                            val fy = ((y0 + lm.y() * ch) / fullH).coerceIn(0f, 1f)
+                            val p = face[i]
+                            val fx = ((x0 + p.x() * side) / fullW).coerceIn(0f, 1f)
+                            val fy = ((y0 + p.y() * side) / fullH).coerceIn(0f, 1f)
                             pts[i * 2] = (fx * 255f).roundToInt().toByte()
                             pts[i * 2 + 1] = (fy * 255f).roundToInt().toByte()
                         }
                         landmarks = pts
-                        // Face was magnified by making the crop fill the input image.
-                        poseScale = ((fullW.toFloat() / cw) + (fullH.toFloat() / ch)) * 0.5f
+                        // The crop was enlarged to fill the landmark input.
+                        poseScale = ((fullW.toFloat() / side) + (fullH.toFloat() / side)) * 0.5f
                     }
                 }
             }
@@ -264,8 +270,8 @@ class FaceTracker(
             lastStageFound = found
             Log.i(
                 TAG,
-                "stage box=$stageBox lm=[$stageLm] found=$found scale=${"%.2f".format(poseScale)} " +
-                    "err=${errorMsg ?: ""}",
+                "stage box=$stageBox lm=[$stageLm] found=$found matrix=${matrix != null} " +
+                    "scale=${"%.2f".format(poseScale)} err=${errorMsg ?: ""}",
             )
         }
 
@@ -314,6 +320,7 @@ class FaceTracker(
         } catch (e: Throwable) {
             Log.w(TAG, "close landmarker failed: ${e.message}")
         }
+        lastVideoTimestampMs = 0L
     }
 
     fun stop() {
@@ -337,5 +344,7 @@ class FaceTracker(
         private const val TAG = "WallPortalFace"
         const val MODEL_ASSET = "face_landmarker.task"
         const val DETECTOR_MODEL = "blaze_face_full_range.tflite"
+        private const val LANDMARK_INPUT_SIZE = 256
+        private const val MAX_LANDMARKS = 478
     }
 }

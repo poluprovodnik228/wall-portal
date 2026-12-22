@@ -89,8 +89,11 @@ class MainActivity : Activity() {
             if (!trackerRunning.get()) return
             val cfg = calibration
             val isCalibrated = calibrated
-            val found = observation.faceFound && observation.matrix != null
-            val pose = if (found) {
+            val hasLandmarks = observation.faceFound &&
+                observation.landmarks != null &&
+                observation.landmarks!!.isNotEmpty()
+            val hasMatrix = observation.matrix != null
+            val pose = if (hasLandmarks && hasMatrix) {
                 try {
                     val zoom = if (observation.poseScale.isFinite() && observation.poseScale > 0f) {
                         observation.poseScale
@@ -138,7 +141,8 @@ class MainActivity : Activity() {
             tcp.sendLatest(packet)
             if (nowUs - lastDebugSentUs >= 80_000L) {
                 lastDebugSentUs = nowUs
-                val debugFlags = if (found && observation.landmarks != null) 1 else 0
+                // The skeleton is drawn from landmarks alone; pose matrix is optional.
+                val debugFlags = if (hasLandmarks) 1 else 0
                 tcp.sendDebug(
                     PosePacket.encodeDebug(
                         debugSequence.incrementAndGet(),
@@ -149,7 +153,7 @@ class MainActivity : Activity() {
                 )
             }
 
-            uiFaceFound = geometryValid
+            uiFaceFound = hasLandmarks
             uiInferenceMs = observation.inferenceMs
             uiInferenceFps = observation.inferenceFps
             uiCaptureToSendMs = if (observation.captureTimestampUs in 1..nowUs) {
@@ -162,13 +166,15 @@ class MainActivity : Activity() {
             uiLastZ = outPose.z
             uiLastSequence = seq
             val nowMs = SystemClock.elapsedRealtime()
-            if (nowMs - lastFaceLogMs >= 1000L || geometryValid != lastFaceLogFound) {
+            if (nowMs - lastFaceLogMs >= 1000L || hasLandmarks != lastFaceLogFound) {
                 lastFaceLogMs = nowMs
-                lastFaceLogFound = geometryValid
+                lastFaceLogFound = hasLandmarks
                 android.util.Log.i(
                     "WallPortalFace",
-                    "face found=$geometryValid landmarks=${(observation.landmarks?.size ?: 0) / 2} " +
+                    "face found=$hasLandmarks landmarks=${(observation.landmarks?.size ?: 0) / 2} " +
+                        "matrix=$hasMatrix poseValid=$geometryValid " +
                         "inference=${"%.1f".format(observation.inferenceMs)}ms " +
+                        "inferenceFps=${"%.1f".format(observation.inferenceFps)} " +
                         "cameraFps=${"%.1f".format(observation.cameraFps)}",
                 )
             }
@@ -228,6 +234,11 @@ class MainActivity : Activity() {
     }
 
     private fun makePreviewBitmap(src: Bitmap, rotationDegrees: Int): Bitmap {
+        val maxSide = maxOf(src.width, src.height)
+        if (rotationDegrees % 360 == 0 && maxSide <= 640) {
+            // Always return a separate bitmap: the tracker owns and recycles `src`.
+            return src.copy(Bitmap.Config.ARGB_8888, false)
+        }
         val matrix = Matrix()
         if (rotationDegrees != 0) matrix.postRotate(rotationDegrees.toFloat())
         val rotatedW = if (rotationDegrees % 180 == 0) src.width else src.height
