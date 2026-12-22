@@ -208,7 +208,7 @@ class CameraController(
         // session whose surfaces must be preview/encoder surfaces. YUV
         // ImageReader is rejected; SurfaceTexture + GLES readback is the
         // public path. Fall back to fixed 30 FPS YUV if anything fails.
-        if (allowHighSpeed) {
+        if (allowHighSpeed && desiredLens == Lens.MAIN) {
             val choice = chooseHighSpeedChoice(map)
             if (choice != null) {
                 try {

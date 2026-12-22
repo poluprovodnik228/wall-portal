@@ -7,6 +7,7 @@ import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.graphics.Matrix
 import android.graphics.Typeface
 import android.os.Bundle
 import android.os.Handler
@@ -21,6 +22,7 @@ import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
+import java.io.ByteArrayOutputStream
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -49,8 +51,14 @@ class MainActivity : Activity() {
     private val trackerRunning = AtomicBoolean(false)
     private val sequence = AtomicInteger(0)
     private val debugSequence = AtomicInteger(0)
+    private val previewSequence = AtomicInteger(0)
     @Volatile private var lastDebugSentUs = 0L
+    private var lastPreviewNs = 0L
     private var resumeTrackingOnStart = false
+    private data class PreviewFrame(val bitmap: Bitmap, val captureTsUs: Long)
+    private val previewLatest = LatestValue<PreviewFrame>()
+    private val previewRunning = AtomicBoolean(false)
+    private var previewThread: Thread? = null
 
     @Volatile private var calibration = CalibrationConfig()
     @Volatile private var calibrated = false
@@ -158,6 +166,19 @@ class MainActivity : Activity() {
             cameraFps: Float,
             rotationDegrees: Int,
         ) {
+            // Low-rate JPEG monitor for the laptop (10 FPS, 320 px max side).
+            if (trackerRunning.get()) {
+                val nowNs = SystemClock.elapsedRealtimeNanos()
+                if (nowNs - lastPreviewNs >= 100_000_000L) {
+                    lastPreviewNs = nowNs
+                    try {
+                        val preview = makePreviewBitmap(bitmap, rotationDegrees)
+                        val old = previewLatest.swap(PreviewFrame(preview, timestampUs))
+                        if (old != null && !old.bitmap.isRecycled) old.bitmap.recycle()
+                    } catch (_: Throwable) {
+                    }
+                }
+            }
             val ft = faceTracker
             val accepted = trackerRunning.get() &&
                 ft != null &&
@@ -181,7 +202,61 @@ class MainActivity : Activity() {
         loadCalibration()
         buildUi()
         camera = CameraController(this, cameraListener)
+        startPreviewThread()
         uiHandler.post(uiTick)
+    }
+
+    private fun makePreviewBitmap(src: Bitmap, rotationDegrees: Int): Bitmap {
+        val matrix = Matrix()
+        if (rotationDegrees != 0) matrix.postRotate(rotationDegrees.toFloat())
+        val rotatedW = if (rotationDegrees % 180 == 0) src.width else src.height
+        val rotatedH = if (rotationDegrees % 180 == 0) src.height else src.width
+        val scale = 320f / maxOf(rotatedW, rotatedH).coerceAtLeast(1).toFloat()
+        if (scale < 1f) matrix.postScale(scale, scale)
+        return Bitmap.createBitmap(src, 0, 0, src.width, src.height, matrix, true)
+    }
+
+    private fun startPreviewThread() {
+        if (!previewRunning.compareAndSet(false, true)) return
+        previewThread = Thread({
+            while (previewRunning.get()) {
+                val frame = try {
+                    previewLatest.take(100)
+                } catch (_: InterruptedException) {
+                    null
+                } ?: continue
+                try {
+                    val out = ByteArrayOutputStream()
+                    val w = frame.bitmap.width
+                    val h = frame.bitmap.height
+                    val ok = frame.bitmap.compress(Bitmap.CompressFormat.JPEG, 55, out)
+                    if (!frame.bitmap.isRecycled) frame.bitmap.recycle()
+                    if (ok) {
+                        val jpeg = out.toByteArray()
+                        tcp.sendPreview(
+                            PosePacket.encodePreview(
+                                previewSequence.incrementAndGet(),
+                                frame.captureTsUs,
+                                w,
+                                h,
+                                jpeg,
+                            ),
+                        )
+                    }
+                } catch (_: Throwable) {
+                    if (!frame.bitmap.isRecycled) frame.bitmap.recycle()
+                }
+            }
+        }, "preview-jpeg").also {
+            it.isDaemon = true
+            it.start()
+        }
+    }
+
+    private fun stopPreviewThread() {
+        previewRunning.set(false)
+        previewThread?.interrupt()
+        previewThread = null
     }
 
     private fun buildUi() {
@@ -513,6 +588,8 @@ class MainActivity : Activity() {
         uiHandler.removeCallbacks(uiTick)
         resumeTrackingOnStart = false
         trackerRunning.set(false)
+        stopPreviewThread()
+        previewLatest.take(0)?.let { if (!it.bitmap.isRecycled) it.bitmap.recycle() }
         camera?.release()
         faceTracker?.release()
         tcp.stop()

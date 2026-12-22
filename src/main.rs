@@ -335,6 +335,9 @@ struct WallPortalApp {
     face_applied_session: u64,
     face_applied_sequence: Option<u32>,
     face_last_apply_ms: f32,
+    face_preview_seq: u32,
+    face_preview_dims: Option<(usize, usize)>,
+    face_preview_tex: Option<egui::TextureHandle>,
     marker_debug: Vec<MarkerDebug>,
     marker_debug_at: Option<Instant>,
 
@@ -728,6 +731,9 @@ impl WallPortalApp {
             face_applied_session: 0,
             face_applied_sequence: None,
             face_last_apply_ms: 0.0,
+            face_preview_seq: 0,
+            face_preview_dims: None,
+            face_preview_tex: None,
             marker_debug: Vec::new(),
             marker_debug_at: None,
             held_keys: HashSet::new(),
@@ -839,6 +845,31 @@ impl WallPortalApp {
         self.face_snap = self.android_face.snapshot();
         if self.tracking_source != TrackingSource::AndroidFace {
             return;
+        }
+        if let Some(preview) = self.face_snap.preview.as_ref() {
+            if preview.packet.sequence != self.face_preview_seq {
+                self.face_preview_seq = preview.packet.sequence;
+                if let Ok(img) = image::load_from_memory_with_format(
+                    &preview.packet.jpeg,
+                    image::ImageFormat::Jpeg,
+                ) {
+                    let rgba = img.to_rgba8();
+                    let dims = [rgba.width() as usize, rgba.height() as usize];
+                    let color = egui::ColorImage::from_rgba_unmultiplied(dims, &rgba);
+                    if let Some(tex) = self.face_preview_tex.as_mut() {
+                        tex.set(color, egui::TextureOptions::LINEAR);
+                    } else {
+                        self.face_preview_tex = Some(self.egui_ctx.load_texture(
+                            "face-preview",
+                            color,
+                            egui::TextureOptions::LINEAR,
+                        ));
+                    }
+                    self.face_preview_dims = Some((dims[0], dims[1]));
+                } else if std::env::var_os("WP_DIAG").is_some() {
+                    eprintln!("[preview] JPEG decode failed");
+                }
+            }
         }
         if self.face_applied_session != self.face_snap.session {
             self.face_applied_session = self.face_snap.session;
@@ -2584,7 +2615,16 @@ impl WallPortalApp {
 
                                     ui.add_space(4.0);
                                     if self.tracking_source == TrackingSource::AndroidFace {
-                                        draw_face_skeleton(ui, self.face_snap.debug.as_ref());
+                                        let preview_fresh = self.face_snap.preview.as_ref().is_some_and(|p| {
+                                            p.received_at.elapsed() < Duration::from_millis(800)
+                                        });
+                                        draw_face_monitor(
+                                            ui,
+                                            self.face_preview_tex.as_ref(),
+                                            self.face_preview_dims,
+                                            self.face_snap.debug.as_ref(),
+                                            preview_fresh,
+                                        );
                                     } else {
                                         draw_marker_squares(ui, &self.marker_debug, self.marker_debug_at);
                                     }
@@ -3093,69 +3133,108 @@ const FACE_CONNECTIONS: &[&[usize]] = &[
     &[61, 185, 40, 39, 37, 0, 267, 269, 270, 409, 291, 375, 321, 405, 314, 17, 84, 181, 91, 146, 61],
 ];
 
-fn debug_canvas(ui: &mut egui::Ui) -> (Rect, egui::Painter) {
-    let width = ui.available_width().max(120.0);
-    let height = (width * 0.75).clamp(110.0, 220.0);
-    let (rect, _) = ui.allocate_exact_size(EguiVec2::new(width, height), egui::Sense::hover());
-    let painter = ui.painter_at(rect);
-    painter.rect_filled(rect, 4.0, Color32::from_rgb(16, 17, 19));
-    (rect.shrink(6.0), painter)
+fn debug_canvas_aspect(ui: &mut egui::Ui, aspect: Option<f32>) -> (Rect, egui::Painter) {
+    let avail = ui.available_width().max(120.0);
+    let aspect = aspect.unwrap_or(0.75).clamp(0.4, 2.5);
+    let mut width = avail;
+    let mut height = width / aspect;
+    if height > 260.0 {
+        height = 260.0;
+        width = height * aspect;
+    }
+    let (slot, _) = ui.allocate_exact_size(EguiVec2::new(avail, height), egui::Sense::hover());
+    let rect = Rect::from_center_size(slot.center(), EguiVec2::new(width, height));
+    let painter = ui.painter_at(slot);
+    painter.rect_filled(slot, 4.0, Color32::from_rgb(16, 17, 19));
+    (rect, painter)
 }
 
-fn draw_face_skeleton(ui: &mut egui::Ui, dbg: Option<&FaceDebugSnapshot>) {
-    let (rect, painter) = debug_canvas(ui);
-    let Some(dbg) = dbg else {
-        painter.text(rect.left_top(), egui::Align2::LEFT_TOP, "Схема лица: нет данных", FontId::monospace(10.0), Color32::from_rgb(120, 130, 120));
-        return;
-    };
-    let count = dbg.packet.count as usize;
-    let points = &dbg.packet.points;
-    if dbg.received_at.elapsed() > Duration::from_millis(800) || count == 0 || points.len() < count * 2 {
-        painter.text(rect.left_top(), egui::Align2::LEFT_TOP, "Схема лица: нет свежих данных", FontId::monospace(10.0), Color32::from_rgb(229, 160, 64));
-        return;
+fn draw_face_monitor(
+    ui: &mut egui::Ui,
+    texture: Option<&egui::TextureHandle>,
+    dims: Option<(usize, usize)>,
+    debug: Option<&FaceDebugSnapshot>,
+    preview_fresh: bool,
+) {
+    let aspect = dims.map(|(w, h)| w as f32 / h.max(1) as f32);
+    let (rect, painter) = debug_canvas_aspect(ui, aspect);
+    let has_image = preview_fresh && texture.is_some();
+    if let (true, Some(tex)) = (has_image, texture) {
+        painter.image(
+            tex.id(),
+            rect,
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    } else {
+        painter.text(
+            rect.left_top() + EguiVec2::new(4.0, 4.0),
+            egui::Align2::LEFT_TOP,
+            "Камера телефона: нет данных",
+            FontId::monospace(10.0),
+            Color32::from_rgb(150, 160, 150),
+        );
     }
-    let point = |i: usize| -> Option<Pos2> {
-        if i >= count {
-            return None;
-        }
-        let x = points[i * 2] as f32 / 255.0;
-        let y = points[i * 2 + 1] as f32 / 255.0;
-        Some(Pos2::new(rect.min.x + x * rect.width(), rect.min.y + y * rect.height()))
-    };
-    let stroke = Stroke::new(1.0_f32, Color32::from_rgb(108, 196, 225));
-    for chain in FACE_CONNECTIONS {
-        for pair in chain.windows(2) {
-            if let (Some(a), Some(b)) = (point(pair[0]), point(pair[1])) {
-                painter.line_segment([a, b], stroke);
+
+    let fresh_debug = debug.filter(|d| {
+        d.received_at.elapsed() <= Duration::from_millis(800)
+            && d.packet.count > 0
+            && d.packet.points.len() >= d.packet.count as usize * 2
+    });
+    if let Some(dbg) = fresh_debug {
+        let count = dbg.packet.count as usize;
+        let points = &dbg.packet.points;
+        let point = |i: usize| -> Option<Pos2> {
+            if i >= count {
+                return None;
+            }
+            let x = points[i * 2] as f32 / 255.0;
+            let y = points[i * 2 + 1] as f32 / 255.0;
+            Some(Pos2::new(rect.min.x + x * rect.width(), rect.min.y + y * rect.height()))
+        };
+        let stroke = Stroke::new(1.2_f32, Color32::from_rgb(108, 210, 235));
+        for chain in FACE_CONNECTIONS {
+            for pair in chain.windows(2) {
+                if let (Some(a), Some(b)) = (point(pair[0]), point(pair[1])) {
+                    painter.line_segment([a, b], stroke);
+                }
             }
         }
-    }
-    let mut eye_x = 0.0f32;
-    let mut eye_y = 0.0f32;
-    let mut eye_n = 0u32;
-    for idx in [33, 133, 362, 263] {
-        if let Some(p) = point(idx) {
-            eye_x += p.x;
-            eye_y += p.y;
-            eye_n += 1;
+        let mut eye_x = 0.0f32;
+        let mut eye_y = 0.0f32;
+        let mut eye_n = 0u32;
+        for idx in [33, 133, 362, 263] {
+            if let Some(p) = point(idx) {
+                eye_x += p.x;
+                eye_y += p.y;
+                eye_n += 1;
+            }
         }
+        if eye_n > 0 {
+            let eye = Pos2::new(eye_x / eye_n as f32, eye_y / eye_n as f32);
+            painter.circle_filled(eye, 4.0, Color32::from_rgb(229, 160, 64));
+            painter.circle_stroke(eye, 7.0, Stroke::new(1.0, Color32::from_rgba_unmultiplied(229, 160, 64, 160)));
+        }
+        painter.text(
+            rect.left_top() + EguiVec2::new(4.0, 4.0),
+            egui::Align2::LEFT_TOP,
+            format!("Лицо · {} точек", count),
+            FontId::monospace(9.5),
+            Color32::from_rgb(220, 230, 220),
+        );
+    } else if !has_image {
+        painter.text(
+            rect.left_top() + EguiVec2::new(4.0, 20.0),
+            egui::Align2::LEFT_TOP,
+            "Схема лица: нет свежих данных",
+            FontId::monospace(9.5),
+            Color32::from_rgb(229, 160, 64),
+        );
     }
-    if eye_n > 0 {
-        let eye = Pos2::new(eye_x / eye_n as f32, eye_y / eye_n as f32);
-        painter.circle_filled(eye, 4.0, Color32::from_rgb(229, 160, 64));
-        painter.circle_stroke(eye, 7.0, Stroke::new(1.0, Color32::from_rgba_unmultiplied(229, 160, 64, 140)));
-    }
-    painter.text(
-        rect.left_top() + EguiVec2::new(2.0, 2.0),
-        egui::Align2::LEFT_TOP,
-        format!("Лицо · {} точек · возраст {} мс", count, dbg.received_at.elapsed().as_millis()),
-        FontId::monospace(9.5),
-        Color32::from_rgb(150, 165, 150),
-    );
 }
 
 fn draw_marker_squares(ui: &mut egui::Ui, markers: &[MarkerDebug], at: Option<Instant>) {
-    let (rect, painter) = debug_canvas(ui);
+    let (rect, painter) = debug_canvas_aspect(ui, Some(4.0 / 3.0));
     let fresh = at.is_some_and(|t| t.elapsed() < Duration::from_millis(800));
     if !fresh {
         painter.text(rect.left_top(), egui::Align2::LEFT_TOP, "Схема меток: нет данных", FontId::monospace(10.0), Color32::from_rgb(120, 130, 120));

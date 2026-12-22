@@ -29,6 +29,15 @@ class LatestValue<T> {
         }
     }
 
+    /** Stores [next] and returns the previous unconsumed value, if any. */
+    fun swap(next: T): T? = synchronized(lock) {
+        val old = if (occupied) value else null
+        value = next
+        occupied = true
+        lock.notifyAll()
+        old
+    }
+
     fun clear() = synchronized(lock) {
         value = null
         occupied = false
