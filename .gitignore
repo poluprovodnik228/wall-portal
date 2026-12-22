@@ -12,4 +12,5 @@ runtime.log
 /android/local.properties
 /android/app/src/main/assets/face_landmarker.task
 /android/app/src/main/assets/blaze_face_full_range.tflite
+/android/app/src/main/assets/pose_landmarker_lite.task
 *.apk

@@ -32,3 +32,9 @@ download_pinned \
   "https://storage.googleapis.com/mediapipe-models/face_detector/blaze_face_full_range/float16/1/blaze_face_full_range.tflite" \
   "3698b18f063835bc609069ef052228fbe86d9c9a6dc8dcb7c7c2d69aed2b181b" \
   "BlazeFace full-range detector"
+
+download_pinned \
+  "$ASSETS/pose_landmarker_lite.task" \
+  "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task" \
+  "59929e1d1ee95287735ddd833b19cf4ac46d29bc7afddbbf6753c459690d574a" \
+  "Pose Landmarker Lite model"
