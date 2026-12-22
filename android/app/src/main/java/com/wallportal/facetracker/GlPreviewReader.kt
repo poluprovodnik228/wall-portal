@@ -20,14 +20,18 @@ import java.util.concurrent.atomic.AtomicBoolean
 /**
  * High-speed camera preview path for OnePlus: Camera2 constrained high-speed
  * sessions reject YUV ImageReader surfaces, but accept a SurfaceTexture.
- * Frames are sampled through an OES texture, rendered to an FBO, read back
- * into a software Bitmap and handed to MediaPipe.
+ *
+ * Pass 1 samples the OES camera texture into a raw FBO; pass 2 rotates/scales
+ * it into an upright portrait FBO (matching the physical sensor orientation),
+ * then glReadPixels delivers a top-down Bitmap. MediaPipe, the skeleton and
+ * the laptop preview all consume the same upright image (rotation 0).
  *
  * All GL calls happen on [handler]'s thread (the CameraController handler).
  */
 class GlPreviewReader(
     private val width: Int,
     private val height: Int,
+    rotationDegrees: Int,
     handler: Handler,
     private val listener: Listener,
 ) {
@@ -35,18 +39,28 @@ class GlPreviewReader(
         fun onGlFrame(timestampNs: Long, bitmap: Bitmap)
     }
 
+    private val rotation = ((rotationDegrees % 360) + 360) % 360
+    private val outWidth = if (rotation == 90 || rotation == 270) height else width
+    private val outHeight = if (rotation == 90 || rotation == 270) width else height
+
     private var eglDisplay: EGLDisplay = EGL14.EGL_NO_DISPLAY
     private var eglContext: EGLContext = EGL14.EGL_NO_CONTEXT
     private var eglSurface: EGLSurface = EGL14.EGL_NO_SURFACE
     private var oesTexture = 0
-    private var fboTexture = 0
-    private var fbo = 0
-    private var program = 0
+    private var rawFbo = 0
+    private var rawTexture = 0
+    private var outFbo = 0
+    private var outTexture = 0
+    private var rawProgram = 0
+    private var rotProgram = 0
     private var aPos = -1
     private var aTex = -1
+    private var aOutUv = -1
     private var uMatrix = -1
     private var uTexture = -1
     private var uGain = -1
+    private var uRotTexture = -1
+    private var uRotation = -1
     private var surfaceTexture: SurfaceTexture? = null
     private var surface: Surface? = null
     private var released = AtomicBoolean(false)
@@ -54,11 +68,14 @@ class GlPreviewReader(
     @Volatile private var lastLuma = 0f
 
     private val matrix = FloatArray(16)
-    private val bytes = ByteBuffer.allocateDirect(width * height * 4).order(ByteOrder.nativeOrder())
+    private val bytes = ByteBuffer.allocateDirect(outWidth * outHeight * 4).order(ByteOrder.nativeOrder())
     private val positions: FloatBuffer = ByteBuffer.allocateDirect(8 * 4)
         .order(ByteOrder.nativeOrder()).asFloatBuffer()
         .apply { put(floatArrayOf(-1f, -1f, 1f, -1f, -1f, 1f, 1f, 1f)); position(0) }
     private val texCoords: FloatBuffer = ByteBuffer.allocateDirect(8 * 4)
+        .order(ByteOrder.nativeOrder()).asFloatBuffer()
+        .apply { put(floatArrayOf(0f, 0f, 1f, 0f, 0f, 1f, 1f, 1f)); position(0) }
+    private val outCoords: FloatBuffer = ByteBuffer.allocateDirect(8 * 4)
         .order(ByteOrder.nativeOrder()).asFloatBuffer()
         .apply { put(floatArrayOf(0f, 0f, 1f, 0f, 0f, 1f, 1f, 1f)); position(0) }
 
@@ -111,14 +128,22 @@ class GlPreviewReader(
             throw IllegalStateException("eglMakeCurrent failed")
         }
 
-        program = buildProgram()
-        aPos = GLES20.glGetAttribLocation(program, "aPos")
-        aTex = GLES20.glGetAttribLocation(program, "aTex")
-        uMatrix = GLES20.glGetUniformLocation(program, "uMatrix")
-        uTexture = GLES20.glGetUniformLocation(program, "sTexture")
-        uGain = GLES20.glGetUniformLocation(program, "uGain")
+        rawProgram = buildProgram(RAW_VERTEX_SHADER, RAW_FRAGMENT_SHADER)
+        aPos = GLES20.glGetAttribLocation(rawProgram, "aPos")
+        aTex = GLES20.glGetAttribLocation(rawProgram, "aTex")
+        uMatrix = GLES20.glGetUniformLocation(rawProgram, "uMatrix")
+        uTexture = GLES20.glGetUniformLocation(rawProgram, "sTexture")
+        uGain = GLES20.glGetUniformLocation(rawProgram, "uGain")
         if (aPos < 0 || aTex < 0 || uMatrix < 0 || uTexture < 0 || uGain < 0) {
-            throw IllegalStateException("shader locations missing")
+            throw IllegalStateException("raw shader locations missing")
+        }
+
+        rotProgram = buildProgram(ROT_VERTEX_SHADER, ROT_FRAGMENT_SHADER)
+        aOutUv = GLES20.glGetAttribLocation(rotProgram, "aUv")
+        uRotTexture = GLES20.glGetUniformLocation(rotProgram, "sTexture")
+        uRotation = GLES20.glGetUniformLocation(rotProgram, "uRotation")
+        if (aOutUv < 0 || uRotTexture < 0 || uRotation < 0) {
+            throw IllegalStateException("rotation shader locations missing")
         }
 
         val textures = IntArray(1)
@@ -130,31 +155,10 @@ class GlPreviewReader(
         GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
         GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
 
-        val fboTextures = IntArray(1)
-        GLES20.glGenTextures(1, fboTextures, 0)
-        fboTexture = fboTextures[0]
-        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, fboTexture)
-        GLES20.glTexImage2D(
-            GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, width, height, 0,
-            GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, null,
-        )
-        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
-        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
-        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
-        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
-
-        val fbos = IntArray(1)
-        GLES20.glGenFramebuffers(1, fbos, 0)
-        fbo = fbos[0]
-        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fbo)
-        GLES20.glFramebufferTexture2D(
-            GLES20.GL_FRAMEBUFFER, GLES20.GL_COLOR_ATTACHMENT0,
-            GLES20.GL_TEXTURE_2D, fboTexture, 0,
-        )
-        val status = GLES20.glCheckFramebufferStatus(GLES20.GL_FRAMEBUFFER)
-        if (status != GLES20.GL_FRAMEBUFFER_COMPLETE) {
-            throw IllegalStateException("FBO incomplete: 0x${Integer.toHexString(status)}")
-        }
+        rawTexture = createFboTexture(width, height)
+        rawFbo = createFbo(rawTexture)
+        outTexture = createFboTexture(outWidth, outHeight)
+        outFbo = createFbo(outTexture)
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
 
         val st = SurfaceTexture(oesTexture)
@@ -164,9 +168,41 @@ class GlPreviewReader(
         surface = Surface(st)
     }
 
-    private fun buildProgram(): Int {
-        val vs = compileShader(GLES20.GL_VERTEX_SHADER, VERTEX_SHADER)
-        val fs = compileShader(GLES20.GL_FRAGMENT_SHADER, FRAGMENT_SHADER)
+    private fun createFboTexture(w: Int, h: Int): Int {
+        val ids = IntArray(1)
+        GLES20.glGenTextures(1, ids, 0)
+        val tex = ids[0]
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, tex)
+        GLES20.glTexImage2D(
+            GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, w, h, 0,
+            GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, null,
+        )
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+        return tex
+    }
+
+    private fun createFbo(tex: Int): Int {
+        val ids = IntArray(1)
+        GLES20.glGenFramebuffers(1, ids, 0)
+        val fbo = ids[0]
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fbo)
+        GLES20.glFramebufferTexture2D(
+            GLES20.GL_FRAMEBUFFER, GLES20.GL_COLOR_ATTACHMENT0,
+            GLES20.GL_TEXTURE_2D, tex, 0,
+        )
+        val status = GLES20.glCheckFramebufferStatus(GLES20.GL_FRAMEBUFFER)
+        if (status != GLES20.GL_FRAMEBUFFER_COMPLETE) {
+            throw IllegalStateException("FBO incomplete: 0x${Integer.toHexString(status)}")
+        }
+        return fbo
+    }
+
+    private fun buildProgram(vertex: String, fragment: String): Int {
+        val vs = compileShader(GLES20.GL_VERTEX_SHADER, vertex)
+        val fs = compileShader(GLES20.GL_FRAGMENT_SHADER, fragment)
         val p = GLES20.glCreateProgram()
         GLES20.glAttachShader(p, vs)
         GLES20.glAttachShader(p, fs)
@@ -203,11 +239,13 @@ class GlPreviewReader(
         try {
             st.updateTexImage()
             st.getTransformMatrix(matrix)
-            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fbo)
+
+            // Pass 1: camera OES texture -> raw landscape FBO.
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, rawFbo)
             GLES20.glViewport(0, 0, width, height)
             GLES20.glClearColor(0f, 0f, 0f, 1f)
             GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
-            GLES20.glUseProgram(program)
+            GLES20.glUseProgram(rawProgram)
             GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
             GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTexture)
             GLES20.glUniform1i(uTexture, 0)
@@ -220,16 +258,29 @@ class GlPreviewReader(
             GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
             GLES20.glDisableVertexAttribArray(aPos)
             GLES20.glDisableVertexAttribArray(aTex)
+
+            // Pass 2: rotate raw image into upright portrait FBO.
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, outFbo)
+            GLES20.glViewport(0, 0, outWidth, outHeight)
+            GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
+            GLES20.glUseProgram(rotProgram)
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, rawTexture)
+            GLES20.glUniform1i(uRotTexture, 0)
+            GLES20.glUniform1i(uRotation, rotation)
+            GLES20.glEnableVertexAttribArray(aOutUv)
+            GLES20.glVertexAttribPointer(aOutUv, 2, GLES20.GL_FLOAT, false, 0, outCoords)
+            GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+            GLES20.glDisableVertexAttribArray(aOutUv)
+
             bytes.position(0)
-            GLES20.glReadPixels(0, 0, width, height, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, bytes)
-            // Adaptive brightness: target mean luma ~95; dim room gets gain up
-            // to 3.5x, bright room gets gain below 1 instead of washed-out face.
+            GLES20.glReadPixels(0, 0, outWidth, outHeight, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, bytes)
             bytes.position(0)
-            val luma = sampleLuma(bytes, width, height)
+            val luma = sampleLuma(bytes, outWidth, outHeight)
             lastLuma = luma
             val desired = (currentGain * 95f / luma.coerceAtLeast(8f)).coerceIn(0.3f, 3.5f)
             currentGain = (currentGain * 0.75f + desired * 0.25f).coerceIn(0.3f, 3.5f)
-            val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
+            val bitmap = Bitmap.createBitmap(outWidth, outHeight, Bitmap.Config.ARGB_8888)
             bytes.position(0)
             bitmap.copyPixelsFromBuffer(bytes)
             val timestampNs = st.timestamp
@@ -281,17 +332,15 @@ class GlPreviewReader(
             if (eglDisplay != EGL14.EGL_NO_DISPLAY && eglContext != EGL14.EGL_NO_CONTEXT) {
                 EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)
             }
-            if (program != 0) GLES20.glDeleteProgram(program)
-            val tex = IntArray(2)
-            if (oesTexture != 0) {
-                tex[0] = oesTexture
-                tex[1] = fboTexture
-                GLES20.glDeleteTextures(2, tex, 0)
-            }
-            if (fbo != 0) {
-                val fbos = intArrayOf(fbo)
-                GLES20.glDeleteFramebuffers(1, fbos, 0)
-            }
+            if (rawProgram != 0) GLES20.glDeleteProgram(rawProgram)
+            if (rotProgram != 0) GLES20.glDeleteProgram(rotProgram)
+            val tex = IntArray(3)
+            tex[0] = oesTexture
+            tex[1] = rawTexture
+            tex[2] = outTexture
+            GLES20.glDeleteTextures(3, tex, 0)
+            val fbos = intArrayOf(rawFbo, outFbo)
+            GLES20.glDeleteFramebuffers(2, fbos, 0)
             EGL14.eglMakeCurrent(
                 eglDisplay, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT,
             )
@@ -305,25 +354,28 @@ class GlPreviewReader(
         eglContext = EGL14.EGL_NO_CONTEXT
         eglSurface = EGL14.EGL_NO_SURFACE
         oesTexture = 0
-        fboTexture = 0
-        fbo = 0
-        program = 0
+        rawTexture = 0
+        outTexture = 0
+        rawFbo = 0
+        outFbo = 0
+        rawProgram = 0
+        rotProgram = 0
     }
 
     companion object {
         private const val TAG = "WallPortalFace"
-        private const val VERTEX_SHADER = """
+        private const val RAW_VERTEX_SHADER = """
             attribute vec4 aPos;
             attribute vec2 aTex;
             uniform mat4 uMatrix;
             varying vec2 vTex;
             void main() {
-                // Negate Y so glReadPixels row 0 is the top row of the Bitmap.
+                // Negate Y so raw FBO row 0 is the top row of the image.
                 gl_Position = vec4(aPos.x, -aPos.y, 0.0, 1.0);
                 vTex = (uMatrix * vec4(aTex, 0.0, 1.0)).xy;
             }
         """
-        private const val FRAGMENT_SHADER = """
+        private const val RAW_FRAGMENT_SHADER = """
             #extension GL_OES_EGL_image_external : require
             precision mediump float;
             uniform samplerExternalOES sTexture;
@@ -332,6 +384,32 @@ class GlPreviewReader(
             void main() {
                 vec3 c = texture2D(sTexture, vTex).rgb * uGain;
                 gl_FragColor = vec4(min(c, vec3(1.0)), 1.0);
+            }
+        """
+        private const val ROT_VERTEX_SHADER = """
+            attribute vec2 aUv;
+            varying vec2 vUv;
+            void main() {
+                vUv = aUv;
+                // aUv.y = 0 (top) must land at GL bottom so readPixels row 0 is top.
+                gl_Position = vec4(aUv.x * 2.0 - 1.0, aUv.y * 2.0 - 1.0, 0.0, 1.0);
+            }
+        """
+        private const val ROT_FRAGMENT_SHADER = """
+            precision mediump float;
+            uniform sampler2D sTexture;
+            uniform int uRotation;
+            varying vec2 vUv;
+            void main() {
+                vec2 uv = vUv;
+                if (uRotation == 90) {
+                    uv = vec2(vUv.y, 1.0 - vUv.x);
+                } else if (uRotation == 270) {
+                    uv = vec2(1.0 - vUv.y, vUv.x);
+                } else if (uRotation == 180) {
+                    uv = vec2(1.0 - vUv.x, 1.0 - vUv.y);
+                }
+                gl_FragColor = texture2D(sTexture, uv);
             }
         """
     }

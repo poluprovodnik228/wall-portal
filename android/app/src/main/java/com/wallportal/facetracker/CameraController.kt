@@ -215,10 +215,11 @@ class CameraController(
                     val gl = GlPreviewReader(
                         choice.size.width,
                         choice.size.height,
+                        frameRotationDegrees,
                         handler,
                         object : GlPreviewReader.Listener {
                             override fun onGlFrame(timestampNs: Long, bitmap: Bitmap) {
-                                deliverFrame(timestampNs, bitmap, SystemClock.elapsedRealtimeNanos())
+                                deliverFrame(timestampNs, bitmap, SystemClock.elapsedRealtimeNanos(), 0)
                             }
                         },
                     )
@@ -315,7 +316,7 @@ class CameraController(
     ): HighSpeedChoice? {
         val highSizes = map.getHighSpeedVideoSizes()?.toList().orEmpty()
         if (highSizes.isEmpty()) return null
-        val preferred = listOf(Size(1280, 720), Size(720, 480), Size(640, 480), Size(1920, 1080))
+        val preferred = listOf(Size(640, 480), Size(720, 480), Size(1280, 720), Size(1920, 1080))
         for (p in preferred) {
             val actual = highSizes.firstOrNull { it.width == p.width && it.height == p.height } ?: continue
             val ranges = map.getHighSpeedVideoFpsRangesFor(actual)?.toList().orEmpty()
@@ -388,7 +389,12 @@ class CameraController(
         openCamera(lens, allowHighSpeed = false)
     }
 
-    private fun deliverFrame(timestampNs: Long, bitmap: Bitmap, arrivalNs: Long) {
+    private fun deliverFrame(
+        timestampNs: Long,
+        bitmap: Bitmap,
+        arrivalNs: Long,
+        rotationDegrees: Int,
+    ) {
         captureToArrivalMs = ((arrivalNs - timestampNs) / 1_000_000f).coerceAtLeast(0f)
         val fps = updateFps(timestampNs)
         if (diagWindowStartNs == 0L) diagWindowStartNs = arrivalNs
@@ -407,7 +413,7 @@ class CameraController(
             diagFrames = 0
             diagWindowStartNs = arrivalNs
         }
-        listener.onCameraFrame(bitmap, timestampNs / 1000L, fps, frameRotationDegrees)
+        listener.onCameraFrame(bitmap, timestampNs / 1000L, fps, rotationDegrees)
     }
 
     private val captureCallback = object : CameraCaptureSession.CaptureCallback() {
@@ -442,7 +448,7 @@ class CameraController(
             val pixelCount = image.width * image.height
             if (pixelBuffer.size != pixelCount) pixelBuffer = IntArray(pixelCount)
             val bitmap = YuvConverter.toBitmap(image, pixelBuffer)
-            deliverFrame(timestampNs, bitmap, arrivalNs)
+            deliverFrame(timestampNs, bitmap, arrivalNs, frameRotationDegrees)
         } catch (e: Throwable) {
             Log.w(TAG, "camera frame conversion failed: ${e.message}")
         } finally {
