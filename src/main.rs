@@ -337,6 +337,12 @@ struct WallPortalApp {
     face_applied_session: u64,
     face_applied_sequence: Option<u32>,
     face_last_apply_ms: f32,
+    face_prev_eye: Vec3,
+    face_prev_at: Option<Instant>,
+    face_last_valid_eye: Vec3,
+    face_last_valid_at: Option<Instant>,
+    face_vel: Vec3,
+    face_body_prediction: bool,
     face_preview_seq: u32,
     face_preview_dims: Option<(usize, usize)>,
     face_preview_tex: Option<egui::TextureHandle>,
@@ -734,6 +740,12 @@ impl WallPortalApp {
             face_applied_session: 0,
             face_applied_sequence: None,
             face_last_apply_ms: 0.0,
+            face_prev_eye: Vec3::new(0.0, 0.0, 2.0),
+            face_prev_at: None,
+            face_last_valid_eye: Vec3::new(0.0, 0.0, 2.0),
+            face_last_valid_at: None,
+            face_vel: Vec3::ZERO,
+            face_body_prediction: false,
             face_preview_seq: 0,
             face_preview_dims: None,
             face_preview_tex: None,
@@ -877,6 +889,10 @@ impl WallPortalApp {
         if self.face_applied_session != self.face_snap.session {
             self.face_applied_session = self.face_snap.session;
             self.face_applied_sequence = None;
+            self.face_prev_at = None;
+            self.face_last_valid_at = None;
+            self.face_vel = Vec3::ZERO;
+            self.face_body_prediction = false;
         }
         let Some(latest) = self.face_snap.latest else {
             return;
@@ -888,21 +904,61 @@ impl WallPortalApp {
             return;
         }
         let packet = latest.packet;
-        if !packet.pose_valid() {
-            return;
-        }
         if self.face_applied_sequence == Some(packet.sequence) {
             return;
         }
-        self.face_applied_sequence = Some(packet.sequence);
-        self.face_last_apply_ms = latest.received_at.elapsed().as_secs_f32() * 1000.0;
-        self.last_phone_pose = Some(Instant::now());
-        // Face tracking is absolute metres in wall coordinates, already
-        // smoothed on the phone only lightly; use the same fast follow path
-        // as marker poses and never apply the relative-source sensitivity.
-        self.pose_fast = true;
-        self.poses_window = self.poses_window.saturating_add(1);
-        self.target_eye = Vec3::new(packet.x, packet.y, packet.z);
+        if packet.pose_valid() {
+            self.face_applied_sequence = Some(packet.sequence);
+            self.face_last_apply_ms = latest.received_at.elapsed().as_secs_f32() * 1000.0;
+            self.last_phone_pose = Some(Instant::now());
+            // Face tracking is absolute metres in wall coordinates, already
+            // smoothed on the phone only lightly; use the same fast follow path
+            // as marker poses and never apply the relative-source sensitivity.
+            self.pose_fast = true;
+            self.poses_window = self.poses_window.saturating_add(1);
+            let new_eye = Vec3::new(packet.x, packet.y, packet.z);
+            let now = Instant::now();
+            if let Some(prev_at) = self.face_prev_at {
+                let dt = now.duration_since(prev_at).as_secs_f32();
+                if (0.015..=0.6).contains(&dt) {
+                    let vel = (new_eye - self.face_prev_eye) / dt;
+                    if vel.is_finite() {
+                        let clamped = Vec3::new(
+                            vel.x.clamp(-3.0, 3.0),
+                            vel.y.clamp(-2.0, 2.0),
+                            vel.z.clamp(-2.0, 2.0),
+                        );
+                        self.face_vel = self.face_vel.lerp(clamped, 0.35);
+                    }
+                }
+            }
+            self.face_prev_eye = new_eye;
+            self.face_prev_at = Some(now);
+            self.face_last_valid_eye = new_eye;
+            self.face_last_valid_at = Some(now);
+            self.face_body_prediction = false;
+            self.target_eye = new_eye;
+        } else if packet.body_valid() {
+            // Face is missing but the phone still sees the body: keep the last
+            // eye position moving with its recent velocity for a short time.
+            self.face_applied_sequence = Some(packet.sequence);
+            self.face_body_prediction = true;
+            if let Some(valid_at) = self.face_last_valid_at {
+                let age = valid_at.elapsed().as_secs_f32();
+                if age <= 1.2 {
+                    let dt = age.min(0.7);
+                    let fade = (1.0 - age / 1.2).clamp(0.0, 1.0);
+                    let pred = self.face_last_valid_eye + self.face_vel * dt * fade;
+                    self.target_eye = Vec3::new(
+                        pred.x.clamp(-5.0, 5.0),
+                        pred.y.clamp(-5.0, 5.0),
+                        pred.z.clamp(0.35, 10.0),
+                    );
+                }
+            }
+        } else {
+            self.face_body_prediction = false;
+        }
     }
 
     fn drain_tracker_events(&mut self) {
@@ -2459,6 +2515,10 @@ impl WallPortalApp {
                                         self.face_applied_sequence = None;
                                         self.face_applied_session = self.face_snap.session;
                                         self.face_last_apply_ms = 0.0;
+                                        self.face_prev_at = None;
+                                        self.face_last_valid_at = None;
+                                        self.face_vel = Vec3::ZERO;
+                                        self.face_body_prediction = false;
                                     }
 
                                     if self.tracking_source == TrackingSource::Markers {
@@ -2545,6 +2605,8 @@ impl WallPortalApp {
                                             let age_ms = latest.received_at.elapsed().as_secs_f32() * 1000.0;
                                             let face_txt = if p.face_valid() {
                                                 "лицо найдено"
+                                            } else if p.body_valid() {
+                                                "тело · предсказание"
                                             } else {
                                                 "лицо потеряно"
                                             };
