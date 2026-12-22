@@ -3314,6 +3314,43 @@ const BODY_CONNECTIONS: &[(usize, usize)] = &[
     (27, 29), (29, 31), (28, 30), (30, 32),
 ];
 
+fn paint_square_around_points(
+    painter: &egui::Painter,
+    rect: Rect,
+    points: &[u8],
+    count: usize,
+    indices: &[usize],
+    margin: f32,
+    stroke: Stroke,
+) {
+    let mut min_x = f32::INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for &i in indices {
+        if i >= count {
+            continue;
+        }
+        let x = points[i * 2] as f32 / 255.0;
+        let y = points[i * 2 + 1] as f32 / 255.0;
+        min_x = min_x.min(x);
+        min_y = min_y.min(y);
+        max_x = max_x.max(x);
+        max_y = max_y.max(y);
+    }
+    if !min_x.is_finite() || !max_x.is_finite() || !min_y.is_finite() || !max_y.is_finite() {
+        return;
+    }
+    let cx = ((min_x + max_x) * 0.5).clamp(0.0, 1.0);
+    let cy = ((min_y + max_y) * 0.5).clamp(0.0, 1.0);
+    let w = (max_x - min_x) * rect.width();
+    let h = (max_y - min_y) * rect.height();
+    let side = (w.max(h) * margin).max(18.0);
+    let center = Pos2::new(rect.min.x + cx * rect.width(), rect.min.y + cy * rect.height());
+    let square = Rect::from_center_size(center, EguiVec2::splat(side));
+    painter.rect_stroke(square, 2.0, stroke);
+}
+
 fn paint_face_canvas(
     painter: &egui::Painter,
     rect: Rect,
@@ -3391,6 +3428,16 @@ fn paint_face_canvas(
                     Stroke::new(1.0, Color32::from_rgba_unmultiplied(245, 190, 120, 170)),
                 );
             }
+            let head_indices = [0usize, 2, 5, 7, 8];
+            paint_square_around_points(
+                &painter,
+                rect,
+                points,
+                count,
+                &head_indices,
+                1.9,
+                Stroke::new(if large { 2.4 } else { 1.6 }, Color32::from_rgb(255, 170, 70)),
+            );
         } else {
             for chain in FACE_CONNECTIONS {
                 for pair in chain.windows(2) {
@@ -3418,6 +3465,16 @@ fn paint_face_canvas(
                     Stroke::new(1.0, Color32::from_rgba_unmultiplied(229, 160, 64, 160)),
                 );
             }
+            let all_indices: Vec<usize> = (0..count).collect();
+            paint_square_around_points(
+                &painter,
+                rect,
+                points,
+                count,
+                &all_indices,
+                1.25,
+                Stroke::new(if large { 2.4 } else { 1.6 }, Color32::from_rgb(255, 225, 100)),
+            );
         }
         painter.text(
             rect.left_top() + EguiVec2::new(6.0, 6.0),
