@@ -1,6 +1,7 @@
 package com.wallportal.facetracker
 
 import android.os.SystemClock
+import android.util.Log
 import java.io.IOException
 import java.net.InetSocketAddress
 import java.net.Socket
@@ -118,6 +119,7 @@ class PoseTcpClient(
                 }
             } catch (e: Exception) {
                 lastError = e.message ?: e.javaClass.simpleName
+                Log.w(TAG, "pose tcp error: ${e.message ?: e.javaClass.simpleName}")
                 closeSocket()
             }
         }
@@ -145,6 +147,12 @@ class PoseTcpClient(
             if (pong != null && pong.clientSendUs == t0) {
                 val t3 = SystemClock.elapsedRealtimeNanos() / 1000L
                 rttMs = ((t3 - t0) / 1000.0).toFloat().coerceAtLeast(0f)
+            } else {
+                Log.w(
+                    TAG,
+                    "bad pong seq=$sequence decode=${pong != null} " +
+                        "echo=${pong?.clientSendUs} sent=$t0",
+                )
             }
         } catch (_: SocketTimeoutException) {
             // Close so a partial pong cannot desynchronise the binary stream.
@@ -158,6 +166,7 @@ class PoseTcpClient(
     }
 
     companion object {
+        private const val TAG = "WallPortalFace"
         private const val PING_INTERVAL_US = 2_000_000L
     }
 }

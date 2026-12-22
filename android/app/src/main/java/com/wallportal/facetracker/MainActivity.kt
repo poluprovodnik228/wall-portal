@@ -48,6 +48,7 @@ class MainActivity : Activity() {
     private var faceTracker: FaceTracker? = null
     private val trackerRunning = AtomicBoolean(false)
     private val sequence = AtomicInteger(0)
+    private var resumeTrackingOnStart = false
 
     @Volatile private var calibration = CalibrationConfig()
     @Volatile private var calibrated = false
@@ -453,6 +454,7 @@ class MainActivity : Activity() {
             append("USB: ").append(if (tcpStatus.connected) "подключено" else "нет связи")
             append(" · отправлено ").append(tcpStatus.sent)
             append(" · перезаписано ").append(tcpStatus.overwritten)
+            append(" · переподкл. ").append(tcpStatus.reconnects)
             append(" · RTT ").append(msText(tcpStatus.rttMs)).append(" мс\n")
             append("Поза: X ").append(metersText(uiLastX))
             append(" Y ").append(metersText(uiLastY))
@@ -474,8 +476,28 @@ class MainActivity : Activity() {
     private fun metersText(v: Float): String =
         if (!v.isFinite()) "—" else String.format(Locale.US, "%.3f", v)
 
+    override fun onPause() {
+        super.onPause()
+        // Camera2 reports ERROR_CAMERA_DISABLED when the activity is in the
+        // background on this ROM. Release the camera cleanly and remember to
+        // resume when the user returns, instead of leaving a dead stream.
+        if (trackerRunning.get()) {
+            resumeTrackingOnStart = true
+            stopAll()
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (resumeTrackingOnStart && !trackerRunning.get()) {
+            resumeTrackingOnStart = false
+            startAll()
+        }
+    }
+
     override fun onDestroy() {
         uiHandler.removeCallbacks(uiTick)
+        resumeTrackingOnStart = false
         trackerRunning.set(false)
         camera?.release()
         faceTracker?.release()
