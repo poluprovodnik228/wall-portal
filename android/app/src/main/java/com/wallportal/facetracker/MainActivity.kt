@@ -27,6 +27,7 @@ import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.roundToInt
+import kotlin.math.sqrt
 
 class MainActivity : Activity() {
     private lateinit var prefs: SharedPreferences
@@ -65,6 +66,8 @@ class MainActivity : Activity() {
     @Volatile private var calibration = CalibrationConfig()
     @Volatile private var calibrated = false
     @Volatile private var latestPose = Vec3(0f, 0f, 2f)
+    private var lastAcceptedFacePose: Vec3? = null
+    private var lastAcceptedFaceAtMs = 0L
     @Volatile private var uiFaceFound = false
     @Volatile private var uiInferenceMs = 0f
     @Volatile private var uiInferenceFps = 0f
@@ -114,13 +117,29 @@ class MainActivity : Activity() {
             } else {
                 null
             }
-            val validPose = pose?.takeIf {
+            val candidatePose = pose?.takeIf {
                 it.x.isFinite() && it.y.isFinite() && it.z.isFinite() &&
                     it.x in -5f..5f && it.y in -5f..5f && it.z in 0.35f..10f
+            }
+            val poseNowMs = SystemClock.elapsedRealtime()
+            val previous = lastAcceptedFacePose
+            val previousAgeMs = poseNowMs - lastAcceptedFaceAtMs
+            val validPose = candidatePose?.takeIf { candidate ->
+                if (previous == null || previousAgeMs > FACE_REACQUIRE_RESET_MS) {
+                    true
+                } else {
+                    val dx = candidate.x - previous.x
+                    val dy = candidate.y - previous.y
+                    val dz = candidate.z - previous.z
+                    val distance = sqrt(dx * dx + dy * dy + dz * dz)
+                    distance <= (FACE_MAX_SPEED_MPS * (previousAgeMs / 1000f).coerceAtLeast(0.033f) + FACE_JUMP_ALLOWANCE_M)
+                }
             }
             val geometryValid = validPose != null
             if (validPose != null) {
                 latestPose = validPose
+                lastAcceptedFacePose = validPose
+                lastAcceptedFaceAtMs = poseNowMs
             }
             val outPose = validPose ?: latestPose
             val flags = (if (geometryValid) PosePacket.FLAG_FACE_VALID else 0) or
@@ -643,5 +662,8 @@ class MainActivity : Activity() {
 
     companion object {
         private const val REQUEST_CAMERA = 1001
+        private const val FACE_MAX_SPEED_MPS = 1.8f
+        private const val FACE_JUMP_ALLOWANCE_M = 0.08f
+        private const val FACE_REACQUIRE_RESET_MS = 700L
     }
 }
