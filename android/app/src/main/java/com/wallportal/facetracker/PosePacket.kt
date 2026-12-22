@@ -60,6 +60,7 @@ data class PosePacket(
         const val TYPE_POSE = 1
         const val TYPE_PING = 2
         const val TYPE_PONG = 3
+        const val TYPE_DEBUG = 4
 
         const val FLAG_FACE_VALID = 1 shl 0
         const val FLAG_CALIBRATED = 1 shl 1
@@ -77,6 +78,27 @@ data class PosePacket(
             buf.putInt(sequence)
             buf.putLong(clientSendUs)
             check(buf.position() == PING_FRAME_LEN)
+            return buf.array()
+        }
+
+        /** Face-mesh 2D coordinates for the laptop debug overlay (no video). */
+        fun encodeDebug(
+            sequence: Int,
+            captureTsUs: Long,
+            flags: Int,
+            points: ByteArray?,
+        ): ByteArray {
+            val count = ((points?.size ?: 0) / 2).coerceAtMost(478)
+            val payloadLen = 20 + count * 2
+            val buf = ByteBuffer.allocate(HEADER_LEN + payloadLen).order(ByteOrder.LITTLE_ENDIAN)
+            putHeader(buf, TYPE_DEBUG, payloadLen)
+            buf.putInt(sequence)
+            buf.putLong(captureTsUs)
+            buf.putInt(flags)
+            buf.putShort(count.toShort())
+            buf.putShort(0)
+            if (points != null && count > 0) buf.put(points, 0, count * 2)
+            check(buf.position() == HEADER_LEN + payloadLen)
             return buf.array()
         }
 

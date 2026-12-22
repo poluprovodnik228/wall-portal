@@ -17,7 +17,9 @@ pub const PROTOCOL_VERSION: u8 = 1;
 
 const MAGIC: &[u8; 4] = b"WPF1";
 const HEADER_LEN: usize = 8;
-const MAX_PAYLOAD_LEN: u16 = 56;
+const MAX_PAYLOAD_LEN: u16 = 2048;
+const DEBUG_HEADER_LEN: usize = 20;
+const MAX_DEBUG_POINTS: usize = 478;
 const POSE_PAYLOAD_LEN: usize = 56;
 pub const POSE_FRAME_LEN: usize = HEADER_LEN + POSE_PAYLOAD_LEN;
 const PING_PAYLOAD_LEN: usize = 12;
@@ -31,6 +33,7 @@ pub const FLAG_CALIBRATED: u32 = 1 << 1;
 const MSG_POSE: u8 = 1;
 const MSG_PING: u8 = 2;
 const MSG_PONG: u8 = 3;
+const MSG_DEBUG: u8 = 4;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum FrameKind {
@@ -38,6 +41,7 @@ pub enum FrameKind {
     Pose,
     Ping,
     Pong,
+    Debug,
 }
 
 impl FrameKind {
@@ -46,6 +50,7 @@ impl FrameKind {
             MSG_POSE => Ok(Self::Pose),
             MSG_PING => Ok(Self::Ping),
             MSG_PONG => Ok(Self::Pong),
+            MSG_DEBUG => Ok(Self::Debug),
             other => Err(ProtocolError::UnknownType(other)),
         }
     }
@@ -55,6 +60,7 @@ impl FrameKind {
             Self::Pose => MSG_POSE,
             Self::Ping => MSG_PING,
             Self::Pong => MSG_PONG,
+            Self::Debug => MSG_DEBUG,
         }
     }
 
@@ -63,6 +69,7 @@ impl FrameKind {
             Self::Pose => POSE_PAYLOAD_LEN,
             Self::Ping => PING_PAYLOAD_LEN,
             Self::Pong => PONG_PAYLOAD_LEN,
+            Self::Debug => DEBUG_HEADER_LEN,
         }
     }
 }
@@ -136,7 +143,17 @@ impl FacePosePacket {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+/// 2D face-mesh points quantized to bytes (x,y pairs in the rotated camera image).
+#[derive(Clone, Debug, PartialEq)]
+pub struct FaceDebugPacket {
+    pub sequence: u32,
+    pub capture_ts_us: u64,
+    pub flags: u32,
+    pub count: u16,
+    pub points: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum FaceFrame {
     Pose(FacePosePacket),
     Ping {
@@ -148,6 +165,7 @@ pub enum FaceFrame {
         client_send_us: u64,
         server_send_us: u64,
     },
+    Debug(FaceDebugPacket),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -304,26 +322,89 @@ pub fn encode_pong(
     out
 }
 
+pub fn encode_debug(
+    sequence: u32,
+    capture_ts_us: u64,
+    flags: u32,
+    points: &[u8],
+) -> Vec<u8> {
+    let count = (points.len() / 2).min(MAX_DEBUG_POINTS);
+    let payload_len = DEBUG_HEADER_LEN + count * 2;
+    let mut out = Vec::with_capacity(HEADER_LEN + payload_len);
+    out.extend_from_slice(&encode_header(FrameKind::Debug, payload_len as u16));
+    out.extend_from_slice(&sequence.to_le_bytes());
+    out.extend_from_slice(&capture_ts_us.to_le_bytes());
+    out.extend_from_slice(&flags.to_le_bytes());
+    out.extend_from_slice(&(count as u16).to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&points[..count * 2]);
+    out
+}
+
 pub fn decode_frame(kind: FrameKind, payload: &[u8]) -> Result<FaceFrame, ProtocolError> {
-    let expected = kind.payload_len();
-    if payload.len() != expected {
-        return Err(ProtocolError::WrongPayloadLength {
-            kind,
-            expected,
-            actual: payload.len(),
-        });
-    }
     let frame = match kind {
-        FrameKind::Pose => FaceFrame::Pose(decode_pose_payload(payload)),
-        FrameKind::Ping => FaceFrame::Ping {
-            sequence: read_u32(payload, 0),
-            client_send_us: read_u64(payload, 4),
-        },
-        FrameKind::Pong => FaceFrame::Pong {
-            sequence: read_u32(payload, 0),
-            client_send_us: read_u64(payload, 4),
-            server_send_us: read_u64(payload, 12),
-        },
+        FrameKind::Pose => {
+            if payload.len() != POSE_PAYLOAD_LEN {
+                return Err(ProtocolError::WrongPayloadLength {
+                    kind,
+                    expected: POSE_PAYLOAD_LEN,
+                    actual: payload.len(),
+                });
+            }
+            FaceFrame::Pose(decode_pose_payload(payload))
+        }
+        FrameKind::Ping => {
+            if payload.len() != PING_PAYLOAD_LEN {
+                return Err(ProtocolError::WrongPayloadLength {
+                    kind,
+                    expected: PING_PAYLOAD_LEN,
+                    actual: payload.len(),
+                });
+            }
+            FaceFrame::Ping {
+                sequence: read_u32(payload, 0),
+                client_send_us: read_u64(payload, 4),
+            }
+        }
+        FrameKind::Pong => {
+            if payload.len() != PONG_PAYLOAD_LEN {
+                return Err(ProtocolError::WrongPayloadLength {
+                    kind,
+                    expected: PONG_PAYLOAD_LEN,
+                    actual: payload.len(),
+                });
+            }
+            FaceFrame::Pong {
+                sequence: read_u32(payload, 0),
+                client_send_us: read_u64(payload, 4),
+                server_send_us: read_u64(payload, 12),
+            }
+        }
+        FrameKind::Debug => {
+            if payload.len() < DEBUG_HEADER_LEN {
+                return Err(ProtocolError::WrongPayloadLength {
+                    kind,
+                    expected: DEBUG_HEADER_LEN,
+                    actual: payload.len(),
+                });
+            }
+            let count = read_u16(payload, 16) as usize;
+            let expected = DEBUG_HEADER_LEN + count * 2;
+            if count > MAX_DEBUG_POINTS || payload.len() != expected {
+                return Err(ProtocolError::WrongPayloadLength {
+                    kind,
+                    expected,
+                    actual: payload.len(),
+                });
+            }
+            FaceFrame::Debug(FaceDebugPacket {
+                sequence: read_u32(payload, 0),
+                capture_ts_us: read_u64(payload, 4),
+                flags: read_u32(payload, 12),
+                count: count as u16,
+                points: payload[DEBUG_HEADER_LEN..].to_vec(),
+            })
+        }
     };
     Ok(frame)
 }
@@ -336,6 +417,12 @@ pub struct FacePoseSnapshot {
 }
 
 #[derive(Clone, Debug)]
+pub struct FaceDebugSnapshot {
+    pub packet: FaceDebugPacket,
+    pub received_at: Instant,
+}
+
+#[derive(Clone, Debug)]
 pub struct FaceSnapshot {
     pub port: u16,
     pub connections: usize,
@@ -344,6 +431,8 @@ pub struct FaceSnapshot {
     /// tracking after the Android app reconnects or restarts.
     pub session: u64,
     pub latest: Option<FacePoseSnapshot>,
+    /// Latest face-mesh skeleton, sent at ~12 Hz for the laptop debug overlay.
+    pub debug: Option<FaceDebugSnapshot>,
     pub packets_received: u64,
     pub rejected: u64,
     pub duplicates: u64,
@@ -355,6 +444,7 @@ struct FaceState {
     connections: usize,
     session: u64,
     latest: Option<FacePoseSnapshot>,
+    debug: Option<FaceDebugSnapshot>,
     packets_received: u64,
     rejected: u64,
     duplicates: u64,
@@ -386,6 +476,7 @@ impl FaceShared {
             connected: st.connections > 0,
             session: st.session,
             latest: st.latest,
+            debug: st.debug.clone(),
             packets_received: st.packets_received,
             rejected: st.rejected,
             duplicates: st.duplicates,
@@ -487,6 +578,7 @@ fn run_server(std_listener: std::net::TcpListener, shared: Arc<FaceShared>) {
                             // Keep the latest slot clear at session boundary;
                             // a reconnect must not briefly apply a stale pose.
                             st.latest = None;
+                            st.debug = None;
                             true
                         }
                     };
@@ -524,6 +616,7 @@ impl Drop for ConnectionGuard {
             // A disconnected phone has no current head pose; the app holds
             // the view instead of using the last packet forever.
             st.latest = None;
+            st.debug = None;
         }
     }
 }
@@ -534,6 +627,7 @@ async fn handle_connection(mut stream: TcpStream, shared: Arc<FaceShared>) {
     }
     let (mut reader, mut writer) = stream.into_split();
     let mut last_sequence: Option<u32> = None;
+    let mut last_debug_sequence: Option<u32> = None;
     let mut header = [0u8; HEADER_LEN];
 
     loop {
@@ -550,17 +644,23 @@ async fn handle_connection(mut stream: TcpStream, shared: Arc<FaceShared>) {
                 break;
             }
         };
+        let payload_len = header.payload_len as usize;
         let expected = header.kind.payload_len();
-        if header.payload_len as usize != expected {
+        let length_ok = if header.kind == FrameKind::Debug {
+            (DEBUG_HEADER_LEN..=MAX_PAYLOAD_LEN as usize).contains(&payload_len)
+        } else {
+            payload_len == expected
+        };
+        if !length_ok {
             shared.lock().rejected += 1;
             eprintln!(
-                "[android-face] protocol error: wrong payload length for {:?}: expected {expected}, got {}",
-                header.kind, header.payload_len
+                "[android-face] protocol error: wrong payload length for {:?}: expected {expected}, got {payload_len}",
+                header.kind
             );
             break;
         }
         let mut payload = [0u8; MAX_PAYLOAD_LEN as usize];
-        let payload_slice = &mut payload[..expected];
+        let payload_slice = &mut payload[..payload_len];
         match tokio::time::timeout(READ_TIMEOUT, reader.read_exact(payload_slice)).await {
             Ok(Ok(_)) => {}
             Ok(Err(_)) | Err(_) => break,
@@ -603,6 +703,20 @@ async fn handle_connection(mut stream: TcpStream, shared: Arc<FaceShared>) {
             FaceFrame::Pong { .. } => {
                 // Reserved for phone-initiated RTT measurement; the pong
                 // direction currently only goes server -> phone.
+            }
+            FaceFrame::Debug(packet) => {
+                if let Some(prev) = last_debug_sequence {
+                    if packet.sequence <= prev {
+                        continue;
+                    }
+                }
+                last_debug_sequence = Some(packet.sequence);
+                let received_at = Instant::now();
+                let mut st = shared.lock();
+                st.debug = Some(FaceDebugSnapshot {
+                    packet,
+                    received_at,
+                });
             }
         }
     }
@@ -680,10 +794,10 @@ mod tests {
         );
 
         let mut bad = pose;
-        bad[6..8].copy_from_slice(&500u16.to_le_bytes());
+        bad[6..8].copy_from_slice(&3000u16.to_le_bytes());
         assert_eq!(
             decode_header(bad[..8].try_into().unwrap()),
-            Err(ProtocolError::PayloadTooLarge(500))
+            Err(ProtocolError::PayloadTooLarge(3000))
         );
 
         assert!(matches!(
@@ -722,6 +836,27 @@ mod tests {
         let mut bad_clock = good;
         bad_clock.send_ts_us = bad_clock.capture_ts_us - 1;
         assert_eq!(bad_clock.capture_to_send_ms(), None);
+    }
+
+    #[test]
+    fn debug_face_mesh_roundtrip_and_length_validation() {
+        let points: Vec<u8> = (0..956u32).map(|i| (i % 251) as u8).collect();
+        let frame = encode_debug(9, 1_500_000, 1, &points);
+        assert_eq!(u16::from_le_bytes([frame[6], frame[7]]) as usize, frame.len() - 8);
+        let header = decode_header(frame[..8].try_into().unwrap()).unwrap();
+        assert_eq!(header.kind, FrameKind::Debug);
+        match decode_frame(header.kind, &frame[8..]).unwrap() {
+            FaceFrame::Debug(d) => {
+                assert_eq!(d.sequence, 9);
+                assert_eq!(d.capture_ts_us, 1_500_000);
+                assert_eq!(d.flags, 1);
+                assert_eq!(d.count, 478);
+                assert_eq!(d.points, points);
+            }
+            _ => panic!("expected debug frame"),
+        }
+        assert!(decode_frame(FrameKind::Debug, &frame[8..frame.len() - 1]).is_err());
+        assert!(decode_frame(FrameKind::Debug, &[0u8; 19]).is_err());
     }
 
     #[test]

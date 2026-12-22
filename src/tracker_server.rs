@@ -29,6 +29,19 @@ const MAX_WS_CONNECTIONS: usize = 8;
 const WS_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
 const MAX_SOURCE_CHARS: usize = 32;
 
+/// Detected marker square for the laptop tracking debug overlay.
+#[derive(Clone, Debug)]
+pub struct MarkerDebug {
+    pub id: u8,
+    pub corners: [[f32; 2]; 4],
+}
+
+#[derive(Deserialize)]
+struct WsDebugMarker {
+    id: u8,
+    corners: Vec<[f32; 2]>,
+}
+
 #[derive(Clone, Debug)]
 pub enum TrackerEvent {
     Pose {
@@ -39,6 +52,7 @@ pub enum TrackerEvent {
     },
     Command(String),
     Mapping(Vec<[f32; 2]>),
+    DebugMarkers(Vec<MarkerDebug>),
     TrackerCount(usize),
 }
 
@@ -59,6 +73,8 @@ enum WsIncoming {
     Command { command: String },
     #[serde(rename = "mapping")]
     Mapping { points: Vec<[f32; 2]> },
+    #[serde(rename = "debug")]
+    Debug { markers: Vec<WsDebugMarker> },
 }
 
 /// Shared geometry pushed to phones: portal size plus the currently selected
@@ -955,6 +971,31 @@ async fn handle_ws(socket: WebSocket, state: Arc<ServerState>) {
                             }
                         } else if diag {
                             eprintln!("[tracker] rejected invalid mapping quad");
+                        }
+                    }
+                    WsIncoming::Debug { markers } => {
+                        let mut out = Vec::new();
+                        for m in markers.into_iter().take(4) {
+                            if m.id > 3 || m.corners.len() != 4 {
+                                continue;
+                            }
+                            if !m.corners.iter().all(|p| p[0].is_finite() && p[1].is_finite()) {
+                                continue;
+                            }
+                            let mut corners = [[0.0f32; 2]; 4];
+                            for (dst, src) in corners.iter_mut().zip(m.corners.iter()) {
+                                dst[0] = src[0].clamp(0.0, 1.0);
+                                dst[1] = src[1].clamp(0.0, 1.0);
+                            }
+                            out.push(MarkerDebug { id: m.id, corners });
+                        }
+                        if !send_event_best_effort(
+                            &state.tx,
+                            TrackerEvent::DebugMarkers(out),
+                            diag,
+                            &mut full_warned,
+                        ) {
+                            break 'ws;
                         }
                     }
                 }

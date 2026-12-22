@@ -8,7 +8,7 @@ mod renderer;
 mod scenes;
 mod tracker_server;
 
-use android_face_server::{AndroidFaceServer, FaceSnapshot};
+use android_face_server::{AndroidFaceServer, FaceDebugSnapshot, FaceSnapshot};
 use bluemap::load_bluemap_assets;
 use egui::{Color32, FontId, Pos2, Rect, Stroke, Vec2 as EguiVec2};
 use glam::{Vec2, Vec3};
@@ -22,7 +22,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{channel, Receiver};
-use tracker_server::{spawn_tracker_server, TrackerEvent, TrackerServerInfo};
+use tracker_server::{spawn_tracker_server, MarkerDebug, TrackerEvent, TrackerServerInfo};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalPosition, LogicalSize};
 use winit::event::{ElementState, MouseButton, WindowEvent};
@@ -335,6 +335,8 @@ struct WallPortalApp {
     face_applied_session: u64,
     face_applied_sequence: Option<u32>,
     face_last_apply_ms: f32,
+    marker_debug: Vec<MarkerDebug>,
+    marker_debug_at: Option<Instant>,
 
     held_keys: HashSet<KeyCode>,
     drag: Option<DragState>,
@@ -726,6 +728,8 @@ impl WallPortalApp {
             face_applied_session: 0,
             face_applied_sequence: None,
             face_last_apply_ms: 0.0,
+            marker_debug: Vec::new(),
+            marker_debug_at: None,
             held_keys: HashSet::new(),
             drag: None,
             selected_point: None,
@@ -900,6 +904,10 @@ impl WallPortalApp {
                         (y * gain).clamp(-5.0, 5.0),
                         z.clamp(0.35, 10.0),
                     );
+                }
+                TrackerEvent::DebugMarkers(markers) => {
+                    self.marker_debug = markers;
+                    self.marker_debug_at = Some(Instant::now());
                 }
                 TrackerEvent::Mapping(pts) => {
                     if pts.len() == 4
@@ -2574,6 +2582,12 @@ impl WallPortalApp {
                                         }
                                     }
 
+                                    ui.add_space(4.0);
+                                    if self.tracking_source == TrackingSource::AndroidFace {
+                                        draw_face_skeleton(ui, self.face_snap.debug.as_ref());
+                                    } else {
+                                        draw_marker_squares(ui, &self.marker_debug, self.marker_debug_at);
+                                    }
                                     ui.label(
                                         egui::RichText::new(format!(
                                             "X {:.2}  Y {:.2}  Z {:.2}",
@@ -3066,6 +3080,100 @@ impl WallPortalApp {
                 }
             }
 }
+}
+
+const FACE_CONNECTIONS: &[&[usize]] = &[
+    &[10, 338, 297, 332, 284, 251, 389, 356, 454, 323, 361, 288, 397, 365, 379, 378, 400, 377, 152, 148, 176, 149, 150, 136, 172, 58, 132, 93, 234, 127, 162, 21, 54, 103, 67, 109, 10],
+    &[33, 7, 163, 144, 145, 153, 154, 155, 133, 33],
+    &[263, 249, 390, 373, 374, 380, 381, 382, 362, 263],
+    &[70, 63, 105, 66, 107, 55, 65, 52, 53, 46],
+    &[300, 293, 334, 296, 336, 285, 295, 282, 283, 276],
+    &[168, 6, 197, 195, 5, 4, 1, 19, 94, 2],
+    &[78, 191, 80, 81, 82, 13, 312, 311, 310, 415, 308, 324, 318, 402, 317, 14, 87, 178, 88, 95, 78],
+    &[61, 185, 40, 39, 37, 0, 267, 269, 270, 409, 291, 375, 321, 405, 314, 17, 84, 181, 91, 146, 61],
+];
+
+fn debug_canvas(ui: &mut egui::Ui) -> (Rect, egui::Painter) {
+    let width = ui.available_width().max(120.0);
+    let height = (width * 0.75).clamp(110.0, 220.0);
+    let (rect, _) = ui.allocate_exact_size(EguiVec2::new(width, height), egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 4.0, Color32::from_rgb(16, 17, 19));
+    (rect.shrink(6.0), painter)
+}
+
+fn draw_face_skeleton(ui: &mut egui::Ui, dbg: Option<&FaceDebugSnapshot>) {
+    let (rect, painter) = debug_canvas(ui);
+    let Some(dbg) = dbg else {
+        painter.text(rect.left_top(), egui::Align2::LEFT_TOP, "Схема лица: нет данных", FontId::monospace(10.0), Color32::from_rgb(120, 130, 120));
+        return;
+    };
+    let count = dbg.packet.count as usize;
+    let points = &dbg.packet.points;
+    if dbg.received_at.elapsed() > Duration::from_millis(800) || count == 0 || points.len() < count * 2 {
+        painter.text(rect.left_top(), egui::Align2::LEFT_TOP, "Схема лица: нет свежих данных", FontId::monospace(10.0), Color32::from_rgb(229, 160, 64));
+        return;
+    }
+    let point = |i: usize| -> Option<Pos2> {
+        if i >= count {
+            return None;
+        }
+        let x = points[i * 2] as f32 / 255.0;
+        let y = points[i * 2 + 1] as f32 / 255.0;
+        Some(Pos2::new(rect.min.x + x * rect.width(), rect.min.y + y * rect.height()))
+    };
+    let stroke = Stroke::new(1.0_f32, Color32::from_rgb(108, 196, 225));
+    for chain in FACE_CONNECTIONS {
+        for pair in chain.windows(2) {
+            if let (Some(a), Some(b)) = (point(pair[0]), point(pair[1])) {
+                painter.line_segment([a, b], stroke);
+            }
+        }
+    }
+    let mut eye_x = 0.0f32;
+    let mut eye_y = 0.0f32;
+    let mut eye_n = 0u32;
+    for idx in [33, 133, 362, 263] {
+        if let Some(p) = point(idx) {
+            eye_x += p.x;
+            eye_y += p.y;
+            eye_n += 1;
+        }
+    }
+    if eye_n > 0 {
+        let eye = Pos2::new(eye_x / eye_n as f32, eye_y / eye_n as f32);
+        painter.circle_filled(eye, 4.0, Color32::from_rgb(229, 160, 64));
+        painter.circle_stroke(eye, 7.0, Stroke::new(1.0, Color32::from_rgba_unmultiplied(229, 160, 64, 140)));
+    }
+    painter.text(
+        rect.left_top() + EguiVec2::new(2.0, 2.0),
+        egui::Align2::LEFT_TOP,
+        format!("Лицо · {} точек · возраст {} мс", count, dbg.received_at.elapsed().as_millis()),
+        FontId::monospace(9.5),
+        Color32::from_rgb(150, 165, 150),
+    );
+}
+
+fn draw_marker_squares(ui: &mut egui::Ui, markers: &[MarkerDebug], at: Option<Instant>) {
+    let (rect, painter) = debug_canvas(ui);
+    let fresh = at.is_some_and(|t| t.elapsed() < Duration::from_millis(800));
+    if !fresh {
+        painter.text(rect.left_top(), egui::Align2::LEFT_TOP, "Схема меток: нет данных", FontId::monospace(10.0), Color32::from_rgb(120, 130, 120));
+        return;
+    }
+    for m in markers {
+        let mut pts = [Pos2::ZERO; 4];
+        for (i, c) in m.corners.iter().enumerate() {
+            pts[i] = Pos2::new(rect.min.x + c[0] * rect.width(), rect.min.y + c[1] * rect.height());
+        }
+        painter.add(egui::Shape::convex_polygon(
+            pts.to_vec(),
+            Color32::from_rgba_unmultiplied(76, 195, 138, 35),
+            Stroke::new(1.5, Color32::from_rgb(76, 195, 138)),
+        ));
+        painter.text(pts[0] + EguiVec2::new(3.0, 3.0), egui::Align2::LEFT_TOP, format!("#{}", m.id), FontId::monospace(11.0), Color32::from_rgb(229, 160, 64));
+    }
+    painter.text(rect.left_top() + EguiVec2::new(2.0, 2.0), egui::Align2::LEFT_TOP, format!("Метки · найдено {}/4", markers.len()), FontId::monospace(9.5), Color32::from_rgb(150, 165, 150));
 }
 
 /// Keeps an input crop rectangle inside the unit stage with a usable size.

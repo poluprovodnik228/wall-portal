@@ -27,6 +27,7 @@ class PoseTcpClient(
     private val port: Int = 3445,
 ) {
     private val latest = LatestValue<PosePacket>()
+    private val latestDebug = LatestValue<ByteArray>()
     private val running = AtomicBoolean(false)
     private val sent = AtomicLong(0)
     private val overwritten = AtomicLong(0)
@@ -68,6 +69,10 @@ class PoseTcpClient(
         }
     }
 
+    fun sendDebug(frame: ByteArray) {
+        latestDebug.set(frame)
+    }
+
     @Synchronized
     private fun closeSocket() {
         connected = false
@@ -105,11 +110,17 @@ class PoseTcpClient(
             val s = socket ?: continue
             try {
                 val packet = latest.take(50)
+                val debugFrame = latestDebug.take(0)
                 val out = s.getOutputStream()
                 if (packet != null) {
                     out.write(packet.encode())
-                    out.flush()
                     sent.incrementAndGet()
+                }
+                if (debugFrame != null) {
+                    out.write(debugFrame)
+                }
+                if (packet != null || debugFrame != null) {
+                    out.flush()
                 }
                 val nowUs = SystemClock.elapsedRealtimeNanos() / 1000L
                 if (nowUs - lastPingUs >= PING_INTERVAL_US) {

@@ -17,10 +17,12 @@ import com.google.mediapipe.tasks.vision.facelandmarker.FaceLandmarkerResult
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.math.roundToInt
 
 data class FaceObservation(
     val faceFound: Boolean,
     val matrix: FloatArray?,
+    val landmarks: ByteArray?,
     val captureTimestampUs: Long,
     val timestampMs: Long,
     val inferenceMs: Float,
@@ -208,10 +210,23 @@ class FaceTracker(
         val matrixOptional = result.facialTransformationMatrixes()
         val matrices = if (matrixOptional.isPresent) matrixOptional.get() else emptyList()
         val matrix = if (matrices.isNotEmpty()) matrices[0].copyOf() else null
-        val found = result.faceLandmarks().isNotEmpty() && matrix != null
+        val face = result.faceLandmarks().firstOrNull()
+        val landmarks = if (face != null) {
+            val n = minOf(face.size, 478)
+            val out = ByteArray(n * 2)
+            for (i in 0 until n) {
+                val lm = face[i]
+                out[i * 2] = (lm.x().coerceIn(0f, 1f) * 255f).roundToInt().toByte()
+                out[i * 2 + 1] = (lm.y().coerceIn(0f, 1f) * 255f).roundToInt().toByte()
+            }
+            out
+        } else {
+            null
+        }
+        val found = face != null && matrix != null
         val timestampMs = result.timestampMs()
         handler.post {
-            finish(found, matrix, timestampMs, inferenceMs, null)
+            finish(found, matrix, landmarks, timestampMs, inferenceMs, null)
         }
     }
 
@@ -225,13 +240,14 @@ class FaceTracker(
             0.0
         }
         handler.post {
-            finish(false, null, lastTimestampMs, inferenceMs, error.message ?: "inference error")
+            finish(false, null, null, lastTimestampMs, inferenceMs, error.message ?: "inference error")
         }
     }
 
     private fun finish(
         found: Boolean,
         matrix: FloatArray?,
+        landmarks: ByteArray?,
         timestampMs: Long,
         inferenceMs: Double,
         error: String?,
@@ -270,6 +286,7 @@ class FaceTracker(
                 FaceObservation(
                     faceFound = found,
                     matrix = matrix,
+                    landmarks = landmarks,
                     captureTimestampUs = frame.timestampUs,
                     timestampMs = timestampMs,
                     inferenceMs = inferenceMs.toFloat(),

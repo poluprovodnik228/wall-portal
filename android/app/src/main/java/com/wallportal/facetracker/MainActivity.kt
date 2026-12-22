@@ -48,6 +48,8 @@ class MainActivity : Activity() {
     private var faceTracker: FaceTracker? = null
     private val trackerRunning = AtomicBoolean(false)
     private val sequence = AtomicInteger(0)
+    private val debugSequence = AtomicInteger(0)
+    @Volatile private var lastDebugSentUs = 0L
     private var resumeTrackingOnStart = false
 
     @Volatile private var calibration = CalibrationConfig()
@@ -116,6 +118,18 @@ class MainActivity : Activity() {
                 inferenceFpsX10 = (observation.inferenceFps * 10f).roundToInt().coerceIn(0, 65535),
             )
             tcp.sendLatest(packet)
+            if (nowUs - lastDebugSentUs >= 80_000L) {
+                lastDebugSentUs = nowUs
+                val debugFlags = if (found && observation.landmarks != null) 1 else 0
+                tcp.sendDebug(
+                    PosePacket.encodeDebug(
+                        debugSequence.incrementAndGet(),
+                        observation.captureTimestampUs,
+                        debugFlags,
+                        observation.landmarks,
+                    ),
+                )
+            }
 
             uiFaceFound = geometryValid
             uiInferenceMs = observation.inferenceMs

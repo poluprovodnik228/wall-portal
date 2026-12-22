@@ -714,6 +714,18 @@
       wsSend({ type: 'command', command: cmd });
     }
 
+    let lastMarkerDebugAt = 0;
+    function sendDebugMarkers(markers, w, h) {
+      const now = performance.now();
+      if (now - lastMarkerDebugAt < 90) return;
+      lastMarkerDebugAt = now;
+      const list = markers.map((m) => ({
+        id: m.id,
+        corners: m.corners.map(([x, y]) => [x / w, y / h]),
+      }));
+      wsSend({ type: 'debug', markers: list });
+    }
+
     // ---------- Phone-side mapping ----------
     const mapPad = document.getElementById('map-pad');
     const mapDots = [...document.querySelectorAll('.map-dot')];
@@ -1877,6 +1889,7 @@
                 Math.abs(pose.x) > 5 || Math.abs(pose.y) > 5)) {
               pose = null;
             }
+            sendDebugMarkers(uniqMarkers, detW, detH);
             lastMarkers = uniqMarkers.length >= 3 ? uniqMarkers : null;
             lastMarkersW = detW;
             lastMarkersH = detH;

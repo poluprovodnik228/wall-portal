@@ -54,6 +54,26 @@ class PosePacketTest {
     }
 
     @Test
+    fun encodeDebugFaceMeshMatchesRustLayout() {
+        val points = ByteArray(478 * 2) { i -> (i % 251).toByte() }
+        val frame = PosePacket.encodeDebug(9, 1_500_000L, 1, points)
+        assertEquals(8 + 20 + 956, frame.size)
+        assertArrayEquals("WPF1".toByteArray(Charsets.US_ASCII), frame.copyOfRange(0, 4))
+        assertEquals(PosePacket.TYPE_DEBUG, frame[5].toInt())
+        val buf = ByteBuffer.wrap(frame).order(ByteOrder.LITTLE_ENDIAN)
+        buf.position(6)
+        assertEquals(976, buf.short.toInt() and 0xffff)
+        assertEquals(9, buf.int)
+        assertEquals(1_500_000L, buf.long)
+        assertEquals(1, buf.int)
+        assertEquals(478, buf.short.toInt() and 0xffff)
+        assertEquals(0, buf.short.toInt())
+        val rest = ByteArray(956)
+        buf.get(rest)
+        assertArrayEquals(points, rest)
+    }
+
+    @Test
     fun flagsAndPingPongFrames() {
         val packet = sample()
         assertTrue(packet.faceValid())
