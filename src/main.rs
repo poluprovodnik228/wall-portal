@@ -8,7 +8,7 @@ mod renderer;
 mod scenes;
 mod tracker_server;
 
-use android_face_server::{AndroidFaceServer, FaceDebugSnapshot, FaceSnapshot};
+use android_face_server::{AndroidFaceServer, FaceDebugSnapshot, FaceSnapshot, DEBUG_FLAG_BODY};
 use bluemap::load_bluemap_assets;
 use egui::{Color32, FontId, Pos2, Rect, Stroke, Vec2 as EguiVec2};
 use glam::{Vec2, Vec3};
@@ -3149,15 +3149,23 @@ fn debug_canvas_aspect(ui: &mut egui::Ui, aspect: Option<f32>) -> (Rect, egui::P
     (rect, painter)
 }
 
-fn draw_face_monitor(
-    ui: &mut egui::Ui,
+const BODY_CONNECTIONS: &[(usize, usize)] = &[
+    (0, 2), (0, 5), (2, 7), (5, 8), (2, 5),
+    (7, 11), (8, 12), (11, 12),
+    (11, 13), (13, 15), (12, 14), (14, 16),
+    (11, 23), (12, 24), (23, 24),
+    (23, 25), (25, 27), (24, 26), (26, 28),
+    (27, 29), (29, 31), (28, 30), (30, 32),
+];
+
+fn paint_face_canvas(
+    painter: &egui::Painter,
+    rect: Rect,
     texture: Option<&egui::TextureHandle>,
-    dims: Option<(usize, usize)>,
     debug: Option<&FaceDebugSnapshot>,
     preview_fresh: bool,
+    large: bool,
 ) {
-    let aspect = dims.map(|(w, h)| w as f32 / h.max(1) as f32);
-    let (rect, painter) = debug_canvas_aspect(ui, aspect);
     let has_image = preview_fresh && texture.is_some();
     if let (true, Some(tex)) = (has_image, texture) {
         painter.image(
@@ -3171,7 +3179,7 @@ fn draw_face_monitor(
             rect.left_top() + EguiVec2::new(4.0, 4.0),
             egui::Align2::LEFT_TOP,
             "Камера телефона: нет данных",
-            FontId::monospace(10.0),
+            FontId::monospace(if large { 14.0 } else { 10.0 }),
             Color32::from_rgb(150, 160, 150),
         );
     }
@@ -3184,6 +3192,7 @@ fn draw_face_monitor(
     if let Some(dbg) = fresh_debug {
         let count = dbg.packet.count as usize;
         let points = &dbg.packet.points;
+        let is_body = dbg.packet.flags & DEBUG_FLAG_BODY != 0;
         let point = |i: usize| -> Option<Pos2> {
             if i >= count {
                 return None;
@@ -3192,45 +3201,96 @@ fn draw_face_monitor(
             let y = points[i * 2 + 1] as f32 / 255.0;
             Some(Pos2::new(rect.min.x + x * rect.width(), rect.min.y + y * rect.height()))
         };
-        let stroke = Stroke::new(1.2_f32, Color32::from_rgb(108, 210, 235));
-        for chain in FACE_CONNECTIONS {
-            for pair in chain.windows(2) {
-                if let (Some(a), Some(b)) = (point(pair[0]), point(pair[1])) {
+        let (stroke, label, color) = if is_body {
+            (
+                Stroke::new(if large { 2.2 } else { 1.4 }, Color32::from_rgb(245, 166, 70)),
+                format!("Тело · предсказание · {} точек", count),
+                Color32::from_rgb(245, 190, 120),
+            )
+        } else {
+            (
+                Stroke::new(if large { 1.8 } else { 1.2 }, Color32::from_rgb(108, 210, 235)),
+                format!("Лицо · {} точек", count),
+                Color32::from_rgb(220, 230, 220),
+            )
+        };
+        if is_body {
+            for &(a_idx, b_idx) in BODY_CONNECTIONS {
+                if let (Some(a), Some(b)) = (point(a_idx), point(b_idx)) {
                     painter.line_segment([a, b], stroke);
                 }
             }
-        }
-        let mut eye_x = 0.0f32;
-        let mut eye_y = 0.0f32;
-        let mut eye_n = 0u32;
-        for idx in [33, 133, 362, 263] {
-            if let Some(p) = point(idx) {
-                eye_x += p.x;
-                eye_y += p.y;
-                eye_n += 1;
+            for i in 0..count {
+                if let Some(p) = point(i) {
+                    painter.circle_filled(p, if large { 2.8 } else { 1.8 }, color);
+                }
+            }
+            // Approximate head/eye marker from the pose's eye points.
+            if let (Some(a), Some(b)) = (point(2), point(5)) {
+                let eye = Pos2::new((a.x + b.x) * 0.5, (a.y + b.y) * 0.5);
+                painter.circle_filled(eye, if large { 7.0 } else { 4.0 }, Color32::from_rgb(255, 205, 110));
+                painter.circle_stroke(
+                    eye,
+                    if large { 14.0 } else { 7.0 },
+                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(245, 190, 120, 170)),
+                );
+            }
+        } else {
+            for chain in FACE_CONNECTIONS {
+                for pair in chain.windows(2) {
+                    if let (Some(a), Some(b)) = (point(pair[0]), point(pair[1])) {
+                        painter.line_segment([a, b], stroke);
+                    }
+                }
+            }
+            let mut eye_x = 0.0f32;
+            let mut eye_y = 0.0f32;
+            let mut eye_n = 0u32;
+            for idx in [33, 133, 362, 263] {
+                if let Some(p) = point(idx) {
+                    eye_x += p.x;
+                    eye_y += p.y;
+                    eye_n += 1;
+                }
+            }
+            if eye_n > 0 {
+                let eye = Pos2::new(eye_x / eye_n as f32, eye_y / eye_n as f32);
+                painter.circle_filled(eye, if large { 6.0 } else { 4.0 }, Color32::from_rgb(229, 160, 64));
+                painter.circle_stroke(
+                    eye,
+                    if large { 11.0 } else { 7.0 },
+                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(229, 160, 64, 160)),
+                );
             }
         }
-        if eye_n > 0 {
-            let eye = Pos2::new(eye_x / eye_n as f32, eye_y / eye_n as f32);
-            painter.circle_filled(eye, 4.0, Color32::from_rgb(229, 160, 64));
-            painter.circle_stroke(eye, 7.0, Stroke::new(1.0, Color32::from_rgba_unmultiplied(229, 160, 64, 160)));
-        }
         painter.text(
-            rect.left_top() + EguiVec2::new(4.0, 4.0),
+            rect.left_top() + EguiVec2::new(6.0, 6.0),
             egui::Align2::LEFT_TOP,
-            format!("Лицо · {} точек", count),
-            FontId::monospace(9.5),
-            Color32::from_rgb(220, 230, 220),
+            label,
+            FontId::monospace(if large { 14.0 } else { 9.5 }),
+            color,
         );
     } else if !has_image {
         painter.text(
-            rect.left_top() + EguiVec2::new(4.0, 20.0),
+            rect.left_top() + EguiVec2::new(4.0, if large { 28.0 } else { 20.0 }),
             egui::Align2::LEFT_TOP,
-            "Схема лица: нет свежих данных",
-            FontId::monospace(9.5),
+            "Схема: нет свежих данных",
+            FontId::monospace(if large { 13.0 } else { 9.5 }),
             Color32::from_rgb(229, 160, 64),
         );
     }
+}
+
+fn draw_face_monitor(
+    ui: &mut egui::Ui,
+    texture: Option<&egui::TextureHandle>,
+    dims: Option<(usize, usize)>,
+    debug: Option<&FaceDebugSnapshot>,
+    preview_fresh: bool,
+) {
+    let aspect = dims.map(|(w, h)| w as f32 / h.max(1) as f32);
+    let (rect, painter) = debug_canvas_aspect(ui, aspect);
+    paint_face_canvas(&painter, rect, texture, debug, preview_fresh, false);
 }
 
 fn draw_marker_squares(ui: &mut egui::Ui, markers: &[MarkerDebug], at: Option<Instant>) {
