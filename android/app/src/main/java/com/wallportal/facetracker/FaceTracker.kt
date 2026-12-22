@@ -14,6 +14,7 @@ import com.google.mediapipe.tasks.core.Delegate
 import com.google.mediapipe.tasks.vision.core.RunningMode
 import com.google.mediapipe.tasks.vision.facedetector.FaceDetector
 import com.google.mediapipe.tasks.vision.facelandmarker.FaceLandmarker
+import com.google.mediapipe.tasks.vision.poselandmarker.PoseLandmarker
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
@@ -31,6 +32,9 @@ data class FaceObservation(
     val cameraFps: Float,
     /** Magnification of the face crop relative to the full frame (for 3D pose scale). */
     val poseScale: Float,
+    /** Face lost; 33-point body fallback is available for the preview. */
+    val bodyFound: Boolean = false,
+    val bodyLandmarks: ByteArray? = null,
 )
 
 /**
@@ -98,6 +102,7 @@ class FaceTracker(
     // Only touched on handler thread.
     private var detector: FaceDetector? = null
     private var landmarker: FaceLandmarker? = null
+    private var poseLandmarker: PoseLandmarker? = null
     private var delegateName = "none"
     private var usingGpu = false
     private var fpsWindowStartMs = 0L
@@ -106,6 +111,10 @@ class FaceTracker(
     private var lastStageLogMs = 0L
     private var lastStageFound = false
     private var lastVideoTimestampMs = 0L
+    private var lastPoseTimestampMs = 0L
+    private var lastPoseRunMs = 0L
+    private var lastBodyLandmarks: ByteArray? = null
+    private var lastBodyAtMs = 0L
 
     private var activeCrop: CropSpec? = null
     private var lastDetectMs = 0L
@@ -170,6 +179,10 @@ class FaceTracker(
             return
         }
         lastVideoTimestampMs = 0L
+        lastPoseTimestampMs = 0L
+        lastPoseRunMs = 0L
+        lastBodyLandmarks = null
+        lastBodyAtMs = 0L
         activeCrop = null
         lastGood = null
         consecutiveMisses = 0
@@ -230,6 +243,30 @@ class FaceTracker(
                 .setOutputFacialTransformationMatrixes(true)
                 .build(),
         )
+        // Optional body fallback. Missing pose model or init failure must not
+        // disable face tracking.
+        poseLandmarker = try {
+            context.assets.open(POSE_MODEL_ASSET).use { }
+            val poseBase = BaseOptions.builder()
+                .setModelAssetPath(POSE_MODEL_ASSET)
+                .setDelegate(Delegate.CPU)
+                .build()
+            PoseLandmarker.createFromOptions(
+                context,
+                PoseLandmarker.PoseLandmarkerOptions.builder()
+                    .setBaseOptions(poseBase)
+                    .setRunningMode(RunningMode.VIDEO)
+                    .setNumPoses(1)
+                    .setMinPoseDetectionConfidence(0.3f)
+                    .setMinPosePresenceConfidence(0.3f)
+                    .setMinTrackingConfidence(0.3f)
+                    .setOutputSegmentationMasks(false)
+                    .build(),
+            )
+        } catch (e: Throwable) {
+            Log.w(TAG, "Pose fallback unavailable: ${e.message ?: e.javaClass.simpleName}")
+            null
+        }
     }
 
     /**
@@ -406,6 +443,9 @@ class FaceTracker(
         var errorMsg: String? = null
         var stageBox: String = "none"
         var stageLm: String = "not-run"
+        var stageBody: String = "off"
+        var bodyFound = false
+        var bodyLandmarks: ByteArray? = null
         var detMs = 0f
         var lmMs = 0f
         try {
@@ -564,6 +604,33 @@ class FaceTracker(
                     lastDetectMs = 0L
                 }
             }
+            if (!found) {
+                val poseNow = SystemClock.elapsedRealtime()
+                val pose = poseLandmarker
+                if (pose != null && poseNow - lastPoseRunMs >= POSE_INTERVAL_MS) {
+                    lastPoseRunMs = poseNow
+                    val detected = detectBodyPose(pose, bitmap, frame.timestampUs, fullW, fullH)
+                    if (detected != null) {
+                        lastBodyLandmarks = detected
+                        lastBodyAtMs = SystemClock.elapsedRealtime()
+                    }
+                }
+                val heldBody = lastBodyLandmarks
+                if (heldBody != null && poseNow - lastBodyAtMs <= BODY_HOLD_MS) {
+                    bodyFound = true
+                    bodyLandmarks = heldBody
+                    val predictedCrop = bodyCrop(heldBody, fullW, fullH)
+                    if (predictedCrop != null) {
+                        activeCrop = predictedCrop
+                        lastDetectMs = 0L
+                        stageBody = "body=${heldBody.size / 2} crop=${predictedCrop.side}@${predictedCrop.x0},${predictedCrop.y0}"
+                    } else {
+                        stageBody = "body=${heldBody.size / 2}"
+                    }
+                } else if (heldBody != null) {
+                    stageBody = "stale"
+                }
+            }
         } catch (e: Throwable) {
             errorMsg = e.message ?: e.javaClass.simpleName
             if (usingGpu) {
@@ -595,7 +662,7 @@ class FaceTracker(
                 TAG,
                 "stage delegate=$delegateName full=${fullFrameW}x$fullFrameH " +
                     "det=${"%.1f".format(detMs)}ms lm=${"%.1f".format(lmMs)}ms box=$stageBox " +
-                    "lm=[$stageLm] found=$found held=$held matrix=${matrix != null} " +
+                    "lm=[$stageLm] found=$found held=$held body=[$stageBody] matrix=${matrix != null} " +
                     "scale=${"%.2f".format(poseScale)} err=${errorMsg ?: ""}",
             )
         }
@@ -624,10 +691,72 @@ class FaceTracker(
                     inferenceFps = lastInferenceFps,
                     cameraFps = frame.cameraFps,
                     poseScale = poseScale,
+                    bodyFound = bodyFound,
+                    bodyLandmarks = bodyLandmarks,
                 ),
             )
         }
         schedule()
+    }
+
+    private fun detectBodyPose(
+        pose: PoseLandmarker,
+        bitmap: Bitmap,
+        timestampUs: Long,
+        fullW: Int,
+        fullH: Int,
+    ): ByteArray? {
+        val scale = minOf(1f, DETECTOR_MAX_SIDE / fullW.toFloat(), DETECTOR_MAX_SIDE / fullH.toFloat())
+        val w = (fullW * scale).roundToInt().coerceAtLeast(1)
+        val h = (fullH * scale).roundToInt().coerceAtLeast(1)
+        // Always use a separate bitmap: MPImage.close() recycles the wrapped
+        // bitmap, and the original frame is still owned by processNext().
+        val poseBitmap = Bitmap.createScaledBitmap(bitmap, w, h, true)
+        val ts = maxOf(timestampUs / 1000L, lastPoseTimestampMs + 1L)
+        lastPoseTimestampMs = ts
+        val mp = BitmapImageBuilder(poseBitmap).build()
+        val result = try {
+            pose.detectForVideo(mp, ts)
+        } finally {
+            mp.close()
+        }
+        val body = result.landmarks().firstOrNull() ?: return null
+        if (body.isEmpty()) return null
+        val n = minOf(body.size, MAX_BODY_LANDMARKS)
+        val pts = ByteArray(n * 2)
+        for (i in 0 until n) {
+            val p = body[i]
+            pts[i * 2] = (p.x().coerceIn(0f, 1f) * 255f).roundToInt().toByte()
+            pts[i * 2 + 1] = (p.y().coerceIn(0f, 1f) * 255f).roundToInt().toByte()
+        }
+        return pts
+    }
+
+    /**
+     * Body pose provides a coarse head ROI while the face is missing. That
+     * both shows a body skeleton and lets the face detector reacquire faster.
+     */
+    private fun bodyCrop(body: ByteArray, fullW: Int, fullH: Int): CropSpec? {
+        val count = body.size / 2
+        if (count < 13) return null
+        fun nx(i: Int): Float = (body[i * 2].toInt() and 0xff) / 255f
+        fun ny(i: Int): Float = (body[i * 2 + 1].toInt() and 0xff) / 255f
+        val headIds = intArrayOf(0, 2, 5, 7, 8)
+        var sumX = 0f
+        var sumY = 0f
+        for (i in headIds) {
+            sumX += nx(i)
+            sumY += ny(i)
+        }
+        val cx = (sumX / headIds.size) * fullW
+        val cy = (sumY / headIds.size) * fullH
+        val shoulder = hypot((nx(11) - nx(12)).toDouble() * fullW, (ny(11) - ny(12)).toDouble() * fullH).toFloat()
+        val minSide = minOf(fullW, fullH)
+        val side = (shoulder * 0.85f).coerceIn(minSide * 0.18f, minSide * 0.45f).toInt().coerceAtLeast(32)
+        if (side > fullW || side > fullH) return null
+        val x0 = (cx - side / 2f).roundToInt().coerceIn(0, fullW - side)
+        val y0 = (cy - side / 2f).roundToInt().coerceIn(0, fullH - side)
+        return CropSpec(x0, y0, side, cx, cy, 0f)
     }
 
     private fun closeModels() {
@@ -645,7 +774,18 @@ class FaceTracker(
         } catch (e: Throwable) {
             Log.w(TAG, "close landmarker failed: ${e.message}")
         }
+        val pose = poseLandmarker
+        poseLandmarker = null
+        try {
+            pose?.close()
+        } catch (e: Throwable) {
+            Log.w(TAG, "close pose failed: ${e.message}")
+        }
         lastVideoTimestampMs = 0L
+        lastPoseTimestampMs = 0L
+        lastPoseRunMs = 0L
+        lastBodyLandmarks = null
+        lastBodyAtMs = 0L
     }
 
     fun stop() {
@@ -669,8 +809,12 @@ class FaceTracker(
         private const val TAG = "WallPortalFace"
         const val MODEL_ASSET = "face_landmarker.task"
         const val DETECTOR_MODEL = "blaze_face_full_range.tflite"
+        const val POSE_MODEL_ASSET = "pose_landmarker_lite.task"
         private const val LANDMARK_INPUT_SIZE = 256
         private const val MAX_LANDMARKS = 478
+        private const val MAX_BODY_LANDMARKS = 33
+        private const val POSE_INTERVAL_MS = 150L
+        private const val BODY_HOLD_MS = 400L
         private const val DETECT_INTERVAL_MS = 300L
         private const val SKELETON_HOLD_MS = 600L
         private const val POSE_HOLD_MS = 400L

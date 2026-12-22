@@ -92,6 +92,10 @@ class MainActivity : Activity() {
             val hasLandmarks = observation.faceFound &&
                 observation.landmarks != null &&
                 observation.landmarks!!.isNotEmpty()
+            val hasBody = !hasLandmarks &&
+                observation.bodyFound &&
+                observation.bodyLandmarks != null &&
+                observation.bodyLandmarks!!.isNotEmpty()
             val hasMatrix = observation.matrix != null
             val pose = if (hasLandmarks && hasMatrix) {
                 try {
@@ -120,7 +124,8 @@ class MainActivity : Activity() {
             }
             val outPose = validPose ?: latestPose
             val flags = (if (geometryValid) PosePacket.FLAG_FACE_VALID else 0) or
-                (if (isCalibrated) PosePacket.FLAG_CALIBRATED else 0)
+                (if (isCalibrated) PosePacket.FLAG_CALIBRATED else 0) or
+                (if (hasBody) PosePacket.FLAG_BODY_VALID else 0)
             val nowUs = SystemClock.elapsedRealtimeNanos() / 1000L
             val seq = sequence.incrementAndGet()
             val packet = PosePacket(
@@ -141,14 +146,21 @@ class MainActivity : Activity() {
             tcp.sendLatest(packet)
             if (nowUs - lastDebugSentUs >= 80_000L) {
                 lastDebugSentUs = nowUs
-                // The skeleton is drawn from landmarks alone; pose matrix is optional.
-                val debugFlags = if (hasLandmarks) 1 else 0
+                // Face mesh has priority; when the face is missing the body
+                // skeleton is sent so the laptop can show a fallback and keep
+                // the eye position briefly predicted.
+                val debugFlags = when {
+                    hasLandmarks -> PosePacket.DEBUG_FLAG_FACE
+                    hasBody -> PosePacket.DEBUG_FLAG_BODY
+                    else -> 0
+                }
+                val debugPoints = if (hasLandmarks) observation.landmarks else observation.bodyLandmarks
                 tcp.sendDebug(
                     PosePacket.encodeDebug(
                         debugSequence.incrementAndGet(),
                         observation.captureTimestampUs,
                         debugFlags,
-                        observation.landmarks,
+                        debugPoints,
                     ),
                 )
             }
@@ -172,6 +184,7 @@ class MainActivity : Activity() {
                 android.util.Log.i(
                     "WallPortalFace",
                     "face found=$hasLandmarks landmarks=${(observation.landmarks?.size ?: 0) / 2} " +
+                        "body=$hasBody bodyPoints=${(observation.bodyLandmarks?.size ?: 0) / 2} " +
                         "matrix=$hasMatrix poseValid=$geometryValid " +
                         "inference=${"%.1f".format(observation.inferenceMs)}ms " +
                         "inferenceFps=${"%.1f".format(observation.inferenceFps)} " +
