@@ -15,9 +15,11 @@ import android.media.Image
 import android.media.ImageReader
 import android.os.Handler
 import android.os.HandlerThread
+import android.os.SystemClock
 import android.util.Log
 import android.util.Size
 import android.view.Surface
+import android.view.WindowManager
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -32,7 +34,7 @@ class CameraController(
 ) {
     interface Listener {
         /** Takes ownership of [bitmap]. */
-        fun onCameraFrame(bitmap: Bitmap, timestampUs: Long, cameraFps: Float)
+        fun onCameraFrame(bitmap: Bitmap, timestampUs: Long, cameraFps: Float, rotationDegrees: Int)
         fun onCameraStatus(text: String)
     }
 
@@ -53,10 +55,15 @@ class CameraController(
     private var requestedCameraId: String? = null
     private var activeSize: Size? = null
     private var lastFrameTsNs = 0L
+    private var pixelBuffer = IntArray(0)
+    private var frameRotationDegrees = 0
 
     @Volatile private var exposureNs = 0L
     @Volatile private var iso = 0
     @Volatile private var smoothedCameraFps = 0f
+    @Volatile private var captureToArrivalMs = -1f
+    private var diagFrames = 0
+    private var diagWindowStartNs = 0L
 
     fun selectLens(lens: Lens) {
         desiredLens = lens
@@ -85,6 +92,9 @@ class CameraController(
     fun isoValue(): Int = iso
 
     fun cameraFps(): Float = smoothedCameraFps
+
+    /** Sensor timestamp to ImageReader delivery on this device (camera pipeline age). */
+    fun captureToArrivalMs(): Float = captureToArrivalMs
 
     fun activeLens(): Lens = desiredLens
 
@@ -154,21 +164,78 @@ class CameraController(
         }
     }
 
+    private fun computeRotationDegrees(chars: CameraCharacteristics): Int {
+        val sensorOrientation = chars.get(CameraCharacteristics.SENSOR_ORIENTATION) ?: 0
+        val facing = chars.get(CameraCharacteristics.LENS_FACING)
+        val displayRotation = try {
+            @Suppress("DEPRECATION")
+            val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+            @Suppress("DEPRECATION")
+            val rotation = windowManager.defaultDisplay.rotation
+            when (rotation) {
+                Surface.ROTATION_90 -> 90
+                Surface.ROTATION_180 -> 180
+                Surface.ROTATION_270 -> 270
+                else -> 0
+            }
+        } catch (_: Throwable) {
+            0
+        }
+        return if (facing == CameraCharacteristics.LENS_FACING_FRONT) {
+            (sensorOrientation + displayRotation) % 360
+        } else {
+            (sensorOrientation - displayRotation + 360) % 360
+        }
+    }
+
     private fun createCaptureSession(camera: CameraDevice) {
         val chars = manager.getCameraCharacteristics(camera.id)
         val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
             ?: throw IllegalStateException("нет SCALER_STREAM_CONFIGURATION_MAP")
+        val normalRanges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
+            ?.toList()
+            .orEmpty()
+        frameRotationDegrees = computeRotationDegrees(chars)
+        Log.i(
+            TAG,
+            "camera ${camera.id} (${desiredLens.label}) normalFps=$normalRanges rotation=$frameRotationDegrees",
+        )
+        // OnePlus 12 exposes 60 FPS only through a constrained high-speed
+        // session whose surfaces must be preview/encoder surfaces; a YUV
+        // ImageReader is rejected by this HAL. Use the fixed 30 FPS YUV path
+        // (640x480 keeps conversion + Face Landmarker well under one frame).
         val sizes = map.getOutputSizes(ImageFormat.YUV_420_888)?.toList().orEmpty()
         if (sizes.isEmpty()) throw IllegalStateException("нет размеров YUV_420_888")
         val size = chooseSize(sizes)
-        val fpsRange = chooseFpsRange(chars)
+        val fpsRange = chooseNormalFpsRange(normalRanges)
+        createNormalSession(camera, chars, size, fpsRange)
+    }
 
+    private fun makeReader(size: Size): ImageReader {
         val reader = ImageReader.newInstance(size.width, size.height, ImageFormat.YUV_420_888, 2)
         reader.setOnImageAvailableListener({ r -> onImageAvailable(r) }, handler)
+        imageReader?.close()
         imageReader = reader
         activeSize = size
+        return reader
+    }
 
-        val afModes = chars.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES)
+    private fun configureAf(request: CaptureRequest.Builder, chars: CameraCharacteristics) {
+        val afModes = chars.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES) ?: return
+        if (afModes.contains(CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)) {
+            request.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+        } else if (afModes.contains(CaptureRequest.CONTROL_AF_MODE_AUTO)) {
+            request.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO)
+        }
+    }
+
+    private fun createNormalSession(
+        camera: CameraDevice,
+        chars: CameraCharacteristics,
+        size: Size,
+        fpsRange: android.util.Range<Int>,
+    ) {
+        val reader = makeReader(size)
         camera.createCaptureSession(
             listOf<Surface>(reader.surface),
             object : CameraCaptureSession.StateCallback() {
@@ -187,20 +254,15 @@ class CameraController(
                         request.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
                         request.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
                         request.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange)
-                        if (afModes != null) {
-                            if (afModes.contains(CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)) {
-                                request.set(
-                                    CaptureRequest.CONTROL_AF_MODE,
-                                    CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO,
-                                )
-                            } else if (afModes.contains(CaptureRequest.CONTROL_AF_MODE_AUTO)) {
-                                request.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_AUTO)
-                            }
-                        }
+                        configureAf(request, chars)
                         s.setRepeatingRequest(request.build(), captureCallback, handler)
+                        val fpsText = if (fpsRange.lower == fpsRange.upper) {
+                            "фикс. ${fpsRange.lower} FPS"
+                        } else {
+                            "${fpsRange.lower}-${fpsRange.upper} FPS"
+                        }
                         reportStatus(
-                            "Камера: ${desiredLens.label} ${size.width}x${size.height} · " +
-                                "AE range ${fpsRange.lower}-${fpsRange.upper} FPS",
+                            "Камера: ${desiredLens.label} ${size.width}x${size.height} · обычный режим $fpsText",
                         )
                     } catch (e: Throwable) {
                         reportStatus("Не удалось запустить камеру: ${e.message ?: e.javaClass.simpleName}")
@@ -245,9 +307,27 @@ class CameraController(
         } ?: return
         try {
             val timestampNs = image.timestamp
+            val arrivalNs = SystemClock.elapsedRealtimeNanos()
+            captureToArrivalMs = ((arrivalNs - timestampNs) / 1_000_000f).coerceAtLeast(0f)
             val fps = updateFps(timestampNs)
-            val bitmap = YuvConverter.toBitmap(image)
-            listener.onCameraFrame(bitmap, timestampNs / 1000L, fps)
+            if (diagWindowStartNs == 0L) diagWindowStartNs = arrivalNs
+            diagFrames += 1
+            val diagElapsed = arrivalNs - diagWindowStartNs
+            if (diagElapsed >= 1_000_000_000L) {
+                Log.i(
+                    TAG,
+                    "cam fps=${"%.1f".format(diagFrames * 1_000_000_000f / diagElapsed)} " +
+                        "captureToArrival=${"%.1f".format(captureToArrivalMs)}ms " +
+                        "exposure=${"%.1f".format(exposureMs())}ms iso=$iso " +
+                        "size=${image.width}x${image.height}",
+                )
+                diagFrames = 0
+                diagWindowStartNs = arrivalNs
+            }
+            val pixelCount = image.width * image.height
+            if (pixelBuffer.size != pixelCount) pixelBuffer = IntArray(pixelCount)
+            val bitmap = YuvConverter.toBitmap(image, pixelBuffer)
+            listener.onCameraFrame(bitmap, timestampNs / 1000L, fps, frameRotationDegrees)
         } catch (e: Throwable) {
             Log.w(TAG, "camera frame conversion failed: ${e.message}")
         } finally {
@@ -276,7 +356,11 @@ class CameraController(
     }
 
     private fun chooseSize(sizes: List<Size>): Size {
-        val preferred = listOf(Size(1280, 720), Size(960, 540), Size(640, 480))
+        // 640x480 keeps per-frame YUV conversion and Face Landmarker fast enough
+        // to process every 30 FPS frame on the phone; 1280x720 was the bottleneck
+        // (7-15 FPS with growing capture-to-send age). Larger sizes remain as a
+        // fallback only when the small ones are not offered.
+        val preferred = listOf(Size(640, 480), Size(720, 480), Size(960, 540), Size(1280, 720))
         preferred.firstOrNull { p -> sizes.any { it.width == p.width && it.height == p.height } }?.let {
             return it
         }
@@ -287,16 +371,17 @@ class CameraController(
             ?: throw IllegalStateException("нет подходящего размера камеры")
     }
 
-    private fun chooseFpsRange(chars: CameraCharacteristics): android.util.Range<Int> {
-        val ranges = chars.get(CameraCharacteristics.CONTROL_AE_AVAILABLE_TARGET_FPS_RANGES)
-            ?.toList()
-            .orEmpty()
+    private fun chooseNormalFpsRange(ranges: List<android.util.Range<Int>>): android.util.Range<Int> {
         if (ranges.isEmpty()) return android.util.Range(15, 30)
-        // Prefer 60 FPS with the smallest upper bound above 60, and among equal
-        // upper bounds the largest minimum (e.g. [60,60] over [30,60]).
-        val atLeast60 = ranges.filter { it.upper >= 60 }
-            .minWithOrNull(compareBy<android.util.Range<Int>> { it.upper }.thenByDescending { it.lower })
-        return atLeast60 ?: ranges.maxByOrNull { it.upper } ?: android.util.Range(15, 30)
+        // Prefer a fixed range (e.g. [30,30]) so low light cannot silently drop
+        // the camera to 15 FPS. Never pick fixed rates above 60 here.
+        val fixed = ranges.filter { it.lower == it.upper && it.upper <= 60 }
+            .maxByOrNull { it.upper }
+        if (fixed != null) return fixed
+        val capped = ranges.filter { it.upper <= 60 }
+        return capped.maxWithOrNull(
+            compareBy<android.util.Range<Int>> { it.upper }.thenBy { it.lower },
+        ) ?: ranges.minByOrNull { it.upper } ?: android.util.Range(15, 30)
     }
 
     private fun closeInternal() {
@@ -330,9 +415,13 @@ class CameraController(
     }
 }
 
-/** Minimal YUV_420_888 (NV12/NV21/YV12-style planes) to ARGB_8888 conversion. */
+/**
+ * YUV_420_888 (NV12/NV21/YV12-style planes) to ARGB_8888 conversion.
+ * Rows are copied out of the direct ByteBuffers in bulk and two output rows
+ * share one chroma row, avoiding a JNI/bounds-checked get() per pixel.
+ */
 object YuvConverter {
-    fun toBitmap(image: Image): Bitmap {
+    fun toBitmap(image: Image, reusable: IntArray? = null): Bitmap {
         val width = image.width
         val height = image.height
         if (width <= 0 || height <= 0) throw IllegalArgumentException("empty camera frame")
@@ -352,27 +441,76 @@ object YuvConverter {
         val uPixelStride = uPlane.pixelStride
         val vPixelStride = vPlane.pixelStride
 
-        val pixels = IntArray(width * height)
-        var out = 0
-        for (row in 0 until height) {
-            val yRow = row * yRowStride
+        val yRowBytes = ((width - 1) * yPixelStride + 1).coerceAtLeast(1)
+        val uvCols = (width + 1) / 2
+        val uRowBytes = ((uvCols - 1) * uPixelStride + 1).coerceAtLeast(1)
+        val vRowBytes = ((uvCols - 1) * vPixelStride + 1).coerceAtLeast(1)
+        val yRow0 = ByteArray(yRowBytes)
+        val yRow1 = ByteArray(yRowBytes)
+        val uRow = ByteArray(uRowBytes)
+        val vRow = ByteArray(vRowBytes)
+
+        val pixels = if (reusable != null && reusable.size >= width * height) {
+            reusable
+        } else {
+            IntArray(width * height)
+        }
+
+        var row = 0
+        while (row < height) {
+            val hasSecond = row + 1 < height
+            readRow(yBuf, row * yRowStride, yRow0, yRowBytes)
+            if (hasSecond) readRow(yBuf, (row + 1) * yRowStride, yRow1, yRowBytes)
             val uvRow = row / 2
-            val uRowBase = uvRow * uRowStride
-            val vRowBase = uvRow * vRowStride
-            for (col in 0 until width) {
-                val y = yBuf.get(yRow + col * yPixelStride).toInt() and 0xff
+            readRow(uBuf, uvRow * uRowStride, uRow, uRowBytes)
+            readRow(vBuf, uvRow * vRowStride, vRow, vRowBytes)
+            val out0 = row * width
+            val out1 = (row + 1) * width
+
+            var col = 0
+            while (col < width) {
                 val uvCol = col / 2
-                val u = (uBuf.get(uRowBase + uvCol * uPixelStride).toInt() and 0xff) - 128
-                val v = (vBuf.get(vRowBase + uvCol * vPixelStride).toInt() and 0xff) - 128
-                val r = clamp(y + ((1436 * v) shr 10))
-                val g = clamp(y - ((352 * u + 731 * v) shr 10))
-                val b = clamp(y + ((1815 * u) shr 10))
-                pixels[out++] = (0xff shl 24) or (r shl 16) or (g shl 8) or b
+                val u = (uRow[uvCol * uPixelStride].toInt() and 0xff) - 128
+                val v = (vRow[uvCol * vPixelStride].toInt() and 0xff) - 128
+                val rc = (1436 * v) shr 10
+                val gc = -((352 * u + 731 * v) shr 10)
+                val bc = (1815 * u) shr 10
+
+                val y0 = yRow0[col * yPixelStride].toInt() and 0xff
+                pixels[out0 + col] = argb(y0, rc, gc, bc)
+                if (hasSecond) {
+                    val y1 = yRow1[col * yPixelStride].toInt() and 0xff
+                    pixels[out1 + col] = argb(y1, rc, gc, bc)
+                }
+
+                val next = col + 1
+                if (next < width) {
+                    val y0b = yRow0[next * yPixelStride].toInt() and 0xff
+                    pixels[out0 + next] = argb(y0b, rc, gc, bc)
+                    if (hasSecond) {
+                        val y1b = yRow1[next * yPixelStride].toInt() and 0xff
+                        pixels[out1 + next] = argb(y1b, rc, gc, bc)
+                    }
+                }
+                col += 2
             }
+            row += 2
         }
         val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
         bitmap.setPixels(pixels, 0, width, 0, 0, width, height)
         return bitmap
+    }
+
+    private fun readRow(buf: java.nio.ByteBuffer, base: Int, dst: ByteArray, len: Int) {
+        val available = (buf.limit() - base).coerceAtMost(len)
+        if (available > 0) buf.get(base, dst, 0, available)
+    }
+
+    private fun argb(y: Int, rc: Int, gc: Int, bc: Int): Int {
+        val r = clamp(y + rc)
+        val g = clamp(y + gc)
+        val b = clamp(y + bc)
+        return (0xff shl 24) or (r shl 16) or (g shl 8) or b
     }
 
     private fun clamp(v: Int): Int = when {

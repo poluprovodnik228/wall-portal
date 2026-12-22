@@ -137,9 +137,16 @@ class MainActivity : Activity() {
     }
 
     private val cameraListener = object : CameraController.Listener {
-        override fun onCameraFrame(bitmap: Bitmap, timestampUs: Long, cameraFps: Float) {
+        override fun onCameraFrame(
+            bitmap: Bitmap,
+            timestampUs: Long,
+            cameraFps: Float,
+            rotationDegrees: Int,
+        ) {
             val ft = faceTracker
-            val accepted = trackerRunning.get() && ft != null && ft.submit(bitmap, timestampUs, cameraFps)
+            val accepted = trackerRunning.get() &&
+                ft != null &&
+                ft.submit(bitmap, timestampUs, cameraFps, rotationDegrees)
             if (!accepted && !bitmap.isRecycled) {
                 bitmap.recycle()
             }
@@ -436,7 +443,8 @@ class MainActivity : Activity() {
             append(" · ").append(cam?.resolution() ?: "-")
             append(" · ").append(fpsText(cam?.cameraFps() ?: 0f)).append(" FPS")
             append(" · выд. ").append(msText(cam?.exposureMs() ?: -1f)).append(" мс")
-            append(" · ISO ").append(cam?.isoValue() ?: 0).append('\n')
+            append(" · ISO ").append(cam?.isoValue() ?: 0)
+            append(" · конвейер ").append(msText(cam?.captureToArrivalMs() ?: -1f)).append(" мс\n")
             append("Лицо: ").append(if (uiFaceFound) "найдено" else "не найдено")
             append(" · калибровка: ").append(calibrationText).append('\n')
             append("Детект: ").append(msText(uiInferenceMs))

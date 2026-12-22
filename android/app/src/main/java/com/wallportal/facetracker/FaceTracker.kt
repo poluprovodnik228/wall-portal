@@ -10,6 +10,7 @@ import com.google.mediapipe.framework.image.BitmapImageBuilder
 import com.google.mediapipe.framework.image.MPImage
 import com.google.mediapipe.tasks.core.BaseOptions
 import com.google.mediapipe.tasks.core.Delegate
+import com.google.mediapipe.tasks.vision.core.ImageProcessingOptions
 import com.google.mediapipe.tasks.vision.core.RunningMode
 import com.google.mediapipe.tasks.vision.facelandmarker.FaceLandmarker
 import com.google.mediapipe.tasks.vision.facelandmarker.FaceLandmarkerResult
@@ -46,6 +47,7 @@ class FaceTracker(
         val bitmap: Bitmap,
         val timestampUs: Long,
         val cameraFps: Float,
+        val rotationDegrees: Int,
     )
 
     private val thread = HandlerThread("face-tracker").also { it.start() }
@@ -84,9 +86,14 @@ class FaceTracker(
      * Takes ownership of [bitmap]. Returns false only when the tracker is not
      * running; the caller must recycle the bitmap in that case.
      */
-    fun submit(bitmap: Bitmap, timestampUs: Long, cameraFps: Float): Boolean {
+    fun submit(
+        bitmap: Bitmap,
+        timestampUs: Long,
+        cameraFps: Float,
+        rotationDegrees: Int,
+    ): Boolean {
         if (!running.get()) return false
-        val frame = TrackedFrame(bitmap, timestampUs, cameraFps)
+        val frame = TrackedFrame(bitmap, timestampUs, cameraFps, rotationDegrees)
         pending.getAndSet(frame)?.let { replaced ->
             if (!replaced.bitmap.isRecycled) replaced.bitmap.recycle()
             dropped.incrementAndGet()
@@ -122,7 +129,10 @@ class FaceTracker(
         detectStartNs = SystemClock.elapsedRealtimeNanos()
         lastTimestampMs = timestampMs
         try {
-            lm.detectAsync(mpImage, timestampMs)
+            val imageOptions = ImageProcessingOptions.builder()
+                .setRotationDegrees(frame.rotationDegrees)
+                .build()
+            lm.detectAsync(mpImage, imageOptions, timestampMs)
         } catch (e: Throwable) {
             inFlight = false
             inFlightFrame = null
