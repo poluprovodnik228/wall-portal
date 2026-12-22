@@ -924,11 +924,13 @@ impl WallPortalApp {
                     let vel = (new_eye - self.face_prev_eye) / dt;
                     if vel.is_finite() {
                         let clamped = Vec3::new(
-                            vel.x.clamp(-3.0, 3.0),
-                            vel.y.clamp(-2.0, 2.0),
-                            vel.z.clamp(-2.0, 2.0),
+                            vel.x.clamp(-0.8, 0.8),
+                            vel.y.clamp(-0.5, 0.5),
+                            vel.z.clamp(-0.4, 0.4),
                         );
-                        self.face_vel = self.face_vel.lerp(clamped, 0.35);
+                        // Smooth hard: face-mesh pose noise is not real head
+                        // velocity and must not turn into a visible drift.
+                        self.face_vel = self.face_vel.lerp(clamped, 0.2);
                     }
                 }
             }
@@ -945,16 +947,11 @@ impl WallPortalApp {
             self.face_body_prediction = true;
             if let Some(valid_at) = self.face_last_valid_at {
                 let age = valid_at.elapsed().as_secs_f32();
-                if age <= 1.2 {
-                    let dt = age.min(0.7);
-                    let fade = (1.0 - age / 1.2).clamp(0.0, 1.0);
-                    let pred = self.face_last_valid_eye + self.face_vel * dt * fade;
-                    self.target_eye = Vec3::new(
-                        pred.x.clamp(-5.0, 5.0),
-                        pred.y.clamp(-5.0, 5.0),
-                        pred.z.clamp(0.35, 10.0),
-                    );
-                }
+                self.target_eye = predict_eye_from_velocity(
+                    self.face_last_valid_eye,
+                    self.face_vel,
+                    age,
+                );
             }
         } else {
             self.face_body_prediction = false;
@@ -3289,6 +3286,37 @@ const FACE_CONNECTIONS: &[&[usize]] = &[
     &[61, 185, 40, 39, 37, 0, 267, 269, 270, 409, 291, 375, 321, 405, 314, 17, 84, 181, 91, 146, 61],
 ];
 
+/// Very short, bounded extrapolation while the face is missing. The body
+/// fallback gives continuity of the skeleton, not a precise face pose; keep the
+/// predicted eye within a few centimetres and fade it back to the last valid
+/// position instead of letting noisy velocity run away.
+fn predict_eye_from_velocity(last_eye: Vec3, velocity: Vec3, age_secs: f32) -> Vec3 {
+    if !last_eye.is_finite() || !velocity.is_finite() || !age_secs.is_finite() || age_secs <= 0.0 {
+        return Vec3::new(
+            last_eye.x.clamp(-5.0, 5.0),
+            last_eye.y.clamp(-5.0, 5.0),
+            last_eye.z.clamp(0.35, 10.0),
+        );
+    }
+    let horizon = age_secs.min(0.3);
+    let fade = (1.0 - age_secs / 0.6).clamp(0.0, 1.0);
+    if fade <= 0.0 {
+        return last_eye;
+    }
+    let mut offset = velocity * horizon * fade;
+    let max_offset = 0.06; // 6 cm
+    let len = offset.length();
+    if len > max_offset {
+        offset *= max_offset / len;
+    }
+    let p = last_eye + offset;
+    Vec3::new(
+        p.x.clamp(-5.0, 5.0),
+        p.y.clamp(-5.0, 5.0),
+        p.z.clamp(0.35, 10.0),
+    )
+}
+
 fn debug_canvas_aspect(ui: &mut egui::Ui, aspect: Option<f32>) -> (Rect, egui::Painter) {
     let avail = ui.available_width().max(120.0);
     let aspect = aspect.unwrap_or(0.75).clamp(0.4, 2.5);
@@ -4353,5 +4381,29 @@ mod layout_sanitize_tests {
         clamp_input_rect(&mut r2);
         assert!((r2.x + r2.w - 1.0).abs() < 1e-5);
         assert!((r2.y + r2.h - 1.0).abs() < 1e-5);
+    }
+}
+
+#[cfg(test)]
+mod prediction_tests {
+    use super::*;
+
+    #[test]
+    fn prediction_is_bounded_to_six_centimetres() {
+        let last = Vec3::new(0.0, 0.0, 2.0);
+        let p = predict_eye_from_velocity(last, Vec3::new(50.0, 50.0, 50.0), 0.1);
+        assert!(p.is_finite());
+        assert!((p - last).length() <= 0.0601);
+    }
+
+    #[test]
+    fn prediction_fades_back_to_last_valid_position() {
+        let last = Vec3::new(0.2, -0.1, 2.0);
+        let vel = Vec3::new(0.5, 0.3, 0.0);
+        let early = predict_eye_from_velocity(last, vel, 0.1);
+        let late = predict_eye_from_velocity(last, vel, 1.0);
+        assert!((early - last).length() > (late - last).length());
+        assert_eq!(late, last);
+        assert_eq!(predict_eye_from_velocity(last, vel, 0.0), last);
     }
 }
