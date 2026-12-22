@@ -6,6 +6,7 @@ import android.graphics.Bitmap
 import android.graphics.ImageFormat
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraConstrainedHighSpeedCaptureSession
 import android.hardware.camera2.CameraDevice
 import android.hardware.camera2.CameraManager
 import android.hardware.camera2.CaptureRequest
@@ -57,6 +58,8 @@ class CameraController(
     private var lastFrameTsNs = 0L
     private var pixelBuffer = IntArray(0)
     private var frameRotationDegrees = 0
+    private var allowHighSpeed = true
+    private var glReader: GlPreviewReader? = null
 
     @Volatile private var exposureNs = 0L
     @Volatile private var iso = 0
@@ -99,8 +102,9 @@ class CameraController(
     fun activeLens(): Lens = desiredLens
 
     @SuppressLint("MissingPermission")
-    private fun openCamera(lens: Lens) {
+    private fun openCamera(lens: Lens, allowHighSpeed: Boolean = true) {
         closeInternal()
+        this.allowHighSpeed = allowHighSpeed
         if (!running.get()) return
         val wantedFacing = when (lens) {
             Lens.MAIN -> CameraCharacteristics.LENS_FACING_BACK
@@ -198,12 +202,37 @@ class CameraController(
         frameRotationDegrees = computeRotationDegrees(chars)
         Log.i(
             TAG,
-            "camera ${camera.id} (${desiredLens.label}) normalFps=$normalRanges rotation=$frameRotationDegrees",
+            "camera ${camera.id} (${desiredLens.label}) normalFps=$normalRanges rotation=$frameRotationDegrees allowHighSpeed=$allowHighSpeed",
         )
         // OnePlus 12 exposes 60 FPS only through a constrained high-speed
-        // session whose surfaces must be preview/encoder surfaces; a YUV
-        // ImageReader is rejected by this HAL. Use the fixed 30 FPS YUV path
-        // (640x480 keeps conversion + Face Landmarker well under one frame).
+        // session whose surfaces must be preview/encoder surfaces. YUV
+        // ImageReader is rejected; SurfaceTexture + GLES readback is the
+        // public path. Fall back to fixed 30 FPS YUV if anything fails.
+        if (allowHighSpeed) {
+            val choice = chooseHighSpeedChoice(map)
+            if (choice != null) {
+                try {
+                    val gl = GlPreviewReader(
+                        choice.size.width,
+                        choice.size.height,
+                        handler,
+                        object : GlPreviewReader.Listener {
+                            override fun onGlFrame(timestampNs: Long, bitmap: Bitmap) {
+                                deliverFrame(timestampNs, bitmap, SystemClock.elapsedRealtimeNanos())
+                            }
+                        },
+                    )
+                    glReader = gl
+                    activeSize = choice.size
+                    createHighSpeedSession(camera, chars, gl.cameraSurface, choice.size, choice.range)
+                    return
+                } catch (e: Throwable) {
+                    Log.w(TAG, "GL high-speed init failed: ${e.message}")
+                    glReader?.release()
+                    glReader = null
+                }
+            }
+        }
         val sizes = map.getOutputSizes(ImageFormat.YUV_420_888)?.toList().orEmpty()
         if (sizes.isEmpty()) throw IllegalStateException("нет размеров YUV_420_888")
         val size = chooseSize(sizes)
@@ -279,6 +308,103 @@ class CameraController(
         )
     }
 
+    private data class HighSpeedChoice(val size: Size, val range: android.util.Range<Int>)
+
+    private fun chooseHighSpeedChoice(
+        map: android.hardware.camera2.params.StreamConfigurationMap,
+    ): HighSpeedChoice? {
+        val highSizes = map.getHighSpeedVideoSizes()?.toList().orEmpty()
+        if (highSizes.isEmpty()) return null
+        val preferred = listOf(Size(640, 480), Size(720, 480), Size(1280, 720), Size(1920, 1080))
+        for (p in preferred) {
+            val actual = highSizes.firstOrNull { it.width == p.width && it.height == p.height } ?: continue
+            val ranges = map.getHighSpeedVideoFpsRangesFor(actual)?.toList().orEmpty()
+            val chosen = ranges
+                .filter { it.lower <= 60 && it.upper >= 60 }
+                .minWithOrNull(
+                    compareBy<android.util.Range<Int>> { it.upper }.thenByDescending { it.lower },
+                )
+            Log.i(TAG, "high-speed candidate ${actual.width}x${actual.height} ranges=$ranges chosen=$chosen")
+            if (chosen != null) return HighSpeedChoice(actual, chosen)
+        }
+        return null
+    }
+
+    private fun createHighSpeedSession(
+        camera: CameraDevice,
+        chars: CameraCharacteristics,
+        surface: Surface,
+        size: Size,
+        fpsRange: android.util.Range<Int>,
+    ) {
+        camera.createConstrainedHighSpeedCaptureSession(
+            listOf(surface),
+            object : CameraCaptureSession.StateCallback() {
+                override fun onConfigured(s: CameraCaptureSession) {
+                    if (!running.get() || cameraDevice !== camera) {
+                        try {
+                            s.close()
+                        } catch (_: Exception) {
+                        }
+                        return
+                    }
+                    session = s
+                    try {
+                        val highSpeed = s as CameraConstrainedHighSpeedCaptureSession
+                        val request = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
+                        request.addTarget(surface)
+                        request.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+                        request.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+                        request.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange)
+                        configureAf(request, chars)
+                        val burst = highSpeed.createHighSpeedRequestList(request.build())
+                        highSpeed.setRepeatingBurst(burst, captureCallback, handler)
+                        reportStatus(
+                            "Камера: ${desiredLens.label} ${size.width}x${size.height} · " +
+                                "high-speed GL ${fpsRange.lower}-${fpsRange.upper} FPS",
+                        )
+                    } catch (e: Throwable) {
+                        fallbackToNormal("high-speed request: ${e.message ?: e.javaClass.simpleName}")
+                    }
+                }
+
+                override fun onConfigureFailed(s: CameraCaptureSession) {
+                    fallbackToNormal("high-speed configure failed")
+                }
+            },
+            handler,
+        )
+    }
+
+    private fun fallbackToNormal(reason: String) {
+        Log.w(TAG, "falling back to YUV 30 FPS: $reason")
+        val lens = desiredLens
+        closeInternal()
+        if (!running.get()) return
+        reportStatus("High-speed 60 недоступен ($reason) — обычный 30 FPS")
+        openCamera(lens, allowHighSpeed = false)
+    }
+
+    private fun deliverFrame(timestampNs: Long, bitmap: Bitmap, arrivalNs: Long) {
+        captureToArrivalMs = ((arrivalNs - timestampNs) / 1_000_000f).coerceAtLeast(0f)
+        val fps = updateFps(timestampNs)
+        if (diagWindowStartNs == 0L) diagWindowStartNs = arrivalNs
+        diagFrames += 1
+        val diagElapsed = arrivalNs - diagWindowStartNs
+        if (diagElapsed >= 1_000_000_000L) {
+            Log.i(
+                TAG,
+                "cam fps=${"%.1f".format(diagFrames * 1_000_000_000f / diagElapsed)} " +
+                    "captureToArrival=${"%.1f".format(captureToArrivalMs)}ms " +
+                    "exposure=${"%.1f".format(exposureMs())}ms iso=$iso " +
+                    "size=${bitmap.width}x${bitmap.height} highSpeed=${glReader != null}",
+            )
+            diagFrames = 0
+            diagWindowStartNs = arrivalNs
+        }
+        listener.onCameraFrame(bitmap, timestampNs / 1000L, fps, frameRotationDegrees)
+    }
+
     private val captureCallback = object : CameraCaptureSession.CaptureCallback() {
         override fun onCaptureCompleted(
             session: CameraCaptureSession,
@@ -308,26 +434,10 @@ class CameraController(
         try {
             val timestampNs = image.timestamp
             val arrivalNs = SystemClock.elapsedRealtimeNanos()
-            captureToArrivalMs = ((arrivalNs - timestampNs) / 1_000_000f).coerceAtLeast(0f)
-            val fps = updateFps(timestampNs)
-            if (diagWindowStartNs == 0L) diagWindowStartNs = arrivalNs
-            diagFrames += 1
-            val diagElapsed = arrivalNs - diagWindowStartNs
-            if (diagElapsed >= 1_000_000_000L) {
-                Log.i(
-                    TAG,
-                    "cam fps=${"%.1f".format(diagFrames * 1_000_000_000f / diagElapsed)} " +
-                        "captureToArrival=${"%.1f".format(captureToArrivalMs)}ms " +
-                        "exposure=${"%.1f".format(exposureMs())}ms iso=$iso " +
-                        "size=${image.width}x${image.height}",
-                )
-                diagFrames = 0
-                diagWindowStartNs = arrivalNs
-            }
             val pixelCount = image.width * image.height
             if (pixelBuffer.size != pixelCount) pixelBuffer = IntArray(pixelCount)
             val bitmap = YuvConverter.toBitmap(image, pixelBuffer)
-            listener.onCameraFrame(bitmap, timestampNs / 1000L, fps, frameRotationDegrees)
+            deliverFrame(timestampNs, bitmap, arrivalNs)
         } catch (e: Throwable) {
             Log.w(TAG, "camera frame conversion failed: ${e.message}")
         } finally {
@@ -400,6 +510,11 @@ class CameraController(
         } catch (_: Exception) {
         }
         imageReader = null
+        try {
+            glReader?.release()
+        } catch (_: Throwable) {
+        }
+        glReader = null
         activeSize = null
         requestedCameraId = null
         lastFrameTsNs = 0L
