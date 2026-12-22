@@ -4,6 +4,7 @@ import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.ImageFormat
+import android.graphics.Matrix
 import android.hardware.camera2.CameraCaptureSession
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraConstrainedHighSpeedCaptureSession
@@ -395,6 +396,22 @@ class CameraController(
         arrivalNs: Long,
         rotationDegrees: Int,
     ) {
+        // GL frames are already upright. The YUV fallback is raw sensor
+        // orientation, so rotate it here once; every downstream consumer
+        // (MediaPipe, preview, debug landmarks) then shares upright frames.
+        val upright = if (rotationDegrees % 360 != 0) {
+            try {
+                val m = Matrix()
+                m.postRotate(rotationDegrees.toFloat())
+                Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, m, true).also {
+                    if (!bitmap.isRecycled) bitmap.recycle()
+                }
+            } catch (_: Throwable) {
+                bitmap
+            }
+        } else {
+            bitmap
+        }
         captureToArrivalMs = ((arrivalNs - timestampNs) / 1_000_000f).coerceAtLeast(0f)
         val fps = updateFps(timestampNs)
         if (diagWindowStartNs == 0L) diagWindowStartNs = arrivalNs
@@ -406,14 +423,14 @@ class CameraController(
                 "cam fps=${"%.1f".format(diagFrames * 1_000_000_000f / diagElapsed)} " +
                     "captureToArrival=${"%.1f".format(captureToArrivalMs)}ms " +
                     "exposure=${"%.1f".format(exposureMs())}ms iso=$iso " +
-                    "size=${bitmap.width}x${bitmap.height} highSpeed=${glReader != null} " +
+                    "size=${upright.width}x${upright.height} highSpeed=${glReader != null} " +
                     "gain=${"%.2f".format(glReader?.currentGain() ?: 1f)} " +
                     "luma=${"%.0f".format(glReader?.lastLuma() ?: -1f)}",
             )
             diagFrames = 0
             diagWindowStartNs = arrivalNs
         }
-        listener.onCameraFrame(bitmap, timestampNs / 1000L, fps, rotationDegrees)
+        listener.onCameraFrame(upright, timestampNs / 1000L, fps, 0)
     }
 
     private val captureCallback = object : CameraCaptureSession.CaptureCallback() {

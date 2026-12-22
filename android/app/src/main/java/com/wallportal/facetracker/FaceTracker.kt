@@ -10,8 +10,8 @@ import com.google.mediapipe.framework.image.BitmapImageBuilder
 import com.google.mediapipe.framework.image.MPImage
 import com.google.mediapipe.tasks.core.BaseOptions
 import com.google.mediapipe.tasks.core.Delegate
-import com.google.mediapipe.tasks.vision.core.ImageProcessingOptions
 import com.google.mediapipe.tasks.vision.core.RunningMode
+import com.google.mediapipe.tasks.vision.facedetector.FaceDetector
 import com.google.mediapipe.tasks.vision.facelandmarker.FaceLandmarker
 import com.google.mediapipe.tasks.vision.facelandmarker.FaceLandmarkerResult
 import java.util.concurrent.atomic.AtomicBoolean
@@ -28,13 +28,17 @@ data class FaceObservation(
     val inferenceMs: Float,
     val inferenceFps: Float,
     val cameraFps: Float,
+    /** Magnification of the face crop relative to the full frame (for 3D pose scale). */
+    val poseScale: Float,
 )
 
 /**
- * MediaPipe Face Landmarker in LIVE_STREAM mode with one frame in flight.
- * Frames arriving while inference is busy replace a single pending slot, so
- * the tracker always works on the newest available frame and never builds a
- * queue of stale faces.
+ * Two-stage native tracker:
+ *  1) BlazeFace full-range detector finds small/far faces on the full upright frame;
+ *  2) Face Landmarker runs on a square crop around the detected face (much larger
+ *     relative to the network input), so room-distance faces are trackable.
+ * Frames are processed synchronously on one background thread; while busy, newer
+ * camera frames replace a single pending slot (latest-only, no queue).
  */
 class FaceTracker(
     private val context: Context,
@@ -49,7 +53,6 @@ class FaceTracker(
         val bitmap: Bitmap,
         val timestampUs: Long,
         val cameraFps: Float,
-        val rotationDegrees: Int,
     )
 
     private val thread = HandlerThread("face-tracker").also { it.start() }
@@ -60,17 +63,13 @@ class FaceTracker(
     private val dropped = AtomicLong(0)
 
     // Only touched on handler thread.
+    private var detector: FaceDetector? = null
     private var landmarker: FaceLandmarker? = null
-    private var inFlight = false
-    private var inFlightFrame: TrackedFrame? = null
-    private var inFlightImage: MPImage? = null
-    private var closeRequested = false
     private var fpsWindowStartMs = 0L
     private var fpsCount = 0
     private var lastInferenceFps = 0f
-
-    @Volatile private var detectStartNs = 0L
-    @Volatile private var lastTimestampMs = 0L
+    private var lastStageLogMs = 0L
+    private var lastStageFound = false
 
     fun droppedFrames(): Long = dropped.get()
 
@@ -79,7 +78,6 @@ class FaceTracker(
     fun start() {
         if (!running.compareAndSet(false, true)) return
         handler.post {
-            closeRequested = false
             initOnTrackerThread()
         }
     }
@@ -87,15 +85,16 @@ class FaceTracker(
     /**
      * Takes ownership of [bitmap]. Returns false only when the tracker is not
      * running; the caller must recycle the bitmap in that case.
+     * [rotationDegrees] is kept for API compatibility; frames are already upright.
      */
     fun submit(
         bitmap: Bitmap,
         timestampUs: Long,
         cameraFps: Float,
-        rotationDegrees: Int,
+        @Suppress("UNUSED_PARAMETER") rotationDegrees: Int,
     ): Boolean {
         if (!running.get()) return false
-        val frame = TrackedFrame(bitmap, timestampUs, cameraFps, rotationDegrees)
+        val frame = TrackedFrame(bitmap, timestampUs, cameraFps)
         pending.getAndSet(frame)?.let { replaced ->
             if (!replaced.bitmap.isRecycled) replaced.bitmap.recycle()
             dropped.incrementAndGet()
@@ -105,172 +104,174 @@ class FaceTracker(
     }
 
     private fun schedule() {
-        if (!running.get() || inFlight) return
+        if (!running.get()) return
         if (!scheduled.compareAndSet(false, true)) return
         handler.post { processNext() }
     }
 
-    private fun processNext() {
-        scheduled.set(false)
-        if (!running.get() || inFlight) return
-        val lm = landmarker ?: return
-        val frame = pending.getAndSet(null) ?: return
-        if (frame.bitmap.isRecycled) return
-
-        val mpImage = try {
-            BitmapImageBuilder(frame.bitmap).build()
-        } catch (e: Throwable) {
-            frame.bitmap.recycle()
-            callback.onError("MPImage: ${e.message}")
-            return
-        }
-        val timestampMs = frame.timestampUs / 1000L
-        inFlight = true
-        inFlightFrame = frame
-        inFlightImage = mpImage
-        detectStartNs = SystemClock.elapsedRealtimeNanos()
-        lastTimestampMs = timestampMs
-        try {
-            val imageOptions = ImageProcessingOptions.builder()
-                .setRotationDegrees(frame.rotationDegrees)
-                .build()
-            lm.detectAsync(mpImage, imageOptions, timestampMs)
-        } catch (e: Throwable) {
-            inFlight = false
-            inFlightFrame = null
-            inFlightImage = null
-            try {
-                mpImage.close()
-            } catch (_: Exception) {
-            }
-            if (!frame.bitmap.isRecycled) frame.bitmap.recycle()
-            callback.onError("detectAsync: ${e.message}")
-            schedule()
-        }
-    }
-
     private fun initOnTrackerThread() {
         if (!running.get() || landmarker != null) return
-        val modelMissing = try {
-            context.assets.open(MODEL_ASSET).use { }
-            false
-        } catch (_: Exception) {
-            true
+        val missing = listOf(MODEL_ASSET, DETECTOR_MODEL).firstOrNull { asset ->
+            try {
+                context.assets.open(asset).use { }
+                false
+            } catch (_: Exception) {
+                true
+            }
         }
-        if (modelMissing) {
+        if (missing != null) {
             running.set(false)
             callback.onError(
-                "Нет $MODEL_ASSET в assets — запустите android/tools/download_face_landmarker.sh перед сборкой",
+                "Нет $missing в assets — запустите android/tools/download_face_landmarker.sh перед сборкой",
             )
             return
         }
         try {
-            landmarker = createLandmarker(Delegate.GPU)
+            createModels(Delegate.GPU)
         } catch (gpuError: Throwable) {
             Log.w(TAG, "GPU delegate failed, falling back to CPU: ${gpuError.message}")
+            closeModels()
             try {
-                landmarker = createLandmarker(Delegate.CPU)
+                createModels(Delegate.CPU)
             } catch (cpuError: Throwable) {
                 running.set(false)
-                landmarker = null
-                callback.onError("Face Landmarker не создан: ${cpuError.message ?: cpuError.javaClass.simpleName}")
+                closeModels()
+                callback.onError("Face tracker не создан: ${cpuError.message ?: cpuError.javaClass.simpleName}")
             }
         }
     }
 
-    private fun createLandmarker(delegate: Delegate): FaceLandmarker {
-        val baseOptions = BaseOptions.builder()
-            .setModelAssetPath(MODEL_ASSET)
+    private fun createModels(delegate: Delegate) {
+        val detectorBase = BaseOptions.builder()
+            .setModelAssetPath(DETECTOR_MODEL)
             .setDelegate(delegate)
             .build()
-        val options = FaceLandmarker.FaceLandmarkerOptions.builder()
-            .setBaseOptions(baseOptions)
-            .setRunningMode(RunningMode.LIVE_STREAM)
-            .setNumFaces(1)
-            .setMinFaceDetectionConfidence(0.35f)
-            .setMinFacePresenceConfidence(0.35f)
-            .setMinTrackingConfidence(0.35f)
-            .setOutputFaceBlendshapes(false)
-            .setOutputFacialTransformationMatrixes(true)
-            .setResultListener { result, _ -> onResult(result) }
-            .setErrorListener { e -> onError(e) }
+        detector = FaceDetector.createFromOptions(
+            context,
+            FaceDetector.FaceDetectorOptions.builder()
+                .setBaseOptions(detectorBase)
+                .setRunningMode(RunningMode.IMAGE)
+                .setMinDetectionConfidence(0.15f)
+                .setMinSuppressionThreshold(0.25f)
+                .build(),
+        )
+        // MediaPipe's synchronous IMAGE-mode FaceLandmarker is unstable with
+        // the GPU delegate on a plain HandlerThread; run the 256px crop on CPU.
+        val lmBase = BaseOptions.builder()
+            .setModelAssetPath(MODEL_ASSET)
+            .setDelegate(Delegate.CPU)
             .build()
-        return FaceLandmarker.createFromOptions(context, options)
+        landmarker = FaceLandmarker.createFromOptions(
+            context,
+            FaceLandmarker.FaceLandmarkerOptions.builder()
+                .setBaseOptions(lmBase)
+                .setRunningMode(RunningMode.IMAGE)
+                .setNumFaces(1)
+                .setMinFaceDetectionConfidence(0.35f)
+                .setMinFacePresenceConfidence(0.35f)
+                .setMinTrackingConfidence(0.35f)
+                .setOutputFaceBlendshapes(false)
+                .setOutputFacialTransformationMatrixes(true)
+                .build(),
+        )
     }
 
-    // Called on MediaPipe's result thread.
-    private fun onResult(result: FaceLandmarkerResult) {
-        val nowNs = SystemClock.elapsedRealtimeNanos()
-        val started = detectStartNs
-        val inferenceMs = if (started > 0) {
-            ((nowNs - started).coerceAtLeast(0L)) / 1_000_000.0
-        } else {
-            0.0
+    private fun processNext() {
+        scheduled.set(false)
+        if (!running.get()) return
+        val lm = landmarker
+        val det = detector
+        val frame = pending.getAndSet(null) ?: return
+        val bitmap = frame.bitmap
+        if (lm == null || det == null || bitmap.isRecycled) {
+            if (!bitmap.isRecycled) bitmap.recycle()
+            return
         }
-        val matrixOptional = result.facialTransformationMatrixes()
-        val matrices = if (matrixOptional.isPresent) matrixOptional.get() else emptyList()
-        val matrix = if (matrices.isNotEmpty()) matrices[0].copyOf() else null
-        val face = result.faceLandmarks().firstOrNull()
-        val landmarks = if (face != null) {
-            val n = minOf(face.size, 478)
-            val out = ByteArray(n * 2)
-            for (i in 0 until n) {
-                val lm = face[i]
-                out[i * 2] = (lm.x().coerceIn(0f, 1f) * 255f).roundToInt().toByte()
-                out[i * 2 + 1] = (lm.y().coerceIn(0f, 1f) * 255f).roundToInt().toByte()
+        val startNs = SystemClock.elapsedRealtimeNanos()
+        var found = false
+        var matrix: FloatArray? = null
+        var landmarks: ByteArray? = null
+        var poseScale = 1f
+        var errorMsg: String? = null
+        var stageBox: String = "none"
+        var stageLm: String = "not-run"
+        try {
+            val fullImage = BitmapImageBuilder(bitmap).build()
+            val detections = try {
+                det.detect(fullImage).detections()
+            } finally {
+                fullImage.close()
             }
-            out
-        } else {
-            null
-        }
-        val found = face != null && matrix != null
-        val timestampMs = result.timestampMs()
-        handler.post {
-            finish(found, matrix, landmarks, timestampMs, inferenceMs, null)
-        }
-    }
-
-    // Called on MediaPipe's error thread.
-    private fun onError(error: RuntimeException) {
-        val nowNs = SystemClock.elapsedRealtimeNanos()
-        val started = detectStartNs
-        val inferenceMs = if (started > 0) {
-            ((nowNs - started).coerceAtLeast(0L)) / 1_000_000.0
-        } else {
-            0.0
-        }
-        handler.post {
-            finish(false, null, null, lastTimestampMs, inferenceMs, error.message ?: "inference error")
-        }
-    }
-
-    private fun finish(
-        found: Boolean,
-        matrix: FloatArray?,
-        landmarks: ByteArray?,
-        timestampMs: Long,
-        inferenceMs: Double,
-        error: String?,
-    ) {
-        val frame = inFlightFrame
-        val image = inFlightImage
-        inFlightFrame = null
-        inFlightImage = null
-        inFlight = false
-        if (image != null) {
-            try {
-                image.close()
-            } catch (_: Exception) {
+            val box = detections
+                .maxByOrNull { it.boundingBox().width() * it.boundingBox().height() }
+                ?.boundingBox()
+            stageBox = if (box != null) {
+                "${box.width().toInt()}x${box.height().toInt()}@${box.centerX().toInt()},${box.centerY().toInt()}"
+            } else {
+                "dets=${detections.size}"
             }
+            if (box != null) {
+                val fullW = bitmap.width
+                val fullH = bitmap.height
+                val side = (maxOf(box.width(), box.height()) * 1.9f).coerceAtLeast(32f)
+                val x0 = (box.centerX() - side / 2f).toInt().coerceIn(0, (fullW - 1).coerceAtLeast(0))
+                val y0 = (box.centerY() - side / 2f).toInt().coerceIn(0, (fullH - 1).coerceAtLeast(0))
+                val cw = side.toInt().coerceAtMost(fullW - x0).coerceAtLeast(1)
+                val ch = side.toInt().coerceAtMost(fullH - y0).coerceAtLeast(1)
+                if (cw >= 16 && ch >= 16) {
+                    val crop = Bitmap.createBitmap(bitmap, x0, y0, cw, ch)
+                    val scaled = try {
+                        Bitmap.createScaledBitmap(crop, 256, 256, true)
+                    } finally {
+                        crop.recycle()
+                    }
+                    val mp: MPImage = BitmapImageBuilder(scaled).build()
+                    val result: FaceLandmarkerResult? = try {
+                        lm.detect(mp)
+                    } finally {
+                        mp.close()
+                        scaled.recycle()
+                    }
+                    val face = result?.faceLandmarks()?.firstOrNull()
+                    val mats = result?.facialTransformationMatrixes()
+                    stageLm = "face=${face?.size ?: 0} mat=${mats?.isPresent == true} crop=${cw}x${ch}@$x0,$y0"
+                    if (face != null && mats != null && mats.isPresent && mats.get().isNotEmpty()) {
+                        found = true
+                        matrix = mats.get()[0].copyOf()
+                        val n = minOf(face.size, 478)
+                        val pts = ByteArray(n * 2)
+                        for (i in 0 until n) {
+                            val lm = face[i]
+                            val fx = ((x0 + lm.x() * cw) / fullW).coerceIn(0f, 1f)
+                            val fy = ((y0 + lm.y() * ch) / fullH).coerceIn(0f, 1f)
+                            pts[i * 2] = (fx * 255f).roundToInt().toByte()
+                            pts[i * 2 + 1] = (fy * 255f).roundToInt().toByte()
+                        }
+                        landmarks = pts
+                        // Face was magnified by making the crop fill the input image.
+                        poseScale = ((fullW.toFloat() / cw) + (fullH.toFloat() / ch)) * 0.5f
+                    }
+                }
+            }
+        } catch (e: Throwable) {
+            errorMsg = e.message ?: e.javaClass.simpleName
         }
-        if (frame != null && !frame.bitmap.isRecycled) {
-            frame.bitmap.recycle()
+        val inferenceMs = ((SystemClock.elapsedRealtimeNanos() - startNs).coerceAtLeast(0L)) / 1_000_000.0
+        if (!bitmap.isRecycled) bitmap.recycle()
+        val nowStage = SystemClock.elapsedRealtime()
+        if (running.get() && (nowStage - lastStageLogMs >= 1000L || found != lastStageFound)) {
+            lastStageLogMs = nowStage
+            lastStageFound = found
+            Log.i(
+                TAG,
+                "stage box=$stageBox lm=[$stageLm] found=$found scale=${"%.2f".format(poseScale)} " +
+                    "err=${errorMsg ?: ""}",
+            )
         }
 
-        if (error != null && running.get()) {
-            callback.onError("Face Landmarker: $error")
+        if (errorMsg != null && running.get()) {
+            callback.onError("Face tracker: $errorMsg")
         }
-
         val nowMs = SystemClock.elapsedRealtime()
         if (fpsWindowStartMs == 0L) fpsWindowStartMs = nowMs
         fpsCount += 1
@@ -280,37 +281,38 @@ class FaceTracker(
             fpsCount = 0
             fpsWindowStartMs = nowMs
         }
-
-        if (frame != null && running.get()) {
+        if (running.get()) {
             callback.onObservation(
                 FaceObservation(
                     faceFound = found,
                     matrix = matrix,
                     landmarks = landmarks,
                     captureTimestampUs = frame.timestampUs,
-                    timestampMs = timestampMs,
+                    timestampMs = frame.timestampUs / 1000L,
                     inferenceMs = inferenceMs.toFloat(),
                     inferenceFps = lastInferenceFps,
                     cameraFps = frame.cameraFps,
+                    poseScale = poseScale,
                 ),
             )
-        }
-        if (closeRequested) {
-            closeLandmarker()
-            return
         }
         schedule()
     }
 
-    private fun closeLandmarker() {
+    private fun closeModels() {
+        val d = detector
+        detector = null
+        try {
+            d?.close()
+        } catch (e: Throwable) {
+            Log.w(TAG, "close detector failed: ${e.message}")
+        }
         val lm = landmarker
         landmarker = null
-        if (lm != null) {
-            try {
-                lm.close()
-            } catch (e: Throwable) {
-                Log.w(TAG, "close landmarker failed: ${e.message}")
-            }
+        try {
+            lm?.close()
+        } catch (e: Throwable) {
+            Log.w(TAG, "close landmarker failed: ${e.message}")
         }
     }
 
@@ -318,11 +320,7 @@ class FaceTracker(
         if (!running.getAndSet(false)) return
         handler.post {
             pending.getAndSet(null)?.let { if (!it.bitmap.isRecycled) it.bitmap.recycle() }
-            if (inFlight) {
-                closeRequested = true
-            } else {
-                closeLandmarker()
-            }
+            closeModels()
         }
     }
 
@@ -330,7 +328,7 @@ class FaceTracker(
         stop()
         handler.postDelayed({
             pending.getAndSet(null)?.let { if (!it.bitmap.isRecycled) it.bitmap.recycle() }
-            if (!inFlight) closeLandmarker()
+            closeModels()
             thread.quitSafely()
         }, 500L)
     }
@@ -338,5 +336,6 @@ class FaceTracker(
     companion object {
         private const val TAG = "WallPortalFace"
         const val MODEL_ASSET = "face_landmarker.task"
+        const val DETECTOR_MODEL = "blaze_face_full_range.tflite"
     }
 }

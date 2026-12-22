@@ -92,7 +92,15 @@ class MainActivity : Activity() {
             val found = observation.faceFound && observation.matrix != null
             val pose = if (found) {
                 try {
-                    CoordinateCalibration.toWall(observation.matrix!!, cfg)
+                    val zoom = if (observation.poseScale.isFinite() && observation.poseScale > 0f) {
+                        observation.poseScale
+                    } else {
+                        1f
+                    }
+                    CoordinateCalibration.toWall(
+                        observation.matrix!!,
+                        cfg.copy(scale = cfg.scale * zoom),
+                    )
                 } catch (_: Throwable) {
                     null
                 }

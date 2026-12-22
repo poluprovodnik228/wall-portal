@@ -5,18 +5,30 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-DEST="$ROOT/app/src/main/assets/face_landmarker.task"
-URL="https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task"
-EXPECTED_SHA256="64184e229b263107bc2b804c6625db1341ff2bb731874b0bcc2fe6544e0bc9ff"
+ASSETS="$ROOT/app/src/main/assets"
+mkdir -p "$ASSETS"
 
-mkdir -p "$(dirname "$DEST")"
-if [[ -f "$DEST" ]] && echo "$EXPECTED_SHA256  $DEST" | sha256sum -c - >/dev/null 2>&1; then
-  echo "Face Landmarker model already present: $DEST"
-  exit 0
-fi
+download_pinned() {
+  local dest="$1" url="$2" sha="$3" name="$4"
+  if [[ -f "$dest" ]] && echo "$sha  $dest" | sha256sum -c - >/dev/null 2>&1; then
+    echo "$name already present: $dest"
+    return 0
+  fi
+  echo "Downloading pinned $name..."
+  curl -fsSL "$url" -o "$dest.tmp"
+  echo "$sha  $dest.tmp" | sha256sum -c -
+  mv "$dest.tmp" "$dest"
+  echo "Saved: $dest"
+}
 
-echo "Downloading pinned Face Landmarker model..."
-curl -fsSL "$URL" -o "$DEST.tmp"
-echo "$EXPECTED_SHA256  $DEST.tmp" | sha256sum -c -
-mv "$DEST.tmp" "$DEST"
-echo "Saved: $DEST"
+download_pinned \
+  "$ASSETS/face_landmarker.task" \
+  "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task" \
+  "64184e229b263107bc2b804c6625db1341ff2bb731874b0bcc2fe6544e0bc9ff" \
+  "Face Landmarker model"
+
+download_pinned \
+  "$ASSETS/blaze_face_full_range.tflite" \
+  "https://storage.googleapis.com/mediapipe-models/face_detector/blaze_face_full_range/float16/1/blaze_face_full_range.tflite" \
+  "3698b18f063835bc609069ef052228fbe86d9c9a6dc8dcb7c7c2d69aed2b181b" \
+  "BlazeFace full-range detector"
