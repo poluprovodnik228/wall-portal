@@ -227,8 +227,8 @@ class GlPreviewReader(
             bytes.position(0)
             val luma = sampleLuma(bytes, width, height)
             lastLuma = luma
-            val desired = (95f / luma.coerceAtLeast(8f)).coerceIn(0.3f, 3.5f)
-            currentGain = (currentGain * 0.8f + desired * 0.2f).coerceIn(0.3f, 3.5f)
+            val desired = (currentGain * 95f / luma.coerceAtLeast(8f)).coerceIn(0.3f, 3.5f)
+            currentGain = (currentGain * 0.75f + desired * 0.25f).coerceIn(0.3f, 3.5f)
             val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
             bytes.position(0)
             bitmap.copyPixelsFromBuffer(bytes)
