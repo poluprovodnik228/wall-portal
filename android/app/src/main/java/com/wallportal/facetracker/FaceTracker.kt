@@ -91,6 +91,8 @@ class FaceTracker(
     // Only touched on handler thread.
     private var detector: FaceDetector? = null
     private var landmarker: FaceLandmarker? = null
+    private var delegateName = "none"
+    private var usingGpu = false
     private var fpsWindowStartMs = 0L
     private var fpsCount = 0
     private var lastInferenceFps = 0f
@@ -165,36 +167,44 @@ class FaceTracker(
         consecutiveMisses = 0
         lastDetectMs = 0L
         try {
-            createModels()
-        } catch (cpuError: Throwable) {
-            running.set(false)
+            createModels(Delegate.GPU)
+            delegateName = "GPU"
+            usingGpu = true
+        } catch (gpuError: Throwable) {
+            Log.w(TAG, "GPU delegate init failed, falling back to CPU: ${gpuError.message}")
             closeModels()
-            callback.onError("Face tracker не создан: ${cpuError.message ?: cpuError.javaClass.simpleName}")
+            try {
+                createModels(Delegate.CPU)
+                delegateName = "CPU"
+                usingGpu = false
+            } catch (cpuError: Throwable) {
+                running.set(false)
+                closeModels()
+                callback.onError("Face tracker не создан: ${cpuError.message ?: cpuError.javaClass.simpleName}")
+            }
         }
     }
 
-    private fun createModels() {
-        // Both models run on CPU: GPU delegate produced shifted/false boxes
-        // for the full-range face detector on the OnePlus 12 and is not needed
-        // for these small inputs.
+    private fun createModels(delegate: Delegate) {
         val detectorBase = BaseOptions.builder()
             .setModelAssetPath(DETECTOR_MODEL)
-            .setDelegate(Delegate.CPU)
+            .setDelegate(delegate)
             .build()
         detector = FaceDetector.createFromOptions(
             context,
             FaceDetector.FaceDetectorOptions.builder()
                 .setBaseOptions(detectorBase)
                 .setRunningMode(RunningMode.IMAGE)
-                .setMinDetectionConfidence(0.15f)
-                .setMinSuppressionThreshold(0.25f)
+                .setMinDetectionConfidence(0.25f)
+                .setMinSuppressionThreshold(0.3f)
                 .build(),
         )
-        // Face Landmarker runs on a small 256 px crop; CPU VIDEO mode is
-        // synchronous, keeps temporal tracking and avoids GPU-thread issues.
+        // Face Landmarker runs on a 256 px crop; VIDEO mode keeps temporal
+        // tracking. GPU delegate is created and called on this same
+        // HandlerThread, as required by MediaPipe.
         val lmBase = BaseOptions.builder()
             .setModelAssetPath(MODEL_ASSET)
-            .setDelegate(Delegate.CPU)
+            .setDelegate(delegate)
             .build()
         landmarker = FaceLandmarker.createFromOptions(
             context,
@@ -202,9 +212,9 @@ class FaceTracker(
                 .setBaseOptions(lmBase)
                 .setRunningMode(RunningMode.VIDEO)
                 .setNumFaces(1)
-                .setMinFaceDetectionConfidence(0.15f)
-                .setMinFacePresenceConfidence(0.15f)
-                .setMinTrackingConfidence(0.15f)
+                .setMinFaceDetectionConfidence(0.3f)
+                .setMinFacePresenceConfidence(0.3f)
+                .setMinTrackingConfidence(0.3f)
                 .setOutputFaceBlendshapes(false)
                 .setOutputFacialTransformationMatrixes(true)
                 .build(),
@@ -216,9 +226,16 @@ class FaceTracker(
      * pixel units; reject tiny/implausible boxes and pick the highest-confidence
      * one, preferring a box near the face tracked on the previous frame.
      */
-    private fun chooseDetection(detections: List<com.google.mediapipe.tasks.components.containers.Detection>): DetectionChoice? {
+    private fun chooseDetection(
+        detections: List<com.google.mediapipe.tasks.components.containers.Detection>,
+        detWidth: Int,
+        detHeight: Int,
+    ): DetectionChoice? {
+        val scaleX = fullFrameW.toFloat() / detWidth.coerceAtLeast(1)
+        val scaleY = fullFrameH.toFloat() / detHeight.coerceAtLeast(1)
         val boxes = detections.mapNotNull { d ->
-            val b = d.boundingBox()
+            val raw = d.boundingBox()
+            val b = RectF(raw.left * scaleX, raw.top * scaleY, raw.right * scaleX, raw.bottom * scaleY)
             val score = d.categories().maxOfOrNull { it.score() } ?: 0f
             if (score < MIN_DETECTION_SCORE) return@mapNotNull null
             if (b.width() < MIN_FACE_BOX || b.height() < MIN_FACE_BOX) return@mapNotNull null
@@ -236,10 +253,11 @@ class FaceTracker(
 
         val ref = lastGood?.takeIf { SystemClock.elapsedRealtime() - lastGoodMs <= FACE_REFERENCE_MS }
             ?: activeCrop?.let { c -> HeldFace(ByteArray(0), null, 1f, c.centerX, c.centerY) }
+        val maxJump = maxOf(MAX_FACE_JUMP_PX, fullFrameH * MAX_FACE_JUMP_FRACTION)
         val chosen: Pair<RectF, Float> = if (ref != null) {
             val limited = boxes.filter { (b, _) ->
                 hypot((b.centerX() - ref.centerX).toDouble(), (b.centerY() - ref.centerY).toDouble()) <=
-                    MAX_FACE_JUMP_PX
+                    maxJump
             }
             if (limited.isEmpty()) {
                 // No box near the currently tracked face: keep the old crop.
@@ -303,22 +321,38 @@ class FaceTracker(
             val needDetection = crop == null || nowMs - lastDetectMs >= DETECT_INTERVAL_MS
             if (needDetection) {
                 val detStart = SystemClock.elapsedRealtimeNanos()
-                val fullImage = BitmapImageBuilder(bitmap).build()
-                // Do NOT close fullImage here: MPImage.close() recycles the
-                // wrapped bitmap, which we still need for the face crop.
-                val detections = det.detect(fullImage).detections()
+                val detScale = minOf(
+                    1f,
+                    DETECTOR_MAX_SIDE / fullW.toFloat(),
+                    DETECTOR_MAX_SIDE / fullH.toFloat(),
+                )
+                val detW = (fullW * detScale).roundToInt().coerceAtLeast(1)
+                val detH = (fullH * detScale).roundToInt().coerceAtLeast(1)
+                val detBitmap = if (detScale < 0.999f) {
+                    Bitmap.createScaledBitmap(bitmap, detW, detH, true)
+                } else {
+                    bitmap
+                }
+                val detImage = BitmapImageBuilder(detBitmap).build()
+                // Do NOT close detImage here: MPImage.close() recycles the
+                // wrapped bitmap, which we still need for the full-res crop.
+                val detections = try {
+                    det.detect(detImage).detections()
+                } finally {
+                    if (detBitmap !== bitmap && !detBitmap.isRecycled) detBitmap.recycle()
+                }
                 detMs = (SystemClock.elapsedRealtimeNanos() - detStart) / 1_000_000f
                 lastDetectMs = SystemClock.elapsedRealtime()
-                val choice = chooseDetection(detections)
+                val choice = chooseDetection(detections, detW, detH)
                 if (choice != null) {
                     crop = choice.crop
                     activeCrop = crop
-                    stageBox = "sel=${choice.crop.centerX.toInt()},${choice.crop.centerY.toInt()} " +
+                    stageBox = "det=${detW}x$detH sel=${choice.crop.centerX.toInt()},${choice.crop.centerY.toInt()} " +
                         "s=${"%.2f".format(choice.crop.score)} side=${choice.crop.side} all=[${choice.summary}]"
                 } else if (crop == null) {
-                    stageBox = "dets=${detections.size} no-face"
+                    stageBox = "det=${detW}x$detH dets=${detections.size} no-face"
                 } else {
-                    stageBox = "dets=${detections.size} keep-crop"
+                    stageBox = "det=${detW}x$detH dets=${detections.size} keep-crop"
                 }
             } else {
                 stageBox = "cached=${crop?.centerX?.toInt()},${crop?.centerY?.toInt()}"
@@ -427,6 +461,24 @@ class FaceTracker(
             }
         } catch (e: Throwable) {
             errorMsg = e.message ?: e.javaClass.simpleName
+            if (usingGpu) {
+                // A runtime GPU failure must not leave tracking permanently
+                // broken: rebuild the same models on CPU and retry next frame.
+                Log.w(TAG, "GPU runtime failed, falling back to CPU: $errorMsg")
+                closeModels()
+                try {
+                    createModels(Delegate.CPU)
+                    delegateName = "CPU"
+                    usingGpu = false
+                    activeCrop = null
+                    lastDetectMs = 0L
+                    consecutiveMisses = 0
+                } catch (cpuError: Throwable) {
+                    running.set(false)
+                    closeModels()
+                    errorMsg = "$errorMsg; CPU fallback: ${cpuError.message ?: cpuError.javaClass.simpleName}"
+                }
+            }
         }
         val inferenceMs = ((SystemClock.elapsedRealtimeNanos() - startNs).coerceAtLeast(0L)) / 1_000_000.0
         if (!bitmap.isRecycled) bitmap.recycle()
@@ -436,7 +488,8 @@ class FaceTracker(
             lastStageFound = found
             Log.i(
                 TAG,
-                "stage det=${"%.1f".format(detMs)}ms lm=${"%.1f".format(lmMs)}ms box=$stageBox " +
+                "stage delegate=$delegateName full=${fullFrameW}x$fullFrameH " +
+                    "det=${"%.1f".format(detMs)}ms lm=${"%.1f".format(lmMs)}ms box=$stageBox " +
                     "lm=[$stageLm] found=$found held=$held matrix=${matrix != null} " +
                     "scale=${"%.2f".format(poseScale)} err=${errorMsg ?: ""}",
             )
@@ -514,12 +567,14 @@ class FaceTracker(
         private const val LANDMARK_INPUT_SIZE = 256
         private const val MAX_LANDMARKS = 478
         private const val DETECT_INTERVAL_MS = 300L
-        private const val SKELETON_HOLD_MS = 2000L
-        private const val POSE_HOLD_MS = 500L
+        private const val SKELETON_HOLD_MS = 400L
+        private const val POSE_HOLD_MS = 400L
         private const val FACE_REFERENCE_MS = 1000L
         private const val MIN_DETECTION_SCORE = 0.30f
         private const val MIN_FACE_BOX = 20f
-        private const val MAX_FACE_JUMP_PX = 140.0
+        private const val MAX_FACE_JUMP_PX = 140f
+        private const val MAX_FACE_JUMP_FRACTION = 0.2f
         private const val CROP_MARGIN = 2.2f
+        private const val DETECTOR_MAX_SIDE = 640
     }
 }
