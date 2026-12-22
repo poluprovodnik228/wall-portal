@@ -295,6 +295,8 @@ struct WallPortalApp {
     last_selected_idx: usize,
     frame_scheduled: bool,
     show_laptop_preview: bool,
+    /// Camera monitor expanded over the whole laptop window (V / Esc toggles).
+    preview_expanded: bool,
     input_output_split: bool,
     projector_grid: bool,
 
@@ -663,6 +665,7 @@ impl WallPortalApp {
             last_selected_idx: 0,
             frame_scheduled: false,
             show_laptop_preview: true,
+            preview_expanded: std::env::var_os("WP_PREVIEW_EXPANDED").is_some(),
             input_output_split: false,
             projector_grid: false,
             egui_ctx,
@@ -2615,6 +2618,14 @@ impl WallPortalApp {
 
                                     ui.add_space(4.0);
                                     if self.tracking_source == TrackingSource::AndroidFace {
+                                        let expand_label = if self.preview_expanded {
+                                            "Свернуть превью [V]"
+                                        } else {
+                                            "Развернуть превью [V]"
+                                        };
+                                        if ui.button(expand_label).clicked() {
+                                            self.preview_expanded = !self.preview_expanded;
+                                        }
                                         let preview_fresh = self.face_snap.preview.as_ref().is_some_and(|p| {
                                             p.received_at.elapsed() < Duration::from_millis(800)
                                         });
@@ -2666,6 +2677,78 @@ impl WallPortalApp {
                             );
                         });
                     });
+            }
+
+            // Expanded phone-camera monitor: covers the whole laptop window
+            // while the regular editor stays underneath.
+            if self.preview_expanded {
+                let mut close_preview = false;
+                let screen = ctx.screen_rect();
+                let preview_fresh = self.face_snap.preview.as_ref().is_some_and(|p| {
+                    p.received_at.elapsed() < Duration::from_millis(800)
+                });
+                let title = if let Some(latest) = self.face_snap.latest {
+                    let p = latest.packet;
+                    let mode = if p.face_valid() {
+                        "лицо"
+                    } else if p.body_valid() {
+                        "тело · предсказание"
+                    } else {
+                        "нет лица"
+                    };
+                    format!(
+                        "Камера телефона · {:.1} FPS · {} · детект {:.1} мс",
+                        p.camera_fps(),
+                        mode,
+                        p.inference_ms()
+                    )
+                } else {
+                    "Камера телефона · нет данных".to_string()
+                };
+                let tex = self.face_preview_tex.as_ref();
+                let dims = self.face_preview_dims;
+                let debug = self.face_snap.debug.as_ref();
+                egui::Area::new(egui::Id::new("preview_expanded"))
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(Pos2::ZERO)
+                    .show(ctx, |ui| {
+                        let (whole, _) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
+                        let painter = ui.painter_at(whole);
+                        painter.rect_filled(whole, 0.0, Color32::from_rgb(8, 9, 11));
+                        let bar_h = 36.0;
+                        let bar = Rect::from_min_size(whole.min, EguiVec2::new(whole.width(), bar_h));
+                        painter.rect_filled(bar, 0.0, Color32::from_rgb(16, 18, 21));
+                        painter.text(
+                            Pos2::new(whole.min.x + 12.0, bar.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            title,
+                            FontId::monospace(13.0),
+                            Color32::from_rgb(220, 230, 220),
+                        );
+                        let close_btn = Rect::from_min_size(
+                            Pos2::new(whole.max.x - 132.0, whole.min.y + 5.0),
+                            EguiVec2::new(122.0, 26.0),
+                        );
+                        if ui.put(close_btn, egui::Button::new("Свернуть [V]")).clicked() {
+                            close_preview = true;
+                        }
+                        let avail = Rect::from_min_max(
+                            Pos2::new(whole.min.x, whole.min.y + bar_h),
+                            whole.max,
+                        );
+                        let aspect = dims.map(|(w, h)| w as f32 / h.max(1) as f32).unwrap_or(0.5625);
+                        let mut w = avail.width().max(1.0);
+                        let mut h = w / aspect;
+                        if h > avail.height() {
+                            h = avail.height().max(1.0);
+                            w = h * aspect;
+                        }
+                        let img_rect = Rect::from_center_size(avail.center(), EguiVec2::new(w, h));
+                        paint_face_canvas(&painter, img_rect, tex, debug, preview_fresh, true);
+                    });
+                if close_preview {
+                    self.preview_expanded = false;
+                }
             }
         });
 
@@ -2906,12 +2989,23 @@ impl WallPortalApp {
                     | KeyCode::KeyG
                     | KeyCode::KeyK
                     | KeyCode::KeyF
+                    | KeyCode::KeyV
                     | KeyCode::KeyR
             )
         {
             return;
         }
+        if code == KeyCode::Escape && self.preview_expanded {
+            self.preview_expanded = false;
+            return;
+        }
         match code {
+            KeyCode::KeyV => {
+                if from_projector {
+                    return;
+                }
+                self.preview_expanded = !self.preview_expanded;
+            }
             KeyCode::KeyH => {
                 self.panel_visible = !self.panel_visible;
             }
