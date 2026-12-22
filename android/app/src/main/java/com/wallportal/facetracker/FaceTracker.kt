@@ -81,6 +81,13 @@ class FaceTracker(
         val summary: String,
     )
 
+    private data class DetRoi(
+        val x: Int,
+        val y: Int,
+        val width: Int,
+        val height: Int,
+    )
+
     private val thread = HandlerThread("face-tracker").also { it.start() }
     private val handler = Handler(thread.looper)
     private val running = AtomicBoolean(false)
@@ -105,6 +112,7 @@ class FaceTracker(
     private var lastGood: HeldFace? = null
     private var lastGoodMs = 0L
     private var consecutiveMisses = 0
+    private var acquisitionAttempts = 0
 
     fun droppedFrames(): Long = dropped.get()
 
@@ -186,9 +194,12 @@ class FaceTracker(
     }
 
     private fun createModels(delegate: Delegate) {
+        // Detector stays on CPU: the GPU full-range detector produced boxes
+        // away from the real face on the OnePlus. The bigger win is the GPU
+        // Face Landmarker on the 256 px crop.
         val detectorBase = BaseOptions.builder()
             .setModelAssetPath(DETECTOR_MODEL)
-            .setDelegate(delegate)
+            .setDelegate(Delegate.CPU)
             .build()
         detector = FaceDetector.createFromOptions(
             context,
@@ -212,9 +223,9 @@ class FaceTracker(
                 .setBaseOptions(lmBase)
                 .setRunningMode(RunningMode.VIDEO)
                 .setNumFaces(1)
-                .setMinFaceDetectionConfidence(0.3f)
-                .setMinFacePresenceConfidence(0.3f)
-                .setMinTrackingConfidence(0.3f)
+                .setMinFaceDetectionConfidence(0.2f)
+                .setMinFacePresenceConfidence(0.2f)
+                .setMinTrackingConfidence(0.2f)
                 .setOutputFaceBlendshapes(false)
                 .setOutputFacialTransformationMatrixes(true)
                 .build(),
@@ -230,12 +241,18 @@ class FaceTracker(
         detections: List<com.google.mediapipe.tasks.components.containers.Detection>,
         detWidth: Int,
         detHeight: Int,
+        roi: DetRoi,
     ): DetectionChoice? {
-        val scaleX = fullFrameW.toFloat() / detWidth.coerceAtLeast(1)
-        val scaleY = fullFrameH.toFloat() / detHeight.coerceAtLeast(1)
+        val scaleX = roi.width.toFloat() / detWidth.coerceAtLeast(1)
+        val scaleY = roi.height.toFloat() / detHeight.coerceAtLeast(1)
         val boxes = detections.mapNotNull { d ->
             val raw = d.boundingBox()
-            val b = RectF(raw.left * scaleX, raw.top * scaleY, raw.right * scaleX, raw.bottom * scaleY)
+            val b = RectF(
+                roi.x + raw.left * scaleX,
+                roi.y + raw.top * scaleY,
+                roi.x + raw.right * scaleX,
+                roi.y + raw.bottom * scaleY,
+            )
             val score = d.categories().maxOfOrNull { it.score() } ?: 0f
             if (score < MIN_DETECTION_SCORE) return@mapNotNull null
             if (b.width() < MIN_FACE_BOX || b.height() < MIN_FACE_BOX) return@mapNotNull null
@@ -254,7 +271,7 @@ class FaceTracker(
         val ref = lastGood?.takeIf { SystemClock.elapsedRealtime() - lastGoodMs <= FACE_REFERENCE_MS }
             ?: activeCrop?.let { c -> HeldFace(ByteArray(0), null, 1f, c.centerX, c.centerY) }
         val maxJump = maxOf(MAX_FACE_JUMP_PX, fullFrameH * MAX_FACE_JUMP_FRACTION)
-        val chosen: Pair<RectF, Float> = if (ref != null) {
+        val pool = if (ref != null) {
             val limited = boxes.filter { (b, _) ->
                 hypot((b.centerX() - ref.centerX).toDouble(), (b.centerY() - ref.centerY).toDouble()) <=
                     maxJump
@@ -263,30 +280,108 @@ class FaceTracker(
                 // No box near the currently tracked face: keep the old crop.
                 return null
             }
-            limited.minByOrNull { (b, _) ->
-                hypot((b.centerX() - ref.centerX).toDouble(), (b.centerY() - ref.centerY).toDouble())
-            }!!
+            limited
         } else {
-            boxes.maxByOrNull { it.second }!!
+            boxes
         }
-        val (b, score) = chosen
+        // Far/tilted faces often produce several small overlapping boxes.
+        // Cluster nearby boxes and use their union as the face region.
+        val groups = mutableListOf<MutableList<Pair<RectF, Float>>>()
+        for (item in pool) {
+            var target: MutableList<Pair<RectF, Float>>? = null
+            for (g in groups) {
+                if (g.any { nearBoxes(it.first, item.first) }) {
+                    target = g
+                    break
+                }
+            }
+            if (target == null) {
+                target = mutableListOf()
+                groups.add(target)
+            }
+            target.add(item)
+        }
+        val group = if (ref != null) {
+            groups.minByOrNull { g -> hypot((unionOf(g).centerX() - ref.centerX).toDouble(), (unionOf(g).centerY() - ref.centerY).toDouble()) }!!
+        } else {
+            groups.maxByOrNull { g -> g.sumOf { it.second.toDouble() } + g.size * 0.05 }!!
+        }
+        val union = unionOf(group)
+        val score = group.maxOf { it.second }
         val minSide = minOf(fullFrameW, fullFrameH)
-        val side = (maxOf(b.width(), b.height()) * CROP_MARGIN)
-            .coerceIn(32f, minSide.toFloat())
+        val minCrop = (minSide * MIN_CROP_FRACTION).coerceAtLeast(32f)
+        val side = (maxOf(union.width(), union.height()) * CROP_MARGIN)
+            .coerceAtLeast(minCrop)
+            .coerceAtMost(minSide.toFloat())
             .toInt()
             .coerceAtLeast(16)
         if (side > minSide) return null
-        val x0 = (b.centerX() - side / 2f).roundToInt().coerceIn(0, fullFrameW - side)
-        val y0 = (b.centerY() - side / 2f).roundToInt().coerceIn(0, fullFrameH - side)
+        val x0 = (union.centerX() - side / 2f).roundToInt().coerceIn(0, fullFrameW - side)
+        val y0 = (union.centerY() - side / 2f).roundToInt().coerceIn(0, fullFrameH - side)
         return DetectionChoice(
-            crop = CropSpec(x0, y0, side, b.centerX(), b.centerY(), score),
+            crop = CropSpec(x0, y0, side, union.centerX(), union.centerY(), score),
             candidateCount = boxes.size,
             summary = summary,
         )
     }
 
+    private fun nearBoxes(a: RectF, b: RectF): Boolean {
+        val limit = maxOf(a.width(), a.height(), b.width(), b.height()) * CLUSTER_NEAR_FACTOR
+        return kotlin.math.abs(a.centerX() - b.centerX()) <= limit &&
+            kotlin.math.abs(a.centerY() - b.centerY()) <= limit
+    }
+
+    private fun unionOf(group: List<Pair<RectF, Float>>): RectF {
+        var left = Float.MAX_VALUE
+        var top = Float.MAX_VALUE
+        var right = -Float.MAX_VALUE
+        var bottom = -Float.MAX_VALUE
+        for ((b, _) in group) {
+            left = minOf(left, b.left)
+            top = minOf(top, b.top)
+            right = maxOf(right, b.right)
+            bottom = maxOf(bottom, b.bottom)
+        }
+        return RectF(left, top, right, bottom)
+    }
+
     private var fullFrameW = 1
     private var fullFrameH = 1
+
+    /**
+     * Full-frame detection sees a room-distance face as only a few pixels at
+     * the 192 px detector input. Search a square ROI around the tracked face,
+     * or the upper square during acquisition, so the face is larger. Fall
+     * back to the full frame on alternate acquisition attempts.
+     */
+    private fun chooseDetectorRoi(
+        fullW: Int,
+        fullH: Int,
+        crop: CropSpec?,
+        nowMs: Long,
+    ): DetRoi {
+        val minSide = minOf(fullW, fullH).coerceAtLeast(32)
+        val last = lastGood?.takeIf { nowMs - lastGoodMs <= FACE_REFERENCE_MS }
+        val refX = last?.centerX ?: crop?.centerX
+        val refY = last?.centerY ?: crop?.centerY
+        if (refX != null && refY != null) {
+            val wanted = ((crop?.side ?: 180) * 3f).coerceAtLeast(240f).coerceAtMost(minSide.toFloat())
+            val side = wanted.roundToInt().coerceAtLeast(32)
+            val x0 = (refX - side / 2f).roundToInt().coerceIn(0, fullW - side)
+            val y0 = (refY - side / 2f).roundToInt().coerceIn(0, fullH - side)
+            return DetRoi(x0, y0, side, side)
+        }
+        if (fullW == fullH) return DetRoi(0, 0, fullW, fullH)
+        // Acquisition mostly uses the upper square (larger face); every
+        // fourth attempt scans the full frame in case the face is lower.
+        acquisitionAttempts += 1
+        return if (acquisitionAttempts % 4 != 0) {
+            val side = minSide
+            DetRoi(0, 0, side, side)
+        } else {
+            DetRoi(0, 0, fullW, fullH)
+        }
+    }
 
     private fun processNext() {
         scheduled.set(false)
@@ -321,17 +416,26 @@ class FaceTracker(
             val needDetection = crop == null || nowMs - lastDetectMs >= DETECT_INTERVAL_MS
             if (needDetection) {
                 val detStart = SystemClock.elapsedRealtimeNanos()
+                val roi = chooseDetectorRoi(fullW, fullH, crop, nowMs)
+                val roiBitmap = if (roi.x == 0 && roi.y == 0 && roi.width == fullW && roi.height == fullH) {
+                    bitmap
+                } else {
+                    Bitmap.createBitmap(bitmap, roi.x, roi.y, roi.width, roi.height)
+                }
                 val detScale = minOf(
                     1f,
-                    DETECTOR_MAX_SIDE / fullW.toFloat(),
-                    DETECTOR_MAX_SIDE / fullH.toFloat(),
+                    DETECTOR_MAX_SIDE / roi.width.toFloat(),
+                    DETECTOR_MAX_SIDE / roi.height.toFloat(),
                 )
-                val detW = (fullW * detScale).roundToInt().coerceAtLeast(1)
-                val detH = (fullH * detScale).roundToInt().coerceAtLeast(1)
+                val detW = (roi.width * detScale).roundToInt().coerceAtLeast(1)
+                val detH = (roi.height * detScale).roundToInt().coerceAtLeast(1)
                 val detBitmap = if (detScale < 0.999f) {
-                    Bitmap.createScaledBitmap(bitmap, detW, detH, true)
+                    Bitmap.createScaledBitmap(roiBitmap, detW, detH, true)
                 } else {
-                    bitmap
+                    roiBitmap
+                }
+                if (roiBitmap !== bitmap && roiBitmap !== detBitmap && !roiBitmap.isRecycled) {
+                    roiBitmap.recycle()
                 }
                 val detImage = BitmapImageBuilder(detBitmap).build()
                 // Do NOT close detImage here: MPImage.close() recycles the
@@ -343,16 +447,17 @@ class FaceTracker(
                 }
                 detMs = (SystemClock.elapsedRealtimeNanos() - detStart) / 1_000_000f
                 lastDetectMs = SystemClock.elapsedRealtime()
-                val choice = chooseDetection(detections, detW, detH)
+                val choice = chooseDetection(detections, detW, detH, roi)
                 if (choice != null) {
                     crop = choice.crop
                     activeCrop = crop
-                    stageBox = "det=${detW}x$detH sel=${choice.crop.centerX.toInt()},${choice.crop.centerY.toInt()} " +
+                    stageBox = "roi=${roi.x},${roi.y},${roi.width} det=${detW}x$detH " +
+                        "sel=${choice.crop.centerX.toInt()},${choice.crop.centerY.toInt()} " +
                         "s=${"%.2f".format(choice.crop.score)} side=${choice.crop.side} all=[${choice.summary}]"
                 } else if (crop == null) {
-                    stageBox = "det=${detW}x$detH dets=${detections.size} no-face"
+                    stageBox = "roi=${roi.x},${roi.y},${roi.width} det=${detW}x$detH dets=${detections.size} no-face"
                 } else {
-                    stageBox = "det=${detW}x$detH dets=${detections.size} keep-crop"
+                    stageBox = "roi=${roi.x},${roi.y},${roi.width} det=${detW}x$detH dets=${detections.size} keep-crop"
                 }
             } else {
                 stageBox = "cached=${crop?.centerX?.toInt()},${crop?.centerY?.toInt()}"
@@ -567,7 +672,7 @@ class FaceTracker(
         private const val LANDMARK_INPUT_SIZE = 256
         private const val MAX_LANDMARKS = 478
         private const val DETECT_INTERVAL_MS = 300L
-        private const val SKELETON_HOLD_MS = 400L
+        private const val SKELETON_HOLD_MS = 600L
         private const val POSE_HOLD_MS = 400L
         private const val FACE_REFERENCE_MS = 1000L
         private const val MIN_DETECTION_SCORE = 0.30f
@@ -575,6 +680,8 @@ class FaceTracker(
         private const val MAX_FACE_JUMP_PX = 140f
         private const val MAX_FACE_JUMP_FRACTION = 0.2f
         private const val CROP_MARGIN = 2.2f
+        private const val MIN_CROP_FRACTION = 0.18f
+        private const val CLUSTER_NEAR_FACTOR = 1.8f
         private const val DETECTOR_MAX_SIDE = 640
     }
 }
