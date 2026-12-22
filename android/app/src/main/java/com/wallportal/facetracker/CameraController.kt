@@ -354,8 +354,11 @@ class CameraController(
                         val request = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
                         request.addTarget(surface)
                         request.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
-                        request.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
                         request.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange)
+                        // Keep high-speed AE (forced 10 ms manual exposure dropped
+                        // the stream to 30 FPS on this HAL); GlPreviewReader applies
+                        // a gain in the shader to brighten dim frames for MediaPipe.
+                        request.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
                         configureAf(request, chars)
                         val burst = highSpeed.createHighSpeedRequestList(request.build())
                         highSpeed.setRepeatingBurst(burst, captureCallback, handler)

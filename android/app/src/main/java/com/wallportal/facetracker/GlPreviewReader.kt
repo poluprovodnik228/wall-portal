@@ -46,6 +46,7 @@ class GlPreviewReader(
     private var aTex = -1
     private var uMatrix = -1
     private var uTexture = -1
+    private var uGain = -1
     private var surfaceTexture: SurfaceTexture? = null
     private var surface: Surface? = null
     private var released = AtomicBoolean(false)
@@ -109,7 +110,8 @@ class GlPreviewReader(
         aTex = GLES20.glGetAttribLocation(program, "aTex")
         uMatrix = GLES20.glGetUniformLocation(program, "uMatrix")
         uTexture = GLES20.glGetUniformLocation(program, "sTexture")
-        if (aPos < 0 || aTex < 0 || uMatrix < 0 || uTexture < 0) {
+        uGain = GLES20.glGetUniformLocation(program, "uGain")
+        if (aPos < 0 || aTex < 0 || uMatrix < 0 || uTexture < 0 || uGain < 0) {
             throw IllegalStateException("shader locations missing")
         }
 
@@ -203,6 +205,7 @@ class GlPreviewReader(
             GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
             GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTexture)
             GLES20.glUniform1i(uTexture, 0)
+            GLES20.glUniform1f(uGain, 2.5f)
             GLES20.glUniformMatrix4fv(uMatrix, 1, false, matrix, 0)
             GLES20.glEnableVertexAttribArray(aPos)
             GLES20.glVertexAttribPointer(aPos, 2, GLES20.GL_FLOAT, false, 0, positions)
@@ -287,9 +290,11 @@ class GlPreviewReader(
             #extension GL_OES_EGL_image_external : require
             precision mediump float;
             uniform samplerExternalOES sTexture;
+            uniform float uGain;
             varying vec2 vTex;
             void main() {
-                gl_FragColor = texture2D(sTexture, vTex);
+                vec3 c = texture2D(sTexture, vTex).rgb * uGain;
+                gl_FragColor = vec4(min(c, vec3(1.0)), 1.0);
             }
         """
     }
