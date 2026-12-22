@@ -26,6 +26,7 @@ data class PosePacket(
 ) {
     fun faceValid(): Boolean = flags and FLAG_FACE_VALID != 0
     fun calibrated(): Boolean = flags and FLAG_CALIBRATED != 0
+    fun bodyValid(): Boolean = flags and FLAG_BODY_VALID != 0
 
     fun encode(): ByteArray {
         val buf = ByteBuffer.allocate(FRAME_LEN).order(ByteOrder.LITTLE_ENDIAN)
@@ -65,6 +66,9 @@ data class PosePacket(
 
         const val FLAG_FACE_VALID = 1 shl 0
         const val FLAG_CALIBRATED = 1 shl 1
+        const val FLAG_BODY_VALID = 1 shl 2
+        const val DEBUG_FLAG_FACE = 1 shl 0
+        const val DEBUG_FLAG_BODY = 1 shl 1
 
         private fun putHeader(buf: ByteBuffer, type: Int, payloadLen: Int) {
             buf.put(MAGIC.toByteArray(Charsets.US_ASCII))

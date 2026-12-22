@@ -30,6 +30,12 @@ const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
 pub const FLAG_FACE_VALID: u32 = 1 << 0;
 pub const FLAG_CALIBRATED: u32 = 1 << 1;
+/// Face was lost, but a body-pose fallback is active on the phone.
+pub const FLAG_BODY_VALID: u32 = 1 << 2;
+/// Debug frame carries a face mesh (478 points).
+pub const DEBUG_FLAG_FACE: u32 = 1 << 0;
+/// Debug frame carries a 33-point body pose skeleton.
+pub const DEBUG_FLAG_BODY: u32 = 1 << 1;
 
 const MSG_POSE: u8 = 1;
 const MSG_PING: u8 = 2;
@@ -110,6 +116,10 @@ impl FacePosePacket {
 
     pub fn calibrated(&self) -> bool {
         self.flags & FLAG_CALIBRATED != 0
+    }
+
+    pub fn body_valid(&self) -> bool {
+        self.flags & FLAG_BODY_VALID != 0
     }
 
     /// A pose can be applied only when the face was found, coordinates were
