@@ -8,7 +8,10 @@ mod renderer;
 mod scenes;
 mod tracker_server;
 
-use android_face_server::{AndroidFaceServer, FaceDebugSnapshot, FaceSnapshot, DEBUG_FLAG_BODY};
+use android_face_server::{
+    AndroidFaceServer, FaceDebugSnapshot, FaceSnapshot, DEBUG_FLAG_BODY,
+    DEBUG_FLAG_BODY_HEAD_VALID, DEBUG_FLAG_HELD,
+};
 use bluemap::load_bluemap_assets;
 use egui::{Color32, FontId, Pos2, Rect, Stroke, Vec2 as EguiVec2};
 use glam::{Vec2, Vec3};
@@ -2599,7 +2602,17 @@ impl WallPortalApp {
                                             let face_txt = if p.face_valid() {
                                                 "лицо найдено"
                                             } else if p.body_valid() {
-                                                "тело · предсказание"
+                                                if p.position_held() {
+                                                    if p.body_head_valid() {
+                                                        "тело · голова · удержание"
+                                                    } else {
+                                                        "тело · удержание"
+                                                    }
+                                                } else if p.body_head_valid() {
+                                                    "тело · голова"
+                                                } else {
+                                                    "тело · голова не определена"
+                                                }
                                             } else {
                                                 "лицо потеряно"
                                             };
@@ -2747,7 +2760,17 @@ impl WallPortalApp {
                     let mode = if p.face_valid() {
                         "лицо"
                     } else if p.body_valid() {
-                        "тело · предсказание"
+                        if p.position_held() {
+                            if p.body_head_valid() {
+                                "тело · голова · удержание"
+                            } else {
+                                "тело · удержание"
+                            }
+                        } else if p.body_head_valid() {
+                            "тело · голова"
+                        } else {
+                            "тело · голова не определена"
+                        }
                     } else {
                         "нет лица"
                     };
@@ -3379,6 +3402,8 @@ fn paint_face_canvas(
         let count = dbg.packet.count as usize;
         let points = &dbg.packet.points;
         let is_body = dbg.packet.flags & DEBUG_FLAG_BODY != 0;
+        let is_held = dbg.packet.flags & DEBUG_FLAG_HELD != 0;
+        let body_head_valid = dbg.packet.flags & DEBUG_FLAG_BODY_HEAD_VALID != 0;
         let point = |i: usize| -> Option<Pos2> {
             if i >= count {
                 return None;
@@ -3388,10 +3413,23 @@ fn paint_face_canvas(
             Some(Pos2::new(rect.min.x + x * rect.width(), rect.min.y + y * rect.height()))
         };
         let (stroke, label, color) = if is_body {
+            let state = if is_held {
+                "удержание"
+            } else if body_head_valid {
+                "голова"
+            } else {
+                "голова не определена"
+            };
             (
                 Stroke::new(if large { 2.2 } else { 1.4 }, Color32::from_rgb(245, 166, 70)),
-                format!("Тело · предсказание · {} точек", count),
+                format!("Тело · {} · {} точек", state, count),
                 Color32::from_rgb(245, 190, 120),
+            )
+        } else if is_held {
+            (
+                Stroke::new(if large { 1.8 } else { 1.2 }, Color32::from_rgb(170, 190, 190)),
+                format!("Лицо · удержание · {} точек", count),
+                Color32::from_rgb(190, 205, 200),
             )
         } else {
             (
@@ -3411,26 +3449,30 @@ fn paint_face_canvas(
                     painter.circle_filled(p, if large { 2.8 } else { 1.8 }, color);
                 }
             }
-            // Approximate head/eye marker from the pose's eye points.
-            if let (Some(a), Some(b)) = (point(2), point(5)) {
-                let eye = Pos2::new((a.x + b.x) * 0.5, (a.y + b.y) * 0.5);
-                painter.circle_filled(eye, if large { 7.0 } else { 4.0 }, Color32::from_rgb(255, 205, 110));
-                painter.circle_stroke(
-                    eye,
-                    if large { 14.0 } else { 7.0 },
-                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(245, 190, 120, 170)),
+            // Only draw a head square for a pose head that passed Android's
+            // confidence and anatomy checks. A body skeleton alone must not
+            // put a marker on the chest or hips.
+            if body_head_valid {
+                if let (Some(a), Some(b)) = (point(2), point(5)) {
+                    let eye = Pos2::new((a.x + b.x) * 0.5, (a.y + b.y) * 0.5);
+                    painter.circle_filled(eye, if large { 7.0 } else { 4.0 }, Color32::from_rgb(255, 205, 110));
+                    painter.circle_stroke(
+                        eye,
+                        if large { 14.0 } else { 7.0 },
+                        Stroke::new(1.0, Color32::from_rgba_unmultiplied(245, 190, 120, 170)),
+                    );
+                }
+                let head_indices = [0usize, 2, 5, 7, 8];
+                paint_square_around_points(
+                    &painter,
+                    rect,
+                    points,
+                    count,
+                    &head_indices,
+                    1.9,
+                    Stroke::new(if large { 2.4 } else { 1.6 }, Color32::from_rgb(255, 170, 70)),
                 );
             }
-            let head_indices = [0usize, 2, 5, 7, 8];
-            paint_square_around_points(
-                &painter,
-                rect,
-                points,
-                count,
-                &head_indices,
-                1.9,
-                Stroke::new(if large { 2.4 } else { 1.6 }, Color32::from_rgb(255, 170, 70)),
-            );
         } else {
             for chain in FACE_CONNECTIONS {
                 for pair in chain.windows(2) {
