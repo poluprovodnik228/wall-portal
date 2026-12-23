@@ -26,9 +26,60 @@ class CaptureProfileTest {
     }
 
     @Test
-    fun profileCyclesAndUnknownNameFallsBackToBalanced() {
+    fun adaptiveExposureShortensForFastMotion() {
+        val slow = AdaptiveExposurePolicy.chooseExposureNs(
+            faceSpeedPxPerSec = 20f,
+            faceSizePx = 100f,
+            rawLuma = 80f,
+            currentIso = 1600,
+            maxIso = 6400,
+            minSensorNs = 100_000L,
+            maxSensorNs = 50_000_000L,
+            frameDurationNs = 33_333_333L,
+        )
+        val fast = AdaptiveExposurePolicy.chooseExposureNs(
+            faceSpeedPxPerSec = 900f,
+            faceSizePx = 100f,
+            rawLuma = 80f,
+            currentIso = 1600,
+            maxIso = 6400,
+            minSensorNs = 100_000L,
+            maxSensorNs = 50_000_000L,
+            frameDurationNs = 33_333_333L,
+        )
+        assertTrue(fast < slow)
+        assertTrue(fast >= 2_000_000L)
+    }
+
+    @Test
+    fun adaptiveExposureLengthensWhenIsoIsSaturatedAndDark() {
+        val dark = AdaptiveExposurePolicy.chooseExposureNs(
+            faceSpeedPxPerSec = 500f,
+            faceSizePx = 100f,
+            rawLuma = 20f,
+            currentIso = 6400,
+            maxIso = 6400,
+            minSensorNs = 100_000L,
+            maxSensorNs = 50_000_000L,
+            frameDurationNs = 33_333_333L,
+        )
+        val bright = AdaptiveExposurePolicy.chooseExposureNs(
+            faceSpeedPxPerSec = 500f,
+            faceSizePx = 100f,
+            rawLuma = 80f,
+            currentIso = 6400,
+            maxIso = 6400,
+            minSensorNs = 100_000L,
+            maxSensorNs = 50_000_000L,
+            frameDurationNs = 33_333_333L,
+        )
+        assertTrue(dark > bright)
+    }
+
+    @Test
+    fun profileCyclesAndUnknownNameFallsBackToAdaptive() {
         assertEquals(CaptureProfile.MOTION.next(), CaptureProfile.AUTO)
-        assertEquals(CaptureProfile.BALANCED, CaptureProfile.fromName("missing"))
+        assertEquals(CaptureProfile.ADAPTIVE, CaptureProfile.fromName("missing"))
         assertEquals(CaptureProfile.MOTION, CaptureProfile.fromName("MOTION"))
     }
 }

@@ -45,6 +45,10 @@ data class FaceObservation(
     val bodyHeadValid: Boolean = false,
     /** Capture time of the actual body measurement (may be older than this frame). */
     val bodyMeasurementTimestampUs: Long = captureTimestampUs,
+    /** Filtered face motion in full-frame pixels per second. */
+    val faceSpeedPxPerSec: Float = 0f,
+    /** Approximate current face size in full-frame pixels. */
+    val faceSizePx: Float = 0f,
 )
 
 /**
@@ -898,6 +902,8 @@ class FaceTracker(
                     bodyMeasured = bodyMeasured,
                     bodyHeadValid = bodyHeadValid,
                     bodyMeasurementTimestampUs = bodyMeasurementTimestampUs,
+                    faceSpeedPxPerSec = roiMotion.speedPxPerSec(),
+                    faceSizePx = roiMotion.currentFaceSize(),
                 ),
             )
         }

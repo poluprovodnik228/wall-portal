@@ -35,7 +35,7 @@ class MainActivity : Activity() {
     private lateinit var startButton: Button
     private lateinit var cameraButton: Button
     private lateinit var exposureButton: Button
-    @Volatile private var preferredProfile = CaptureProfile.BALANCED
+    @Volatile private var preferredProfile = CaptureProfile.ADAPTIVE
 
     private lateinit var camXField: EditText
     private lateinit var camYField: EditText
@@ -96,6 +96,7 @@ class MainActivity : Activity() {
     private val faceCallback = object : FaceTracker.Callback {
         override fun onObservation(observation: FaceObservation) {
             if (!trackerRunning.get()) return
+            camera?.updateFaceMotion(observation.faceSpeedPxPerSec, observation.faceSizePx)
             val cfg = calibration
             val isCalibrated = calibrated
             val hasLandmarks = observation.faceFound &&

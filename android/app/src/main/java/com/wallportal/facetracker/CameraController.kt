@@ -63,7 +63,10 @@ class CameraController(
     private var allowGl = true
     private var glReader: GlPreviewReader? = null
 
-    @Volatile private var captureProfile = CaptureProfile.BALANCED
+    @Volatile private var captureProfile = CaptureProfile.ADAPTIVE
+    @Volatile private var faceSpeedPxPerSec = 0f
+    @Volatile private var faceSizePx = 0f
+    private var activeExposureTargetNs = 0L
     private var manualHardwareSupported = false
     private var manualAeEnabled = false
     private var manualExposureMinNs = 1_000_000L
@@ -134,6 +137,11 @@ class CameraController(
             rebuildRepeatingRequest()
             reportStatus("Камера: режим ${profileStatusText()}")
         }
+    }
+
+    fun updateFaceMotion(speedPxPerSec: Float, sizePx: Float) {
+        if (speedPxPerSec.isFinite()) faceSpeedPxPerSec = speedPxPerSec.coerceAtLeast(0f)
+        if (sizePx.isFinite() && sizePx > 0f) faceSizePx = sizePx
     }
 
     @SuppressLint("MissingPermission")
@@ -295,6 +303,30 @@ class CameraController(
         }
     }
 
+    private fun requestedExposureNs(frameDurationNs: Long): Long? {
+        val profile = captureProfile
+        val rawLuma = glReader?.lastRawLuma() ?: 0f
+        val target = when {
+            profile.adaptive -> AdaptiveExposurePolicy.chooseExposureNs(
+                faceSpeedPxPerSec = faceSpeedPxPerSec,
+                faceSizePx = faceSizePx,
+                rawLuma = rawLuma,
+                currentIso = desiredIso,
+                maxIso = manualIsoMax,
+                minSensorNs = manualExposureMinNs,
+                maxSensorNs = manualExposureMaxNs,
+                frameDurationNs = frameDurationNs,
+            )
+            else -> profile.exposureNs ?: return null
+        }
+        return ManualAePolicy.clampExposureNs(
+            target,
+            manualExposureMinNs,
+            manualExposureMaxNs,
+            frameDurationNs,
+        )
+    }
+
     private fun configureCaptureRequest(
         request: CaptureRequest.Builder,
         chars: CameraCharacteristics,
@@ -304,20 +336,16 @@ class CameraController(
         request.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
         request.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange)
         configureAf(request, chars)
-        val targetExposure = captureProfile.exposureNs
-        if (manualAllowed && targetExposure != null) {
-            val frameDurationNs = 1_000_000_000L / fpsRange.upper.coerceAtLeast(1)
-            val exposureNs = ManualAePolicy.clampExposureNs(
-                targetExposure,
-                manualExposureMinNs,
-                manualExposureMaxNs,
-                frameDurationNs,
-            )
+        val frameDurationNs = 1_000_000_000L / fpsRange.upper.coerceAtLeast(1)
+        val exposureNs = if (manualAllowed) requestedExposureNs(frameDurationNs) else null
+        if (exposureNs != null) {
+            activeExposureTargetNs = exposureNs
             request.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
             request.set(CaptureRequest.SENSOR_EXPOSURE_TIME, exposureNs)
             request.set(CaptureRequest.SENSOR_SENSITIVITY, desiredIso)
             request.set(CaptureRequest.SENSOR_FRAME_DURATION, frameDurationNs)
         } else {
+            activeExposureTargetNs = 0L
             // Camera2 ignores manual SENSOR_* keys while AE_MODE is ON, so the
             // same repeating builder can switch back to automatic exposure.
             request.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
@@ -325,9 +353,10 @@ class CameraController(
     }
 
     private fun profileStatusText(): String = when {
-        captureProfile.exposureNs == null -> "авто"
-        manualAeEnabled -> "выд. ${captureProfile.label}"
-        else -> "авто (${captureProfile.label} недоступно)"
+        !captureProfile.usesManualControl -> "авто"
+        !manualAeEnabled -> "авто (${captureProfile.label} недоступно)"
+        captureProfile.adaptive -> "адаптивная выдержка"
+        else -> "выд. ${captureProfile.label}"
     }
 
     private fun rebuildRepeatingRequest() {
@@ -609,12 +638,13 @@ class CameraController(
             if (e != null) exposureNs = e
             val s = result.get(CaptureResult.SENSOR_SENSITIVITY)
             if (s != null) iso = s
-            if (manualAeEnabled && captureProfile.exposureNs != null) {
+            if (manualAeEnabled && captureProfile.usesManualControl) {
                 val nowNs = SystemClock.elapsedRealtimeNanos()
                 if (nowNs - lastManualAeNs >= 120_000_000L) {
                     lastManualAeNs = nowNs
                     val rawLuma = glReader?.lastRawLuma() ?: 0f
                     if (rawLuma > 1f) {
+                        var mustRebuild = false
                         val nextIso = ManualAePolicy.adjustIso(
                             desiredIso,
                             rawLuma,
@@ -624,8 +654,19 @@ class CameraController(
                         )
                         if (nextIso != desiredIso) {
                             desiredIso = nextIso
-                            rebuildRepeatingRequest()
+                            mustRebuild = true
                         }
+                        if (captureProfile.adaptive) {
+                            val frameNs = 1_000_000_000L /
+                                (activeFpsRange?.upper?.coerceAtLeast(1) ?: 30)
+                            val nextExposure = requestedExposureNs(frameNs)
+                            if (nextExposure != null) {
+                                val delta = kotlin.math.abs(nextExposure - activeExposureTargetNs)
+                                val threshold = maxOf(500_000L, activeExposureTargetNs / 20L)
+                                if (delta > threshold) mustRebuild = true
+                            }
+                        }
+                        if (mustRebuild) rebuildRepeatingRequest()
                     }
                 }
             }

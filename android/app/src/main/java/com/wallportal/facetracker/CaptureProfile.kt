@@ -7,17 +7,24 @@ import kotlin.math.roundToInt
  * blur while tracking; ISO is adjusted from the measured raw luma when manual
  * sensor control is available.
  */
-enum class CaptureProfile(val label: String, val exposureNs: Long?) {
+enum class CaptureProfile(
+    val label: String,
+    val exposureNs: Long?,
+    val adaptive: Boolean = false,
+) {
     AUTO("авто", null),
+    ADAPTIVE("адапт.", null, adaptive = true),
     LOW_LIGHT("1/60", 16_666_667L),
     BALANCED("1/120", 8_333_333L),
     MOTION("1/240", 4_166_667L);
+
+    val usesManualControl: Boolean get() = exposureNs != null || adaptive
 
     fun next(): CaptureProfile = entries[(ordinal + 1) % entries.size]
 
     companion object {
         fun fromName(name: String?): CaptureProfile =
-            entries.firstOrNull { it.name == name } ?: BALANCED
+            entries.firstOrNull { it.name == name } ?: ADAPTIVE
     }
 }
 
@@ -50,6 +57,7 @@ object ManualAePolicy {
     fun initialIso(profile: CaptureProfile, minIso: Int, maxIso: Int): Int {
         val preferred = when (profile) {
             CaptureProfile.AUTO -> 1600
+            CaptureProfile.ADAPTIVE -> 3200
             CaptureProfile.LOW_LIGHT -> 1600
             CaptureProfile.BALANCED -> 3200
             CaptureProfile.MOTION -> 5000
