@@ -36,6 +36,8 @@ pub const FLAG_BODY_VALID: u32 = 1 << 2;
 pub const DEBUG_FLAG_FACE: u32 = 1 << 0;
 /// Debug frame carries a 33-point body pose skeleton.
 pub const DEBUG_FLAG_BODY: u32 = 1 << 1;
+/// Debug face mesh is a short visual hold, not a fresh measurement.
+pub const DEBUG_FLAG_HELD: u32 = 1 << 2;
 
 const MSG_POSE: u8 = 1;
 const MSG_PING: u8 = 2;

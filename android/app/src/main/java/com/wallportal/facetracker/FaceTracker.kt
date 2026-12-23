@@ -35,6 +35,10 @@ data class FaceObservation(
     /** Face lost; 33-point body fallback is available for the preview. */
     val bodyFound: Boolean = false,
     val bodyLandmarks: ByteArray? = null,
+    /** Landmarks are a short visual hold, not a fresh face measurement. */
+    val heldFace: Boolean = false,
+    /** Capture time of the actual face measurement (may be older than this frame). */
+    val measurementTimestampUs: Long = captureTimestampUs,
 )
 
 /**
@@ -78,6 +82,7 @@ class FaceTracker(
         val poseScale: Float,
         val centerX: Float,
         val centerY: Float,
+        val measurementTimestampUs: Long = 0L,
     )
 
     private data class DetectionChoice(
@@ -496,6 +501,7 @@ class FaceTracker(
         var held = false
         var matrix: FloatArray? = null
         var landmarks: ByteArray? = null
+        var measurementTimestampUs = frame.timestampUs
         var poseScale = 1f
         var errorMsg: String? = null
         var stageBox: String = "none"
@@ -674,6 +680,7 @@ class FaceTracker(
                         poseScale = poseScale,
                         centerX = centerX,
                         centerY = centerY,
+                        measurementTimestampUs = frame.timestampUs,
                     )
                     lastGoodMs = SystemClock.elapsedRealtime()
                     if (bounds != null) {
@@ -719,17 +726,13 @@ class FaceTracker(
                     val last = lastGood
                     val ageMs = now - lastGoodMs
                     if (last != null && ageMs <= SKELETON_HOLD_MS) {
-                        // Keep the skeleton steady for a few frames while the
-                        // landmarker re-acquires the face. Pose data goes stale
-                        // sooner than the 2D skeleton.
-                        found = true
+                        // Keep only the 2D skeleton visually steady. A held
+                        // result is never a fresh face measurement and must
+                        // not send a stale pose or block body fallback.
                         held = true
                         diagnostics.recordHeldFace()
                         landmarks = last.landmarks
-                        if (ageMs <= POSE_HOLD_MS) {
-                            matrix = last.matrix
-                            poseScale = last.poseScale
-                        }
+                        measurementTimestampUs = last.measurementTimestampUs
                     } else {
                         // Drop the crop after repeated misses or when the face
                         // has been gone for too long, so we re-detect fresh.
@@ -748,14 +751,10 @@ class FaceTracker(
                 val holdNow = SystemClock.elapsedRealtime()
                 val ageMs = holdNow - lastGoodMs
                 if (last != null && ageMs <= SKELETON_HOLD_MS) {
-                    found = true
                     held = true
                     diagnostics.recordHeldFace()
                     landmarks = last.landmarks
-                    if (ageMs <= POSE_HOLD_MS) {
-                        matrix = last.matrix
-                        poseScale = last.poseScale
-                    }
+                    measurementTimestampUs = last.measurementTimestampUs
                 }
                 consecutiveMisses += 1
                 if (consecutiveMisses >= 2) {
@@ -867,6 +866,8 @@ class FaceTracker(
                     poseScale = poseScale,
                     bodyFound = bodyFound,
                     bodyLandmarks = bodyLandmarks,
+                    heldFace = held,
+                    measurementTimestampUs = measurementTimestampUs,
                 ),
             )
         }
@@ -991,7 +992,6 @@ class FaceTracker(
         private const val BODY_HOLD_MS = 400L
         private const val DETECT_INTERVAL_MS = 300L
         private const val SKELETON_HOLD_MS = 600L
-        private const val POSE_HOLD_MS = 400L
         private const val FACE_REFERENCE_MS = 1000L
         private const val MIN_DETECTION_SCORE = 0.30f
         private const val MIN_FACE_BOX = 20f

@@ -69,6 +69,7 @@ data class PosePacket(
         const val FLAG_BODY_VALID = 1 shl 2
         const val DEBUG_FLAG_FACE = 1 shl 0
         const val DEBUG_FLAG_BODY = 1 shl 1
+        const val DEBUG_FLAG_HELD = 1 shl 2
 
         private fun putHeader(buf: ByteBuffer, type: Int, payloadLen: Int) {
             buf.put(MAGIC.toByteArray(Charsets.US_ASCII))

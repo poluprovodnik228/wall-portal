@@ -103,6 +103,10 @@ class MainActivity : Activity() {
                 observation.bodyFound &&
                 observation.bodyLandmarks != null &&
                 observation.bodyLandmarks!!.isNotEmpty()
+            val hasHeldFace = !hasLandmarks &&
+                observation.heldFace &&
+                observation.landmarks != null &&
+                observation.landmarks!!.isNotEmpty()
             val hasMatrix = observation.matrix != null
             var convertStartNs = 0L
             val pose = if (hasLandmarks && hasMatrix) {
@@ -186,13 +190,24 @@ class MainActivity : Activity() {
                 val debugFlags = when {
                     hasLandmarks -> PosePacket.DEBUG_FLAG_FACE
                     hasBody -> PosePacket.DEBUG_FLAG_BODY
+                    hasHeldFace -> PosePacket.DEBUG_FLAG_FACE or PosePacket.DEBUG_FLAG_HELD
                     else -> 0
                 }
-                val debugPoints = if (hasLandmarks) observation.landmarks else observation.bodyLandmarks
+                val debugPoints = when {
+                    hasLandmarks -> observation.landmarks
+                    hasBody -> observation.bodyLandmarks
+                    hasHeldFace -> observation.landmarks
+                    else -> null
+                }
+                val debugTsUs = if (hasLandmarks || hasHeldFace) {
+                    observation.measurementTimestampUs
+                } else {
+                    observation.captureTimestampUs
+                }
                 tcp.sendDebug(
                     PosePacket.encodeDebug(
                         debugSequence.incrementAndGet(),
-                        observation.captureTimestampUs,
+                        debugTsUs,
                         debugFlags,
                         debugPoints,
                     ),
@@ -218,6 +233,7 @@ class MainActivity : Activity() {
                 android.util.Log.i(
                     "WallPortalFace",
                     "face found=$hasLandmarks landmarks=${(observation.landmarks?.size ?: 0) / 2} " +
+                        "held=$hasHeldFace " +
                         "body=$hasBody bodyPoints=${(observation.bodyLandmarks?.size ?: 0) / 2} " +
                         "matrix=$hasMatrix poseValid=$geometryValid " +
                         "poseConvert=${"%.2f".format(poseConvertMs)}ms " +
