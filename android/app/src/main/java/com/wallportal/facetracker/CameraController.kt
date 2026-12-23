@@ -15,6 +15,7 @@ import android.hardware.camera2.CaptureResult
 import android.hardware.camera2.TotalCaptureResult
 import android.media.Image
 import android.media.ImageReader
+import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.SystemClock
@@ -194,6 +195,57 @@ class CameraController(
         }
     }
 
+    private fun logCameraCapabilities(
+        id: String,
+        chars: CameraCharacteristics,
+        map: android.hardware.camera2.params.StreamConfigurationMap,
+        fpsRanges: List<android.util.Range<Int>>,
+    ) {
+        val exposure = chars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
+        val sensitivity = chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
+        val afModes = chars.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES)?.toList()
+        val caps = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)?.toList()
+        val yuvSizes = try {
+            map.getOutputSizes(ImageFormat.YUV_420_888)?.toList().orEmpty()
+        } catch (_: Throwable) {
+            emptyList()
+        }
+        val surfaceSizes = try {
+            map.getOutputSizes(SurfaceTexture::class.java)?.toList().orEmpty()
+        } catch (_: Throwable) {
+            emptyList()
+        }
+        val physicalIds = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            try {
+                chars.physicalCameraIds.toList()
+            } catch (_: Throwable) {
+                emptyList()
+            }
+        } else {
+            emptyList()
+        }
+        val intrinsics = chars.get(CameraCharacteristics.LENS_INTRINSIC_CALIBRATION)
+            ?.joinToString(",") { "%.2f".format(it) }
+        val distortion = chars.get(CameraCharacteristics.LENS_DISTORTION)
+            ?.joinToString(",") { "%.4f".format(it) }
+        Log.i(
+            TAG,
+            "caps id=$id facing=${chars.get(CameraCharacteristics.LENS_FACING)} " +
+                "hw=${chars.get(CameraCharacteristics.INFO_SUPPORTED_HARDWARE_LEVEL)} " +
+                "caps=$caps physical=$physicalIds " +
+                "exposureNs=${exposure?.lower}-${exposure?.upper} " +
+                "iso=${sensitivity?.lower}-${sensitivity?.upper} " +
+                "af=$afModes " +
+                "fps=$fpsRanges " +
+                "focal=${chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.contentToString()} " +
+                "sensor=${chars.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)} " +
+                "active=${chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)} " +
+                "intrinsics=$intrinsics distortion=$distortion " +
+                "yuv=${yuvSizes.take(12).joinToString(",") { "${it.width}x${it.height}" }} " +
+                "surface=${surfaceSizes.take(12).joinToString(",") { "${it.width}x${it.height}" }}",
+        )
+    }
+
     private fun createCaptureSession(camera: CameraDevice) {
         val chars = manager.getCameraCharacteristics(camera.id)
         val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
@@ -206,6 +258,7 @@ class CameraController(
             TAG,
             "camera ${camera.id} (${desiredLens.label}) normalFps=$normalRanges rotation=$frameRotationDegrees allowGl=$allowGl",
         )
+        logCameraCapabilities(camera.id, chars, map, normalRanges)
         // Tracking does not need 60 FPS: constrained high-speed sessions on
         // this OnePlus force 640x480 with 4 ms exposure and ISO 5000-6400,
         // which smears a room-distance face. Use a normal 30 FPS session
