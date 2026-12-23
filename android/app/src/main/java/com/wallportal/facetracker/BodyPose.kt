@@ -27,4 +27,5 @@ data class BodyPoseResult(
     val points: List<BodyPoint>,
     /** Byte-quantized coordinates for the preview debug packet only. */
     val encoded: ByteArray,
+    val timestampUs: Long,
 )

@@ -32,12 +32,22 @@ pub const FLAG_FACE_VALID: u32 = 1 << 0;
 pub const FLAG_CALIBRATED: u32 = 1 << 1;
 /// Face was lost, but a body-pose fallback is active on the phone.
 pub const FLAG_BODY_VALID: u32 = 1 << 2;
+/// Pose Landmarker reported an anatomically valid head position.
+pub const FLAG_BODY_HEAD_VALID: u32 = 1 << 3;
+/// Face Landmarker produced a fresh measurement (not a held skeleton).
+pub const FLAG_FACE_MEASURED: u32 = 1 << 4;
+/// The position is a short-term prediction, not a measured face pose.
+pub const FLAG_POSITION_PREDICTED: u32 = 1 << 5;
+/// The position is held from the last valid face measurement.
+pub const FLAG_POSITION_HELD: u32 = 1 << 6;
 /// Debug frame carries a face mesh (478 points).
 pub const DEBUG_FLAG_FACE: u32 = 1 << 0;
 /// Debug frame carries a 33-point body pose skeleton.
 pub const DEBUG_FLAG_BODY: u32 = 1 << 1;
 /// Debug face mesh is a short visual hold, not a fresh measurement.
 pub const DEBUG_FLAG_HELD: u32 = 1 << 2;
+/// Body debug frame has a validated head position.
+pub const DEBUG_FLAG_BODY_HEAD_VALID: u32 = 1 << 3;
 
 const MSG_POSE: u8 = 1;
 const MSG_PING: u8 = 2;
@@ -122,6 +132,22 @@ impl FacePosePacket {
 
     pub fn body_valid(&self) -> bool {
         self.flags & FLAG_BODY_VALID != 0
+    }
+
+    pub fn body_head_valid(&self) -> bool {
+        self.flags & FLAG_BODY_HEAD_VALID != 0
+    }
+
+    pub fn face_measured(&self) -> bool {
+        self.flags & FLAG_FACE_MEASURED != 0
+    }
+
+    pub fn position_predicted(&self) -> bool {
+        self.flags & FLAG_POSITION_PREDICTED != 0
+    }
+
+    pub fn position_held(&self) -> bool {
+        self.flags & FLAG_POSITION_HELD != 0
     }
 
     /// A pose can be applied only when the face was found, coordinates were
@@ -850,6 +876,23 @@ mod tests {
         let header = decode_header(encoded[..8].try_into().unwrap()).unwrap();
         assert_eq!(header.kind, FrameKind::Pose);
         assert_eq!(decode_frame(header.kind, &encoded[8..]).unwrap(), FaceFrame::Pose(pose));
+    }
+
+    #[test]
+    fn pose_flags_distinguish_measured_body_head_and_held_position() {
+        let mut pose = sample_pose();
+        pose.flags = FLAG_FACE_MEASURED | FLAG_CALIBRATED;
+        assert!(pose.face_measured());
+        assert!(!pose.face_valid());
+        assert!(!pose.body_valid());
+        assert!(!pose.position_held());
+
+        pose.flags = FLAG_CALIBRATED | FLAG_BODY_VALID | FLAG_BODY_HEAD_VALID | FLAG_POSITION_HELD;
+        assert!(pose.body_valid());
+        assert!(pose.body_head_valid());
+        assert!(pose.position_held());
+        assert!(!pose.position_predicted());
+        assert!(!pose.pose_valid());
     }
 
     #[test]

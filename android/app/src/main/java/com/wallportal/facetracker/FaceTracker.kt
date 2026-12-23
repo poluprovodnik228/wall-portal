@@ -39,6 +39,12 @@ data class FaceObservation(
     val heldFace: Boolean = false,
     /** Capture time of the actual face measurement (may be older than this frame). */
     val measurementTimestampUs: Long = captureTimestampUs,
+    /** Body landmarks came from a new Pose inference on this frame. */
+    val bodyMeasured: Boolean = false,
+    /** The pose's head passed confidence and anatomy checks. */
+    val bodyHeadValid: Boolean = false,
+    /** Capture time of the actual body measurement (may be older than this frame). */
+    val bodyMeasurementTimestampUs: Long = captureTimestampUs,
 )
 
 /**
@@ -129,6 +135,7 @@ class FaceTracker(
     private var lastPoseRunMs = 0L
     private var lastBodyPose: BodyPoseResult? = null
     private var lastBodyAtMs = 0L
+    private var lastBodyHeadValid = false
     private var lastProcessedCaptureUs = 0L
     private var lastFrameIntervalMs = 0f
 
@@ -204,6 +211,7 @@ class FaceTracker(
         lastPoseRunMs = 0L
         lastBodyPose = null
         lastBodyAtMs = 0L
+        lastBodyHeadValid = false
         activeCrop = null
         roiMotion.reset()
         lastGood = null
@@ -508,7 +516,10 @@ class FaceTracker(
         var stageLm: String = "not-run"
         var stageBody: String = "off"
         var bodyFound = false
+        var bodyMeasured = false
+        var bodyHeadValid = false
         var bodyLandmarks: ByteArray? = null
+        var bodyMeasurementTimestampUs = frame.timestampUs
         var detMs = 0f
         var lmMs = 0f
         var prepMs = 0f
@@ -781,14 +792,18 @@ class FaceTracker(
                 val heldBody = lastBodyPose
                 if (heldBody != null && poseNow - lastBodyAtMs <= BODY_HOLD_MS) {
                     bodyFound = true
+                    bodyMeasured = bodyMeasuredThisFrame
+                    bodyMeasurementTimestampUs = heldBody.timestampUs
                     bodyLandmarks = heldBody.encoded
                     // Only a fresh pose measurement may steer the face ROI.
                     // Replaying the same held landmarks must not overwrite the
                     // detector's search state every frame.
                     if (bodyMeasuredThisFrame) {
                         val predictedCrop = bodyCrop(heldBody, fullW, fullH)
-                        diagnostics.recordBodyPose(headValid = predictedCrop != null)
-                        if (predictedCrop == null) {
+                        lastBodyHeadValid = predictedCrop != null
+                        bodyHeadValid = lastBodyHeadValid
+                        diagnostics.recordBodyPose(headValid = bodyHeadValid)
+                        if (!bodyHeadValid) {
                             diagnostics.record(TrackingLossReason.BODY_HEAD_INVALID)
                         }
                         if (predictedCrop != null) {
@@ -800,7 +815,10 @@ class FaceTracker(
                             stageBody = "body=${heldBody.points.size} head-invalid"
                         }
                     } else {
-                        stageBody = "body=${heldBody.points.size} held"
+                        // Surface the last head-validation result on held body
+                        // frames, but still mark them as not freshly measured.
+                        bodyHeadValid = lastBodyHeadValid
+                        stageBody = "body=${heldBody.points.size} held headValid=$bodyHeadValid"
                     }
                 } else if (heldBody != null) {
                     stageBody = "stale"
@@ -877,6 +895,9 @@ class FaceTracker(
                     bodyLandmarks = bodyLandmarks,
                     heldFace = held,
                     measurementTimestampUs = measurementTimestampUs,
+                    bodyMeasured = bodyMeasured,
+                    bodyHeadValid = bodyHeadValid,
+                    bodyMeasurementTimestampUs = bodyMeasurementTimestampUs,
                 ),
             )
         }
@@ -925,7 +946,7 @@ class FaceTracker(
             pts[i * 2] = (p.x().coerceIn(0f, 1f) * 255f).roundToInt().toByte()
             pts[i * 2 + 1] = (p.y().coerceIn(0f, 1f) * 255f).roundToInt().toByte()
         }
-        return BodyPoseResult(points, pts)
+        return BodyPoseResult(points, pts, timestampUs)
     }
 
     /**
@@ -972,6 +993,7 @@ class FaceTracker(
         lastPoseRunMs = 0L
         lastBodyPose = null
         lastBodyAtMs = 0L
+        lastBodyHeadValid = false
     }
 
     fun stop() {

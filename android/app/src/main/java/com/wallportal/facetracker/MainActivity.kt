@@ -163,7 +163,16 @@ class MainActivity : Activity() {
             val outPose = validPose ?: latestPose
             val flags = (if (geometryValid) PosePacket.FLAG_FACE_VALID else 0) or
                 (if (isCalibrated) PosePacket.FLAG_CALIBRATED else 0) or
-                (if (hasBody) PosePacket.FLAG_BODY_VALID else 0)
+                (if (hasLandmarks) PosePacket.FLAG_FACE_MEASURED else 0) or
+                (if (hasBody) PosePacket.FLAG_BODY_VALID else 0) or
+                (if (hasBody && observation.bodyHeadValid) PosePacket.FLAG_BODY_HEAD_VALID else 0) or
+                (
+                    if (!geometryValid && hasBody && lastAcceptedFacePose != null) {
+                        PosePacket.FLAG_POSITION_HELD
+                    } else {
+                        0
+                    }
+                    )
             val nowUs = SystemClock.elapsedRealtimeNanos() / 1000L
             val seq = sequence.incrementAndGet()
             val packet = PosePacket(
@@ -189,7 +198,12 @@ class MainActivity : Activity() {
                 // the eye position briefly predicted.
                 val debugFlags = when {
                     hasLandmarks -> PosePacket.DEBUG_FLAG_FACE
-                    hasBody -> PosePacket.DEBUG_FLAG_BODY
+                    hasBody -> {
+                        var f = PosePacket.DEBUG_FLAG_BODY
+                        if (observation.bodyHeadValid) f = f or PosePacket.DEBUG_FLAG_BODY_HEAD_VALID
+                        if (!observation.bodyMeasured) f = f or PosePacket.DEBUG_FLAG_HELD
+                        f
+                    }
                     hasHeldFace -> PosePacket.DEBUG_FLAG_FACE or PosePacket.DEBUG_FLAG_HELD
                     else -> 0
                 }
@@ -199,10 +213,10 @@ class MainActivity : Activity() {
                     hasHeldFace -> observation.landmarks
                     else -> null
                 }
-                val debugTsUs = if (hasLandmarks || hasHeldFace) {
-                    observation.measurementTimestampUs
-                } else {
-                    observation.captureTimestampUs
+                val debugTsUs = when {
+                    hasLandmarks || hasHeldFace -> observation.measurementTimestampUs
+                    hasBody -> observation.bodyMeasurementTimestampUs
+                    else -> observation.captureTimestampUs
                 }
                 tcp.sendDebug(
                     PosePacket.encodeDebug(
@@ -234,7 +248,9 @@ class MainActivity : Activity() {
                     "WallPortalFace",
                     "face found=$hasLandmarks landmarks=${(observation.landmarks?.size ?: 0) / 2} " +
                         "held=$hasHeldFace " +
-                        "body=$hasBody bodyPoints=${(observation.bodyLandmarks?.size ?: 0) / 2} " +
+                        "body=$hasBody bodyMeasured=${observation.bodyMeasured} " +
+                        "bodyHeadValid=${observation.bodyHeadValid} " +
+                        "bodyPoints=${(observation.bodyLandmarks?.size ?: 0) / 2} " +
                         "matrix=$hasMatrix poseValid=$geometryValid " +
                         "poseConvert=${"%.2f".format(poseConvertMs)}ms " +
                         "poseReject=[jump=$poseRejectedJump range=$poseRejectedRange " +
