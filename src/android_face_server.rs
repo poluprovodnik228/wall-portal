@@ -21,6 +21,7 @@ const MAX_PAYLOAD_LEN: u16 = 60000;
 const DEBUG_HEADER_LEN: usize = 20;
 const PREVIEW_HEADER_LEN: usize = 16;
 const MAX_DEBUG_POINTS: usize = 478;
+const DEBUG_HISTORY_LEN: usize = 8;
 const POSE_PAYLOAD_LEN: usize = 56;
 pub const POSE_FRAME_LEN: usize = HEADER_LEN + POSE_PAYLOAD_LEN;
 const PING_PAYLOAD_LEN: usize = 12;
@@ -519,6 +520,10 @@ pub struct FaceSnapshot {
     pub latest: Option<FacePoseSnapshot>,
     /// Latest face-mesh skeleton, sent at ~12 Hz for the laptop debug overlay.
     pub debug: Option<FaceDebugSnapshot>,
+    /// Recent debug packets so the preview can pick the skeleton captured at
+    /// the same camera timestamp instead of drawing the newest one over an
+    /// older JPEG.
+    pub debug_history: Vec<FaceDebugSnapshot>,
     /// Latest low-rate JPEG monitor frame for the laptop overlay.
     pub preview: Option<FacePreviewSnapshot>,
     pub packets_received: u64,
@@ -527,12 +532,42 @@ pub struct FaceSnapshot {
     pub listener_error: Option<String>,
 }
 
+impl FaceSnapshot {
+    /// Debug overlay captured at the same timestamp as the displayed preview
+    /// frame. If no preview is available, keep the latest overlay so the
+    /// standalone debug monitor still works.
+    pub fn matched_debug(&self) -> Option<&FaceDebugSnapshot> {
+        let preview_ts = self.preview.as_ref().map(|p| p.packet.capture_ts_us);
+        select_debug_for_capture(preview_ts, self.debug.as_ref(), &self.debug_history)
+    }
+}
+
+fn select_debug_for_capture<'a>(
+    preview_capture_ts_us: Option<u64>,
+    latest: Option<&'a FaceDebugSnapshot>,
+    history: &'a [FaceDebugSnapshot],
+) -> Option<&'a FaceDebugSnapshot> {
+    let Some(target) = preview_capture_ts_us else {
+        return latest;
+    };
+    const MAX_SYNC_US: u64 = 65_000;
+    let mut best: Option<(&FaceDebugSnapshot, u64)> = None;
+    for item in history.iter().chain(latest.into_iter()) {
+        let delta = item.packet.capture_ts_us.abs_diff(target);
+        if delta <= MAX_SYNC_US && best.map_or(true, |(_, best_delta)| delta < best_delta) {
+            best = Some((item, delta));
+        }
+    }
+    best.map(|(item, _)| item)
+}
+
 #[derive(Default)]
 struct FaceState {
     connections: usize,
     session: u64,
     latest: Option<FacePoseSnapshot>,
     debug: Option<FaceDebugSnapshot>,
+    debug_history: Vec<FaceDebugSnapshot>,
     preview: Option<FacePreviewSnapshot>,
     packets_received: u64,
     rejected: u64,
@@ -566,6 +601,7 @@ impl FaceShared {
             session: st.session,
             latest: st.latest,
             debug: st.debug.clone(),
+            debug_history: st.debug_history.clone(),
             preview: st.preview.clone(),
             packets_received: st.packets_received,
             rejected: st.rejected,
@@ -669,6 +705,7 @@ fn run_server(std_listener: std::net::TcpListener, shared: Arc<FaceShared>) {
                             // a reconnect must not briefly apply a stale pose.
                             st.latest = None;
                             st.debug = None;
+                            st.debug_history.clear();
                             st.preview = None;
                             true
                         }
@@ -708,6 +745,7 @@ impl Drop for ConnectionGuard {
             // the view instead of using the last packet forever.
             st.latest = None;
             st.debug = None;
+            st.debug_history.clear();
             st.preview = None;
         }
     }
@@ -805,10 +843,16 @@ async fn handle_connection(mut stream: TcpStream, shared: Arc<FaceShared>) {
                 last_debug_sequence = Some(packet.sequence);
                 let received_at = Instant::now();
                 let mut st = shared.lock();
-                st.debug = Some(FaceDebugSnapshot {
+                let snapshot = FaceDebugSnapshot {
                     packet,
                     received_at,
-                });
+                };
+                st.debug = Some(snapshot.clone());
+                st.debug_history.push(snapshot);
+                if st.debug_history.len() > DEBUG_HISTORY_LEN {
+                    let excess = st.debug_history.len() - DEBUG_HISTORY_LEN;
+                    st.debug_history.drain(0..excess);
+                }
             }
             FaceFrame::Preview(packet) => {
                 if let Some(prev) = last_preview_sequence {
@@ -876,6 +920,35 @@ mod tests {
         let header = decode_header(encoded[..8].try_into().unwrap()).unwrap();
         assert_eq!(header.kind, FrameKind::Pose);
         assert_eq!(decode_frame(header.kind, &encoded[8..]).unwrap(), FaceFrame::Pose(pose));
+    }
+
+    fn debug_at(capture_ts_us: u64) -> FaceDebugSnapshot {
+        FaceDebugSnapshot {
+            packet: FaceDebugPacket {
+                sequence: 1,
+                capture_ts_us,
+                flags: DEBUG_FLAG_FACE,
+                count: 0,
+                points: Vec::new(),
+            },
+            received_at: Instant::now(),
+        }
+    }
+
+    #[test]
+    fn debug_overlay_is_matched_to_preview_capture_timestamp() {
+        let older = debug_at(1_000_000);
+        let newer = debug_at(1_100_000);
+        let history = vec![older.clone(), newer.clone()];
+        let matched = select_debug_for_capture(Some(1_040_000), Some(&newer), &history).unwrap();
+        assert_eq!(matched.packet.capture_ts_us, 1_000_000);
+        // Nearest is 100 ms away: refuse to draw an out-of-sync skeleton.
+        assert!(select_debug_for_capture(Some(1_200_000), Some(&newer), &history).is_none());
+        // Without a preview the standalone debug monitor still uses latest.
+        assert_eq!(
+            select_debug_for_capture(None, Some(&newer), &history).unwrap().packet.capture_ts_us,
+            1_100_000
+        );
     }
 
     #[test]

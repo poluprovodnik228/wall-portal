@@ -2701,7 +2701,7 @@ impl WallPortalApp {
                                             ui,
                                             self.face_preview_tex.as_ref(),
                                             self.face_preview_dims,
-                                            self.face_snap.debug.as_ref(),
+                                            self.face_snap.matched_debug(),
                                             preview_fresh,
                                         );
                                     } else {
@@ -2785,7 +2785,7 @@ impl WallPortalApp {
                 };
                 let tex = self.face_preview_tex.as_ref();
                 let dims = self.face_preview_dims;
-                let debug = self.face_snap.debug.as_ref();
+                let debug = self.face_snap.matched_debug();
                 egui::Area::new(egui::Id::new("preview_expanded"))
                     .order(egui::Order::Foreground)
                     .fixed_pos(Pos2::ZERO)
