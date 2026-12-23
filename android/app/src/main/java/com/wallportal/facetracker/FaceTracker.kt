@@ -924,26 +924,16 @@ class FaceTracker(
      * both shows a body skeleton and lets the face detector reacquire faster.
      */
     private fun bodyCrop(body: BodyPoseResult, fullW: Int, fullH: Int): CropSpec? {
-        val points = body.points
-        if (points.size < 13) return null
-        fun nx(i: Int): Float = points[i].x.coerceIn(0f, 1f)
-        fun ny(i: Int): Float = points[i].y.coerceIn(0f, 1f)
-        val headIds = intArrayOf(0, 2, 5, 7, 8)
-        var sumX = 0f
-        var sumY = 0f
-        for (i in headIds) {
-            sumX += nx(i)
-            sumY += ny(i)
-        }
-        val cx = (sumX / headIds.size) * fullW
-        val cy = (sumY / headIds.size) * fullH
-        val shoulder = hypot((nx(11) - nx(12)).toDouble() * fullW, (ny(11) - ny(12)).toDouble() * fullH).toFloat()
+        val head = BodyPoseHead.validate(body.points, fullW, fullH) ?: return null
         val minSide = minOf(fullW, fullH)
-        val side = (shoulder * 0.85f).coerceIn(minSide * 0.18f, minSide * 0.45f).toInt().coerceAtLeast(32)
+        val side = (head.sizePx * 2.0f)
+            .coerceIn(minSide * 0.18f, minSide * 0.45f)
+            .toInt()
+            .coerceAtLeast(32)
         if (side > fullW || side > fullH) return null
-        val x0 = (cx - side / 2f).roundToInt().coerceIn(0, fullW - side)
-        val y0 = (cy - side / 2f).roundToInt().coerceIn(0, fullH - side)
-        return CropSpec(x0, y0, side, cx, cy, 0f)
+        val x0 = (head.centerX - side / 2f).roundToInt().coerceIn(0, fullW - side)
+        val y0 = (head.centerY - side / 2f).roundToInt().coerceIn(0, fullH - side)
+        return CropSpec(x0, y0, side, head.centerX, head.centerY, head.confidence)
     }
 
     private fun closeModels() {
