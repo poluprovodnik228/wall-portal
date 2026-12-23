@@ -22,6 +22,13 @@ object ReacquisitionPolicy {
     fun isGlobalSearch(consecutiveMisses: Int): Boolean =
         consecutiveMisses >= GLOBAL_SEARCH_MISSES
 
+    /** Detector cadence: cheap while face landmarks are healthy, fast on misses. */
+    fun detectorIntervalMs(consecutiveMisses: Int): Long = when {
+        consecutiveMisses <= 0 -> 600L
+        consecutiveMisses == 1 -> 120L
+        else -> 0L
+    }
+
     /** Use a full-frame detector pass periodically during acquisition. */
     fun shouldScanFullFrame(attempt: Int): Boolean = attempt % 4 == 0
 

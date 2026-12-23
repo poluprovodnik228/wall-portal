@@ -580,7 +580,8 @@ class FaceTracker(
                 }
             }
             val nowMs = SystemClock.elapsedRealtime()
-            val needDetection = crop == null || nowMs - lastDetectMs >= DETECT_INTERVAL_MS
+            val needDetection = crop == null ||
+                nowMs - lastDetectMs >= ReacquisitionPolicy.detectorIntervalMs(consecutiveMisses)
             if (needDetection) {
                 val detStart = SystemClock.elapsedRealtimeNanos()
                 val roi = chooseDetectorRoi(fullW, fullH, crop, nowMs)
@@ -1059,7 +1060,6 @@ class FaceTracker(
         private const val MAX_BODY_LANDMARKS = 33
         private const val POSE_INTERVAL_MS = 150L
         private const val BODY_HOLD_MS = 400L
-        private const val DETECT_INTERVAL_MS = 300L
         private const val SKELETON_HOLD_MS = 600L
         private const val FACE_REFERENCE_MS = 1000L
         private const val MIN_DETECTION_SCORE = 0.30f

@@ -18,6 +18,13 @@ class ReacquisitionPolicyTest {
     }
 
     @Test
+    fun detectorRefreshIsRareWhileLockedAndFastOnMisses() {
+        assertTrue(ReacquisitionPolicy.detectorIntervalMs(0) >= 500L)
+        assertTrue(ReacquisitionPolicy.detectorIntervalMs(1) < ReacquisitionPolicy.detectorIntervalMs(0))
+        assertEquals(0L, ReacquisitionPolicy.detectorIntervalMs(2))
+    }
+
+    @Test
     fun acquisitionAlternatesFullFrameAndOverlappingBands() {
         assertTrue(ReacquisitionPolicy.shouldScanFullFrame(0))
         assertTrue(ReacquisitionPolicy.shouldScanFullFrame(8))
