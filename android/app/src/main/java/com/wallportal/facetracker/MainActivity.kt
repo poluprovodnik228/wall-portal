@@ -163,6 +163,36 @@ class MainActivity : Activity() {
                         0
                     }
                     )
+            var faceEyeNormX = 0f
+            var faceEyeNormY = 0f
+            if (hasLandmarks) {
+                val lm = observation.landmarks
+                if (lm != null && lm.size >= 2 * 363) {
+                    var ex = 0f
+                    var ey = 0f
+                    for (idx in intArrayOf(33, 133, 362, 263)) {
+                        ex += (lm[idx * 2].toInt() and 0xff) / 255f
+                        ey += (lm[idx * 2 + 1].toInt() and 0xff) / 255f
+                    }
+                    faceEyeNormX = ex / 4f
+                    faceEyeNormY = ey / 4f
+                }
+            }
+            val packetYaw = when {
+                hasLandmarks -> faceEyeNormX
+                hasBody && observation.bodyHeadValid -> observation.bodyHeadNormX
+                else -> 0f
+            }
+            val packetPitch = when {
+                hasLandmarks -> faceEyeNormY
+                hasBody && observation.bodyHeadValid -> observation.bodyHeadNormY
+                else -> 0f
+            }
+            val packetRoll = if (hasBody && observation.bodyHeadValid) {
+                observation.bodyHeadConfidence
+            } else {
+                0f
+            }
             val nowUs = SystemClock.elapsedRealtimeNanos() / 1000L
             val seq = sequence.incrementAndGet()
             // Keep the capture timestamp tied to the measurement that produced
@@ -182,9 +212,9 @@ class MainActivity : Activity() {
                 x = outPose.x,
                 y = outPose.y,
                 z = outPose.z,
-                yaw = 0f,
-                pitch = 0f,
-                roll = 0f,
+                yaw = packetYaw,
+                pitch = packetPitch,
+                roll = packetRoll,
                 inferenceUs = (observation.inferenceMs * 1000f).roundToInt().coerceAtLeast(0),
                 cameraFpsX10 = (observation.cameraFps * 10f).roundToInt().coerceIn(0, 65535),
                 inferenceFpsX10 = (observation.inferenceFps * 10f).roundToInt().coerceIn(0, 65535),

@@ -346,6 +346,9 @@ struct WallPortalApp {
     face_prev_at: Option<Instant>,
     face_last_valid_eye: Vec3,
     face_last_valid_at: Option<Instant>,
+    face_last_image_x: f32,
+    face_last_image_y: f32,
+    face_last_image_at: Option<Instant>,
     face_vel: Vec3,
     face_body_prediction: bool,
     face_preview_seq: u32,
@@ -751,6 +754,9 @@ impl WallPortalApp {
             face_prev_at: None,
             face_last_valid_eye: Vec3::new(0.0, 0.0, 2.0),
             face_last_valid_at: None,
+            face_last_image_x: 0.5,
+            face_last_image_y: 0.5,
+            face_last_image_at: None,
             face_vel: Vec3::ZERO,
             face_body_prediction: false,
             face_preview_seq: 0,
@@ -898,6 +904,7 @@ impl WallPortalApp {
             self.face_applied_sequence = None;
             self.face_prev_at = None;
             self.face_last_valid_at = None;
+            self.face_last_image_at = None;
             self.face_vel = Vec3::ZERO;
             self.face_body_prediction = false;
         }
@@ -945,16 +952,47 @@ impl WallPortalApp {
             self.face_prev_at = Some(now);
             self.face_last_valid_eye = new_eye;
             self.face_last_valid_at = Some(now);
+            if packet.yaw.is_finite()
+                && packet.pitch.is_finite()
+                && (0.0..=1.0).contains(&packet.yaw)
+                && (0.0..=1.0).contains(&packet.pitch)
+            {
+                self.face_last_image_x = packet.yaw;
+                self.face_last_image_y = packet.pitch;
+                self.face_last_image_at = Some(now);
+            }
             self.face_body_prediction = false;
             self.target_eye = new_eye;
         } else if packet.body_valid() {
-            // Body pose is useful for reacquisition and the preview skeleton,
-            // but it does not provide a reliable 3D eye position. Hold the last
-            // face position instead of letting body motion move the portal aim.
+            // A validated pose head gives a coarse 2D head center. Move the
+            // last eye ray by the image-space delta from the last face while
+            // retaining its depth; never let hand/hip points steer the aim.
             self.face_applied_sequence = Some(packet.sequence);
-            self.face_body_prediction = false;
-            if self.face_last_valid_at.is_some() {
-                self.target_eye = self.face_last_valid_eye;
+            let recent_face = self
+                .face_last_valid_at
+                .is_some_and(|t| t.elapsed() <= Duration::from_millis(2000));
+            let recent_image = self
+                .face_last_image_at
+                .is_some_and(|t| t.elapsed() <= Duration::from_millis(2000));
+            if recent_face && recent_image && packet.body_head_valid()
+                && packet.roll >= 0.5
+                && packet.yaw.is_finite()
+                && packet.pitch.is_finite()
+            {
+                let approx = approximate_eye_from_body_head(
+                    self.face_last_valid_eye,
+                    self.face_last_image_x,
+                    self.face_last_image_y,
+                    packet.yaw,
+                    packet.pitch,
+                );
+                self.target_eye = approx;
+                self.face_body_prediction = true;
+            } else {
+                self.face_body_prediction = false;
+                if self.face_last_valid_at.is_some() {
+                    self.target_eye = self.face_last_valid_eye;
+                }
             }
         } else {
             self.face_body_prediction = false;
@@ -3319,6 +3357,44 @@ const FACE_CONNECTIONS: &[&[usize]] = &[
     &[61, 185, 40, 39, 37, 0, 267, 269, 270, 409, 291, 375, 321, 405, 314, 17, 84, 181, 91, 146, 61],
 ];
 
+/// Coarse fallback aim from a validated body-pose head center. The image-space
+/// delta is converted to a small offset at the last measured eye depth; depth
+/// itself is never guessed from the body skeleton.
+fn approximate_eye_from_body_head(
+    last_eye: Vec3,
+    face_image_x: f32,
+    face_image_y: f32,
+    head_image_x: f32,
+    head_image_y: f32,
+) -> Vec3 {
+    if !last_eye.is_finite()
+        || ![face_image_x, face_image_y, head_image_x, head_image_y]
+            .iter()
+            .all(|v| v.is_finite())
+    {
+        return last_eye;
+    }
+    // Conservative portrait-camera FOV estimate: image right is wall -X and
+    // image down is wall -Y. Clamp the normalized delta so one erroneous pose
+    // head cannot throw the aim across the room.
+    let dx = (head_image_x - face_image_x).clamp(-0.30, 0.30);
+    let dy = (head_image_y - face_image_y).clamp(-0.35, 0.35);
+    let depth = last_eye.z.clamp(0.35, 10.0);
+    let span_x = depth * 2.0 * 0.4663; // tan(25 deg)
+    let span_y = depth * 2.0 * 0.6249; // tan(32 deg)
+    let mut x = last_eye.x - dx * span_x;
+    let mut y = last_eye.y - dy * span_y;
+    // Bound how far the fallback can move from the measured face position.
+    let max_offset = 1.5;
+    let off = Vec2::new(x - last_eye.x, y - last_eye.y);
+    if off.length() > max_offset {
+        let scaled = off.normalize() * max_offset;
+        x = last_eye.x + scaled.x;
+        y = last_eye.y + scaled.y;
+    }
+    Vec3::new(x.clamp(-5.0, 5.0), y.clamp(-5.0, 5.0), last_eye.z.clamp(0.35, 10.0))
+}
+
 /// Follow rate for phone-supplied eye positions. Slow/stationary targets get a
 /// lower rate to suppress mesh noise; real motion above a few cm/s opens the
 /// filter quickly (same fast rate used by marker poses at max speed).
@@ -4433,5 +4509,27 @@ mod follow_filter_tests {
         assert!(moving < fast);
         assert!((fast - (base * 6.0 + 25.0)).abs() < 1e-4);
         assert!((adaptive_follow_rate(base, f32::NAN) - still).abs() < 1e-4);
+    }
+
+    #[test]
+    fn body_head_delta_moves_aim_in_image_direction_and_keeps_depth() {
+        let last = Vec3::new(0.0, 0.0, 2.0);
+        let center = approximate_eye_from_body_head(last, 0.5, 0.5, 0.5, 0.5);
+        assert!((center - last).length() < 1e-6);
+        let right = approximate_eye_from_body_head(last, 0.5, 0.5, 0.6, 0.5);
+        assert!(right.x < last.x); // image right = wall -X
+        assert_eq!(right.z, last.z);
+        let down = approximate_eye_from_body_head(last, 0.5, 0.5, 0.5, 0.6);
+        assert!(down.y < last.y);
+    }
+
+    #[test]
+    fn body_head_delta_is_bounded() {
+        let last = Vec3::new(0.0, 0.0, 2.0);
+        let huge = approximate_eye_from_body_head(last, 0.5, 0.5, 50.0, -50.0);
+        assert!((Vec2::new(huge.x - last.x, huge.y - last.y)).length() <= 1.501);
+        assert!(huge.is_finite());
+        let invalid = approximate_eye_from_body_head(last, 0.5, 0.5, f32::NAN, 0.5);
+        assert_eq!(invalid, last);
     }
 }

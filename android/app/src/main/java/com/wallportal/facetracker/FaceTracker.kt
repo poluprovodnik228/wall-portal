@@ -49,6 +49,10 @@ data class FaceObservation(
     val faceSpeedPxPerSec: Float = 0f,
     /** Approximate current face size in full-frame pixels. */
     val faceSizePx: Float = 0f,
+    /** Validated pose head center in normalized upright image coordinates. */
+    val bodyHeadNormX: Float = 0f,
+    val bodyHeadNormY: Float = 0f,
+    val bodyHeadConfidence: Float = 0f,
 )
 
 /**
@@ -140,6 +144,9 @@ class FaceTracker(
     private var lastBodyPose: BodyPoseResult? = null
     private var lastBodyAtMs = 0L
     private var lastBodyHeadValid = false
+    private var lastBodyHeadNormX = 0f
+    private var lastBodyHeadNormY = 0f
+    private var lastBodyHeadConfidence = 0f
     private var lastProcessedCaptureUs = 0L
     private var lastFrameIntervalMs = 0f
 
@@ -216,6 +223,9 @@ class FaceTracker(
         lastBodyPose = null
         lastBodyAtMs = 0L
         lastBodyHeadValid = false
+        lastBodyHeadNormX = 0f
+        lastBodyHeadNormY = 0f
+        lastBodyHeadConfidence = 0f
         activeCrop = null
         roiMotion.reset()
         lastGood = null
@@ -522,6 +532,9 @@ class FaceTracker(
         var bodyFound = false
         var bodyMeasured = false
         var bodyHeadValid = false
+        var bodyHeadNormX = 0f
+        var bodyHeadNormY = 0f
+        var bodyHeadConfidence = 0f
         var bodyLandmarks: ByteArray? = null
         var bodyMeasurementTimestampUs = frame.timestampUs
         var detMs = 0f
@@ -806,6 +819,14 @@ class FaceTracker(
                         val predictedCrop = bodyCrop(heldBody, fullW, fullH)
                         lastBodyHeadValid = predictedCrop != null
                         bodyHeadValid = lastBodyHeadValid
+                        if (predictedCrop != null) {
+                            lastBodyHeadNormX = predictedCrop.centerX / fullW
+                            lastBodyHeadNormY = predictedCrop.centerY / fullH
+                            lastBodyHeadConfidence = predictedCrop.score
+                        }
+                        bodyHeadNormX = lastBodyHeadNormX
+                        bodyHeadNormY = lastBodyHeadNormY
+                        bodyHeadConfidence = lastBodyHeadConfidence
                         diagnostics.recordBodyPose(headValid = bodyHeadValid)
                         if (!bodyHeadValid) {
                             diagnostics.record(TrackingLossReason.BODY_HEAD_INVALID)
@@ -822,6 +843,9 @@ class FaceTracker(
                         // Surface the last head-validation result on held body
                         // frames, but still mark them as not freshly measured.
                         bodyHeadValid = lastBodyHeadValid
+                        bodyHeadNormX = lastBodyHeadNormX
+                        bodyHeadNormY = lastBodyHeadNormY
+                        bodyHeadConfidence = lastBodyHeadConfidence
                         stageBody = "body=${heldBody.points.size} held headValid=$bodyHeadValid"
                     }
                 } else if (heldBody != null) {
@@ -904,6 +928,9 @@ class FaceTracker(
                     bodyMeasurementTimestampUs = bodyMeasurementTimestampUs,
                     faceSpeedPxPerSec = roiMotion.speedPxPerSec(),
                     faceSizePx = roiMotion.currentFaceSize(),
+                    bodyHeadNormX = bodyHeadNormX,
+                    bodyHeadNormY = bodyHeadNormY,
+                    bodyHeadConfidence = bodyHeadConfidence,
                 ),
             )
         }
@@ -1000,6 +1027,9 @@ class FaceTracker(
         lastBodyPose = null
         lastBodyAtMs = 0L
         lastBodyHeadValid = false
+        lastBodyHeadNormX = 0f
+        lastBodyHeadNormY = 0f
+        lastBodyHeadConfidence = 0f
     }
 
     fun stop() {
