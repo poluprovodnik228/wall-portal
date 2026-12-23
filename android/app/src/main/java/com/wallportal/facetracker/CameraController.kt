@@ -64,6 +64,7 @@ class CameraController(
     private var glReader: GlPreviewReader? = null
 
     @Volatile private var captureProfile = CaptureProfile.ADAPTIVE
+    @Volatile private var stableFocus = false
     @Volatile private var faceSpeedPxPerSec = 0f
     @Volatile private var faceSizePx = 0f
     private var activeExposureTargetNs = 0L
@@ -136,6 +137,17 @@ class CameraController(
             }
             rebuildRepeatingRequest()
             reportStatus("Камера: режим ${profileStatusText()}")
+        }
+    }
+
+    fun stableFocusEnabled(): Boolean = stableFocus
+
+    fun setStableFocus(enabled: Boolean) {
+        if (stableFocus == enabled) return
+        stableFocus = enabled
+        handler.post {
+            rebuildRepeatingRequest()
+            reportStatus("Камера: фокус ${if (enabled) "стабильный" else "авто"}")
         }
     }
 
@@ -420,6 +432,14 @@ class CameraController(
 
     private fun configureAf(request: CaptureRequest.Builder, chars: CameraCharacteristics) {
         val afModes = chars.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES) ?: return
+        val minFocusDistance = chars.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
+        if (stableFocus && minFocusDistance > 0f) {
+            // Fixed focus near a 1.5 m interaction distance: avoid hunting onto
+            // a hand or the background while the user moves around.
+            request.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
+            request.set(CaptureRequest.LENS_FOCUS_DISTANCE, minOf(0.67f, minFocusDistance))
+            return
+        }
         if (afModes.contains(CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)) {
             request.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
         } else if (afModes.contains(CaptureRequest.CONTROL_AF_MODE_AUTO)) {

@@ -46,6 +46,8 @@ class MainActivity : Activity() {
     private lateinit var invertXBox: CheckBox
     private lateinit var invertYBox: CheckBox
     private lateinit var invertZBox: CheckBox
+    private lateinit var stableFocusBox: CheckBox
+    @Volatile private var preferredStableFocus = false
 
     private val tcp = PoseTcpClient()
     private var camera: CameraController? = null
@@ -345,6 +347,7 @@ class MainActivity : Activity() {
         buildUi()
         camera = CameraController(this, cameraListener)
         camera?.setProfile(preferredProfile)
+        camera?.setStableFocus(preferredStableFocus)
         startPreviewThread()
         uiHandler.post(uiTick)
     }
@@ -472,6 +475,17 @@ class MainActivity : Activity() {
         invertRow.addView(invertZBox)
         root.addView(invertRow)
 
+        stableFocusBox = CheckBox(this).apply {
+            text = "Стабильный фокус (~1.5 м)"
+            setTextColor(Color.rgb(170, 180, 170))
+            setOnCheckedChangeListener { _, checked ->
+                preferredStableFocus = checked
+                prefs.edit().putBoolean("stableFocus", checked).apply()
+                camera?.setStableFocus(checked)
+            }
+        }
+        root.addView(stableFocusBox)
+
         root.addView(Button(this).apply {
             text = "Сохранить калибровку"
             setOnClickListener { saveCalibrationFromFields() }
@@ -549,6 +563,7 @@ class MainActivity : Activity() {
         )
         calibrated = prefs.getBoolean("calibrated", false)
         preferredProfile = CaptureProfile.fromName(prefs.getString("captureProfile", null))
+        preferredStableFocus = prefs.getBoolean("stableFocus", false)
     }
 
     private fun fillFields() {
@@ -563,6 +578,7 @@ class MainActivity : Activity() {
         invertXBox.isChecked = cfg.invertX
         invertYBox.isChecked = cfg.invertY
         invertZBox.isChecked = cfg.invertZ
+        stableFocusBox.isChecked = preferredStableFocus
     }
 
     private fun formatNumber(v: Float): String = String.format(Locale.US, "%.4f", v).trimEnd('0').trimEnd('.')
@@ -632,6 +648,7 @@ class MainActivity : Activity() {
         tracker.start()
         tcp.start()
         camera?.setProfile(preferredProfile)
+        camera?.setStableFocus(preferredStableFocus)
         camera?.start(camera?.activeLens() ?: CameraController.Lens.MAIN)
         startButton.text = "Стоп"
         updateStatus()
