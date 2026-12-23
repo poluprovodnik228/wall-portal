@@ -7,37 +7,37 @@
       "enabled": true,
       "points": [
         {
-          "x": 0.054667287,
-          "y": 0.078022
+          "x": 0.23654383,
+          "y": 0.593008
         },
         {
-          "x": 0.67848325,
-          "y": 0.18099433
+          "x": 0.9025433,
+          "y": 0.22178632
         },
         {
-          "x": 0.6972068,
-          "y": 1.0
+          "x": 0.94869226,
+          "y": 0.84116405
         },
         {
-          "x": -0.00023644602,
+          "x": 0.21445233,
           "y": 1.0
         }
       ],
       "warpCorners": [
         {
-          "x": 0.054667287,
-          "y": 0.078022
+          "x": 0.23654383,
+          "y": 0.593008
         },
         {
-          "x": 0.67848325,
-          "y": 0.18099433
+          "x": 0.9025433,
+          "y": 0.22178632
         },
         {
-          "x": 0.6972068,
-          "y": 1.0
+          "x": 0.94869226,
+          "y": 0.84116405
         },
         {
-          "x": -0.00023644602,
+          "x": 0.21445233,
           "y": 1.0
         }
       ],
@@ -60,8 +60,8 @@
   "portal_w": 1.6,
   "portal_h": 0.9,
   "show_virtual_frame": false,
-  "tracker_gain": 1.4,
-  "smoothing": 0.28,
+  "tracker_gain": 3.6,
+  "smoothing": 0.4,
   "bookmarks": [
     {
       "name": "База у улья",
@@ -93,5 +93,42 @@
       "yaw_deg": 22.0,
       "pitch_deg": -22.0
     }
-  ]
+  ],
+  "fly_offset": [
+    0.0,
+    0.0,
+    0.0
+  ],
+  "view_yaw_deg": 0.0,
+  "view_pitch_deg": 0.0,
+  "world": "bluemap",
+  "weather": "off",
+  "quality_mode": "auto",
+  "bm_origin": [
+    -23.202312,
+    122.07096,
+    99.554726
+  ],
+  "bm_yaw_deg": -18.223633,
+  "bm_pitch_deg": 2.4587665,
+  "bm_height_offset": 0.0,
+  "bm_scale": 0.25,
+  "bm_hires_radius": 160.0,
+  "sun_strength": 1.0,
+  "shader_enabled": true,
+  "window_effect": true,
+  "window_depth": 0.18,
+  "bm_fog": 1.0,
+  "village_pos": [
+    0.0,
+    30.0,
+    80.0
+  ],
+  "village_yaw_deg": 0.0,
+  "village_pitch_deg": -12.0,
+  "village_scale": 0.25,
+  "fov_scale": 1.15,
+  "auto_day_cycle": false,
+  "day_cycle_phase": 0.0,
+  "tracking_source": "android_face"
 }
