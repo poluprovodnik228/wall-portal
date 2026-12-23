@@ -53,6 +53,17 @@ class RoiMathTest {
     }
 
     @Test
+    fun marginGrowsWithFaceMotionAndMisses() {
+        val slow = RoiMath.adaptiveMargin(speedPxPerSec = 0f, faceSize = 100f)
+        val medium = RoiMath.adaptiveMargin(speedPxPerSec = 250f, faceSize = 100f)
+        val fast = RoiMath.adaptiveMargin(speedPxPerSec = 1200f, faceSize = 100f)
+        assertTrue(slow < medium)
+        assertTrue(medium < fast)
+        assertTrue(fast <= 3.8f)
+        assertTrue(RoiMath.adaptiveMargin(1200f, 100f, 3) >= fast)
+    }
+
+    @Test
     fun invalidGeometryReturnsNull() {
         val points = List(478) { NormalizedPoint(Float.NaN, 0f) }
         assertNull(RoiMath.faceBounds(points, 0, 0, 300))

@@ -80,6 +80,28 @@ object RoiMath {
     }
 
     /**
+     * Larger search margin while the face moves quickly or after a miss, and
+     * tighter margin at rest so the landmarker gets a bigger face crop.
+     */
+    fun adaptiveMargin(
+        speedPxPerSec: Float,
+        faceSize: Float,
+        consecutiveMisses: Int = 0,
+    ): Float {
+        val sizesPerSec = if (faceSize.isFinite() && faceSize > 1f && speedPxPerSec.isFinite()) {
+            (speedPxPerSec / faceSize).coerceAtLeast(0f)
+        } else {
+            0f
+        }
+        val base = when {
+            sizesPerSec <= 1.0f -> 1.7f
+            sizesPerSec <= 4.0f -> 1.7f + (sizesPerSec - 1.0f) / 3.0f * 0.7f
+            else -> (2.4f + (sizesPerSec - 4.0f) * 0.12f).coerceAtMost(3.5f)
+        }
+        return (base + consecutiveMisses.coerceIn(0, 3) * 0.25f).coerceIn(1.6f, 3.8f)
+    }
+
+    /**
      * Square crop around [bounds] with a margin multiplier. The side is kept
      * inside the frame and never below [minCropFraction] of the short side.
      */

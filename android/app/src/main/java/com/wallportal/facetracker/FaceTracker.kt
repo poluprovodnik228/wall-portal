@@ -296,6 +296,7 @@ class FaceTracker(
         detWidth: Int,
         detHeight: Int,
         roi: DetRoi,
+        margin: Float,
     ): DetectionOutcome {
         val scaleX = roi.width.toFloat() / detWidth.coerceAtLeast(1)
         val scaleY = roi.height.toFloat() / detHeight.coerceAtLeast(1)
@@ -371,7 +372,7 @@ class FaceTracker(
         val score = group.maxOf { it.second }
         val minSide = minOf(fullFrameW, fullFrameH)
         val minCrop = (minSide * MIN_CROP_FRACTION).coerceAtLeast(32f)
-        val side = (maxOf(union.width(), union.height()) * CROP_MARGIN)
+        val side = (maxOf(union.width(), union.height()) * margin)
             .coerceAtLeast(minCrop)
             .coerceAtMost(minSide.toFloat())
             .toInt()
@@ -492,6 +493,11 @@ class FaceTracker(
             val fullW = bitmap.width
             val fullH = bitmap.height
             var crop = activeCrop
+            var roiMargin = RoiMath.adaptiveMargin(
+                roiMotion.speedPxPerSec(),
+                roiMotion.currentFaceSize(),
+                consecutiveMisses,
+            )
             if (crop != null && roiMotion.hasState()) {
                 val predicted = roiMotion.predict(frame.timestampUs)
                 if (predicted != null) {
@@ -501,7 +507,7 @@ class FaceTracker(
                         predicted.faceSize,
                         fullW,
                         fullH,
-                        CROP_MARGIN,
+                        roiMargin,
                         MIN_CROP_FRACTION,
                     )
                     if (predictedRoi != null) {
@@ -552,7 +558,7 @@ class FaceTracker(
                 }
                 detMs = (SystemClock.elapsedRealtimeNanos() - detStart) / 1_000_000f
                 lastDetectMs = SystemClock.elapsedRealtime()
-                val outcome = chooseDetection(detections, detW, detH, roi)
+                val outcome = chooseDetection(detections, detW, detH, roi, roiMargin)
                 val choice = outcome.choice
                 if (outcome.rejectedByDistance) {
                     diagnostics.record(TrackingLossReason.DETECTION_REJECTED_BY_DISTANCE)
@@ -659,12 +665,17 @@ class FaceTracker(
                     // Follow the face between detector refreshes. Without this
                     // a fast head movement leaves the old crop behind and the
                     // landmarker keeps running on the background.
+                    roiMargin = RoiMath.adaptiveMargin(
+                        roiMotion.speedPxPerSec(),
+                        roiMotion.currentFaceSize(),
+                        consecutiveMisses,
+                    )
                     val nextCrop = bounds?.let {
                         RoiMath.roiFromBounds(
                             it,
                             fullW,
                             fullH,
-                            CROP_MARGIN,
+                            roiMargin,
                             MIN_CROP_FRACTION,
                         )
                     }
@@ -964,7 +975,6 @@ class FaceTracker(
         private const val MIN_FACE_BOX = 20f
         private const val MAX_FACE_JUMP_PX = 140f
         private const val MAX_FACE_JUMP_FRACTION = 0.2f
-        private const val CROP_MARGIN = 2.2f
         private const val MIN_CROP_FRACTION = 0.18f
         private const val CLUSTER_NEAR_FACTOR = 1.8f
         private const val DETECTOR_MAX_SIDE = 640

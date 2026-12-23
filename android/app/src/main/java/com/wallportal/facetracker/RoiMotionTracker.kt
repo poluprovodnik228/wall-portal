@@ -27,6 +27,10 @@ class RoiMotionTracker(
 
     fun hasState(): Boolean = hasMeasurement
 
+    fun speedPxPerSec(): Float = kotlin.math.hypot(velocityX.toDouble(), velocityY.toDouble()).toFloat()
+
+    fun currentFaceSize(): Float = faceSize
+
     fun reset() {
         velocityX = 0f
         velocityY = 0f
