@@ -1,0 +1,34 @@
+package com.wallportal.facetracker
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class CaptureProfileTest {
+    @Test
+    fun exposureIsClampedToSensorRangeAndFrameBudget() {
+        val frameNs = 33_333_333L
+        assertEquals(4_166_667L, ManualAePolicy.clampExposureNs(4_166_667L, 100_000L, 50_000_000L, frameNs))
+        assertEquals(9_500_000L, ManualAePolicy.clampExposureNs(50_000_000L, 100_000L, 50_000_000L, 10_000_000L))
+        assertEquals(100_000L, ManualAePolicy.clampExposureNs(1L, 100_000L, 50_000_000L, frameNs))
+    }
+
+    @Test
+    fun isoMovesGraduallyTowardTargetLuma() {
+        val darker = ManualAePolicy.adjustIso(1600, rawLuma = 30f, targetLuma = 78f, 100, 6400)
+        assertTrue(darker > 1600)
+        assertTrue(darker <= 2000) // capped at 1.25x per update
+        val brighter = ManualAePolicy.adjustIso(4000, rawLuma = 150f, targetLuma = 78f, 100, 6400)
+        assertTrue(brighter < 4000)
+        assertTrue(brighter >= 3200) // capped at 0.8x per update
+        assertEquals(100, ManualAePolicy.adjustIso(100, rawLuma = 1f, targetLuma = 78f, 100, 6400))
+        assertEquals(5120, ManualAePolicy.adjustIso(6400, rawLuma = 200f, targetLuma = 78f, 100, 6400))
+    }
+
+    @Test
+    fun profileCyclesAndUnknownNameFallsBackToBalanced() {
+        assertEquals(CaptureProfile.MOTION.next(), CaptureProfile.AUTO)
+        assertEquals(CaptureProfile.BALANCED, CaptureProfile.fromName("missing"))
+        assertEquals(CaptureProfile.MOTION, CaptureProfile.fromName("MOTION"))
+    }
+}

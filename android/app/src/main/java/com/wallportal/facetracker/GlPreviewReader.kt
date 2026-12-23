@@ -66,6 +66,7 @@ class GlPreviewReader(
     private var released = AtomicBoolean(false)
     private var currentGain = 1.0f
     @Volatile private var lastLuma = 0f
+    @Volatile private var lastRawLuma = 0f
     @Volatile private var lastGlMs = 0f
     @Volatile private var lastReadPixelsMs = 0f
     @Volatile private var lastCopyMs = 0f
@@ -88,6 +89,9 @@ class GlPreviewReader(
     fun currentGain(): Float = currentGain
 
     fun lastLuma(): Float = lastLuma
+
+    /** Luma before the preview software gain, useful for camera AE feedback. */
+    fun lastRawLuma(): Float = lastRawLuma
 
     fun lastGlMs(): Float = lastGlMs
 
@@ -290,6 +294,7 @@ class GlPreviewReader(
             bytes.position(0)
             val luma = sampleLuma(bytes, outWidth, outHeight)
             lastLuma = luma
+            lastRawLuma = luma / currentGain.coerceAtLeast(0.05f)
             val desired = (currentGain * 95f / luma.coerceAtLeast(8f)).coerceIn(0.3f, 3.5f)
             currentGain = (currentGain * 0.75f + desired * 0.25f).coerceIn(0.3f, 3.5f)
             val copyStartNs = System.nanoTime()

@@ -34,6 +34,8 @@ class MainActivity : Activity() {
     private lateinit var statusView: TextView
     private lateinit var startButton: Button
     private lateinit var cameraButton: Button
+    private lateinit var exposureButton: Button
+    @Volatile private var preferredProfile = CaptureProfile.BALANCED
 
     private lateinit var camXField: EditText
     private lateinit var camYField: EditText
@@ -324,6 +326,7 @@ class MainActivity : Activity() {
         loadCalibration()
         buildUi()
         camera = CameraController(this, cameraListener)
+        camera?.setProfile(preferredProfile)
         startPreviewThread()
         uiHandler.post(uiTick)
     }
@@ -418,8 +421,13 @@ class MainActivity : Activity() {
             text = "Камера: основная"
             setOnClickListener { toggleLens() }
         }
+        exposureButton = Button(this).apply {
+            text = "Выд.: ${preferredProfile.label}"
+            setOnClickListener { cycleExposureProfile() }
+        }
         buttons.addView(startButton, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         buttons.addView(cameraButton, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        buttons.addView(exposureButton, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         root.addView(buttons)
 
         root.addView(sectionLabel("Калибровка (метры, центр портала = 0,0,0; Z — к зрителю)"))
@@ -522,6 +530,7 @@ class MainActivity : Activity() {
             invertZ = prefs.getBoolean("invertZ", false),
         )
         calibrated = prefs.getBoolean("calibrated", false)
+        preferredProfile = CaptureProfile.fromName(prefs.getString("captureProfile", null))
     }
 
     private fun fillFields() {
@@ -604,6 +613,7 @@ class MainActivity : Activity() {
         val tracker = faceTracker ?: FaceTracker(this, faceCallback).also { faceTracker = it }
         tracker.start()
         tcp.start()
+        camera?.setProfile(preferredProfile)
         camera?.start(camera?.activeLens() ?: CameraController.Lens.MAIN)
         startButton.text = "Стоп"
         updateStatus()
@@ -634,6 +644,15 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun cycleExposureProfile() {
+        val next = (camera?.captureProfile() ?: preferredProfile).next()
+        preferredProfile = next
+        prefs.edit().putString("captureProfile", next.name).apply()
+        camera?.setProfile(next)
+        exposureButton.text = "Выд.: ${next.label}"
+        updateStatus()
+    }
+
     override fun onRequestPermissionsResult(
         requestCode: Int,
         permissions: Array<out String>,
@@ -655,8 +674,15 @@ class MainActivity : Activity() {
         val tcpStatus = tcp.status()
         val dropped = faceTracker?.droppedFrames() ?: 0L
         val calibrationText = if (calibrated) "сохранена" else "не сохранена"
+        if (::exposureButton.isInitialized && cam != null) {
+            exposureButton.text = "Выд.: ${cam.captureProfile().label}"
+        }
         val text = buildString {
             append("Камера: ").append(if (trackerRunning.get()) "работает" else "остановлена")
+            append(" · выд. режим ").append(cam?.captureProfile()?.label ?: preferredProfile.label)
+            if (cam != null && cam.captureProfile().exposureNs != null && !cam.manualAeActive()) {
+                append(" (авто)")
+            }
             append(" · ").append(cam?.resolution() ?: "-")
             append(" · ").append(fpsText(cam?.cameraFps() ?: 0f)).append(" FPS")
             append(" · выд. ").append(msText(cam?.exposureMs() ?: -1f)).append(" мс")

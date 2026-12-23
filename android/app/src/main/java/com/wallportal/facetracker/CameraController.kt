@@ -63,6 +63,19 @@ class CameraController(
     private var allowGl = true
     private var glReader: GlPreviewReader? = null
 
+    @Volatile private var captureProfile = CaptureProfile.BALANCED
+    private var manualHardwareSupported = false
+    private var manualAeEnabled = false
+    private var manualExposureMinNs = 1_000_000L
+    private var manualExposureMaxNs = 33_000_000L
+    private var manualIsoMin = 100
+    private var manualIsoMax = 6400
+    private var desiredIso = 3200
+    private var lastManualAeNs = 0L
+    private var activeChars: CameraCharacteristics? = null
+    private var activeFpsRange: android.util.Range<Int>? = null
+    private var repeatingBuilder: CaptureRequest.Builder? = null
+
     @Volatile private var exposureNs = 0L
     @Volatile private var iso = 0
     @Volatile private var smoothedCameraFps = 0f
@@ -103,6 +116,25 @@ class CameraController(
     fun captureToArrivalMs(): Float = captureToArrivalMs
 
     fun activeLens(): Lens = desiredLens
+
+    fun captureProfile(): CaptureProfile = captureProfile
+
+    fun manualAeSupported(): Boolean = manualHardwareSupported
+
+    fun manualAeActive(): Boolean = manualAeEnabled
+
+    fun setProfile(profile: CaptureProfile) {
+        if (captureProfile == profile) return
+        captureProfile = profile
+        handler.post {
+            if (manualAeEnabled) {
+                desiredIso = ManualAePolicy.initialIso(profile, manualIsoMin, manualIsoMax)
+                lastManualAeNs = 0L
+            }
+            rebuildRepeatingRequest()
+            reportStatus("Камера: режим ${profileStatusText()}")
+        }
+    }
 
     @SuppressLint("MissingPermission")
     private fun openCamera(lens: Lens, allowGl: Boolean = true) {
@@ -246,6 +278,71 @@ class CameraController(
         )
     }
 
+    private fun readManualAeCapabilities(chars: CameraCharacteristics) {
+        val capabilities = chars.get(CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES)
+        val exposure = chars.get(CameraCharacteristics.SENSOR_INFO_EXPOSURE_TIME_RANGE)
+        val sensitivity = chars.get(CameraCharacteristics.SENSOR_INFO_SENSITIVITY_RANGE)
+        manualHardwareSupported = capabilities?.contains(
+            CameraCharacteristics.REQUEST_AVAILABLE_CAPABILITIES_MANUAL_SENSOR,
+        ) == true && exposure != null && sensitivity != null
+        if (exposure != null) {
+            manualExposureMinNs = exposure.lower.coerceAtLeast(1L)
+            manualExposureMaxNs = exposure.upper.coerceAtLeast(manualExposureMinNs)
+        }
+        if (sensitivity != null) {
+            manualIsoMin = sensitivity.lower.coerceAtLeast(1)
+            manualIsoMax = sensitivity.upper.coerceAtLeast(manualIsoMin)
+        }
+    }
+
+    private fun configureCaptureRequest(
+        request: CaptureRequest.Builder,
+        chars: CameraCharacteristics,
+        fpsRange: android.util.Range<Int>,
+        manualAllowed: Boolean,
+    ) {
+        request.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+        request.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange)
+        configureAf(request, chars)
+        val targetExposure = captureProfile.exposureNs
+        if (manualAllowed && targetExposure != null) {
+            val frameDurationNs = 1_000_000_000L / fpsRange.upper.coerceAtLeast(1)
+            val exposureNs = ManualAePolicy.clampExposureNs(
+                targetExposure,
+                manualExposureMinNs,
+                manualExposureMaxNs,
+                frameDurationNs,
+            )
+            request.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_OFF)
+            request.set(CaptureRequest.SENSOR_EXPOSURE_TIME, exposureNs)
+            request.set(CaptureRequest.SENSOR_SENSITIVITY, desiredIso)
+            request.set(CaptureRequest.SENSOR_FRAME_DURATION, frameDurationNs)
+        } else {
+            // Camera2 ignores manual SENSOR_* keys while AE_MODE is ON, so the
+            // same repeating builder can switch back to automatic exposure.
+            request.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+        }
+    }
+
+    private fun profileStatusText(): String = when {
+        captureProfile.exposureNs == null -> "авто"
+        manualAeEnabled -> "выд. ${captureProfile.label}"
+        else -> "авто (${captureProfile.label} недоступно)"
+    }
+
+    private fun rebuildRepeatingRequest() {
+        val builder = repeatingBuilder ?: return
+        val chars = activeChars ?: return
+        val fpsRange = activeFpsRange ?: return
+        val s = session ?: return
+        try {
+            configureCaptureRequest(builder, chars, fpsRange, manualAeEnabled)
+            s.setRepeatingRequest(builder.build(), captureCallback, handler)
+        } catch (e: Throwable) {
+            Log.w(TAG, "repeating request update failed: ${e.message}")
+        }
+    }
+
     private fun createCaptureSession(camera: CameraDevice) {
         val chars = manager.getCameraCharacteristics(camera.id)
         val map = chars.get(CameraCharacteristics.SCALER_STREAM_CONFIGURATION_MAP)
@@ -259,6 +356,9 @@ class CameraController(
             "camera ${camera.id} (${desiredLens.label}) normalFps=$normalRanges rotation=$frameRotationDegrees allowGl=$allowGl",
         )
         logCameraCapabilities(camera.id, chars, map, normalRanges)
+        readManualAeCapabilities(chars)
+        desiredIso = ManualAePolicy.initialIso(captureProfile, manualIsoMin, manualIsoMax)
+        lastManualAeNs = 0L
         // Tracking does not need 60 FPS: constrained high-speed sessions on
         // this OnePlus force 640x480 with 4 ms exposure and ISO 5000-6400,
         // which smears a room-distance face. Use a normal 30 FPS session
@@ -320,10 +420,11 @@ class CameraController(
                     try {
                         val request = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
                         request.addTarget(reader.surface)
-                        request.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
-                        request.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
-                        request.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange)
-                        configureAf(request, chars)
+                        activeChars = chars
+                        activeFpsRange = fpsRange
+                        manualAeEnabled = false
+                        repeatingBuilder = request
+                        configureCaptureRequest(request, chars, fpsRange, manualAllowed = false)
                         s.setRepeatingRequest(request.build(), captureCallback, handler)
                         val fpsText = if (fpsRange.lower == fpsRange.upper) {
                             "фикс. ${fpsRange.lower} FPS"
@@ -331,7 +432,8 @@ class CameraController(
                             "${fpsRange.lower}-${fpsRange.upper} FPS"
                         }
                         reportStatus(
-                            "Камера: ${desiredLens.label} ${size.width}x${size.height} · обычный режим $fpsText",
+                            "Камера: ${desiredLens.label} ${size.width}x${size.height} · обычный режим " +
+                                "$fpsText · ${profileStatusText()}",
                         )
                     } catch (e: Throwable) {
                         reportStatus("Не удалось запустить камеру: ${e.message ?: e.javaClass.simpleName}")
@@ -413,14 +515,19 @@ class CameraController(
                     try {
                         val request = camera.createCaptureRequest(CameraDevice.TEMPLATE_PREVIEW)
                         request.addTarget(surface)
-                        request.set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
-                        request.set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
-                        request.set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, fpsRange)
-                        configureAf(request, chars)
+                        activeChars = chars
+                        activeFpsRange = fpsRange
+                        manualAeEnabled = manualHardwareSupported
+                        if (manualAeEnabled) {
+                            desiredIso = ManualAePolicy.initialIso(captureProfile, manualIsoMin, manualIsoMax)
+                            lastManualAeNs = 0L
+                        }
+                        repeatingBuilder = request
+                        configureCaptureRequest(request, chars, fpsRange, manualAeEnabled)
                         s.setRepeatingRequest(request.build(), captureCallback, handler)
                         reportStatus(
                             "Камера: ${desiredLens.label} ${size.width}x${size.height} · " +
-                                "обычный GL ${fpsRange.lower}-${fpsRange.upper} FPS",
+                                "обычный GL ${fpsRange.lower}-${fpsRange.upper} FPS · ${profileStatusText()}",
                         )
                     } catch (e: Throwable) {
                         fallbackToYuv("normal GL request: ${e.message ?: e.javaClass.simpleName}")
@@ -502,6 +609,26 @@ class CameraController(
             if (e != null) exposureNs = e
             val s = result.get(CaptureResult.SENSOR_SENSITIVITY)
             if (s != null) iso = s
+            if (manualAeEnabled && captureProfile.exposureNs != null) {
+                val nowNs = SystemClock.elapsedRealtimeNanos()
+                if (nowNs - lastManualAeNs >= 120_000_000L) {
+                    lastManualAeNs = nowNs
+                    val rawLuma = glReader?.lastRawLuma() ?: 0f
+                    if (rawLuma > 1f) {
+                        val nextIso = ManualAePolicy.adjustIso(
+                            desiredIso,
+                            rawLuma,
+                            78f,
+                            manualIsoMin,
+                            manualIsoMax,
+                        )
+                        if (nextIso != desiredIso) {
+                            desiredIso = nextIso
+                            rebuildRepeatingRequest()
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -607,6 +734,13 @@ class CameraController(
         requestedCameraId = null
         lastFrameTsNs = 0L
         smoothedCameraFps = 0f
+        activeChars = null
+        activeFpsRange = null
+        repeatingBuilder = null
+        manualAeEnabled = false
+        lastManualAeNs = 0L
+        frameIntervalMs = -1f
+        captureToArrivalMs = -1f
     }
 
     private fun reportStatus(text: String) {
