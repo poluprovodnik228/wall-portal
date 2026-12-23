@@ -66,6 +66,9 @@ class GlPreviewReader(
     private var released = AtomicBoolean(false)
     private var currentGain = 1.0f
     @Volatile private var lastLuma = 0f
+    @Volatile private var lastGlMs = 0f
+    @Volatile private var lastReadPixelsMs = 0f
+    @Volatile private var lastCopyMs = 0f
 
     private val matrix = FloatArray(16)
     private val bytes = ByteBuffer.allocateDirect(outWidth * outHeight * 4).order(ByteOrder.nativeOrder())
@@ -85,6 +88,12 @@ class GlPreviewReader(
     fun currentGain(): Float = currentGain
 
     fun lastLuma(): Float = lastLuma
+
+    fun lastGlMs(): Float = lastGlMs
+
+    fun lastReadPixelsMs(): Float = lastReadPixelsMs
+
+    fun lastCopyMs(): Float = lastCopyMs
 
     init {
         try {
@@ -236,6 +245,7 @@ class GlPreviewReader(
     private fun onFrameAvailable() {
         if (released.get()) return
         val st = surfaceTexture ?: return
+        val glStartNs = System.nanoTime()
         try {
             st.updateTexImage()
             st.getTransformMatrix(matrix)
@@ -274,17 +284,24 @@ class GlPreviewReader(
             GLES20.glDisableVertexAttribArray(aOutUv)
 
             bytes.position(0)
+            val readStartNs = System.nanoTime()
             GLES20.glReadPixels(0, 0, outWidth, outHeight, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, bytes)
+            val readEndNs = System.nanoTime()
             bytes.position(0)
             val luma = sampleLuma(bytes, outWidth, outHeight)
             lastLuma = luma
             val desired = (currentGain * 95f / luma.coerceAtLeast(8f)).coerceIn(0.3f, 3.5f)
             currentGain = (currentGain * 0.75f + desired * 0.25f).coerceIn(0.3f, 3.5f)
+            val copyStartNs = System.nanoTime()
             val bitmap = Bitmap.createBitmap(outWidth, outHeight, Bitmap.Config.ARGB_8888)
             bytes.position(0)
             bitmap.copyPixelsFromBuffer(bytes)
+            val copyEndNs = System.nanoTime()
             val timestampNs = st.timestamp
             GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+            lastGlMs = (copyEndNs - glStartNs) / 1_000_000f
+            lastReadPixelsMs = (readEndNs - readStartNs) / 1_000_000f
+            lastCopyMs = (copyEndNs - copyStartNs) / 1_000_000f
             listener.onGlFrame(timestampNs, bitmap)
         } catch (e: Throwable) {
             Log.w(TAG, "GL frame failed: ${e.message}")

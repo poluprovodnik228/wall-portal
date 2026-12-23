@@ -68,6 +68,10 @@ class MainActivity : Activity() {
     @Volatile private var latestPose = Vec3(0f, 0f, 2f)
     private var lastAcceptedFacePose: Vec3? = null
     private var lastAcceptedFaceAtMs = 0L
+    private var poseRejectedJump = 0
+    private var poseRejectedRange = 0
+    private var poseMatrixMissing = 0
+    private var poseMatrixInvalid = 0
     @Volatile private var uiFaceFound = false
     @Volatile private var uiInferenceMs = 0f
     @Volatile private var uiInferenceFps = 0f
@@ -100,7 +104,9 @@ class MainActivity : Activity() {
                 observation.bodyLandmarks != null &&
                 observation.bodyLandmarks!!.isNotEmpty()
             val hasMatrix = observation.matrix != null
+            var convertStartNs = 0L
             val pose = if (hasLandmarks && hasMatrix) {
+                convertStartNs = SystemClock.elapsedRealtimeNanos()
                 try {
                     val zoom = if (observation.poseScale.isFinite() && observation.poseScale > 0f) {
                         observation.poseScale
@@ -112,15 +118,23 @@ class MainActivity : Activity() {
                         cfg.copy(scale = cfg.scale * zoom),
                     )
                 } catch (_: Throwable) {
+                    poseMatrixInvalid += 1
                     null
                 }
             } else {
+                if (hasLandmarks && !hasMatrix) poseMatrixMissing += 1
                 null
+            }
+            val poseConvertMs = if (convertStartNs != 0L) {
+                (SystemClock.elapsedRealtimeNanos() - convertStartNs) / 1_000_000f
+            } else {
+                0f
             }
             val candidatePose = pose?.takeIf {
                 it.x.isFinite() && it.y.isFinite() && it.z.isFinite() &&
                     it.x in -5f..5f && it.y in -5f..5f && it.z in 0.35f..10f
             }
+            if (pose != null && candidatePose == null) poseRejectedRange += 1
             val poseNowMs = SystemClock.elapsedRealtime()
             val previous = lastAcceptedFacePose
             val previousAgeMs = poseNowMs - lastAcceptedFaceAtMs
@@ -135,6 +149,7 @@ class MainActivity : Activity() {
                     distance <= (FACE_MAX_SPEED_MPS * (previousAgeMs / 1000f).coerceAtLeast(0.033f) + FACE_JUMP_ALLOWANCE_M)
                 }
             }
+            if (candidatePose != null && validPose == null) poseRejectedJump += 1
             val geometryValid = validPose != null
             if (validPose != null) {
                 latestPose = validPose
@@ -205,10 +220,17 @@ class MainActivity : Activity() {
                     "face found=$hasLandmarks landmarks=${(observation.landmarks?.size ?: 0) / 2} " +
                         "body=$hasBody bodyPoints=${(observation.bodyLandmarks?.size ?: 0) / 2} " +
                         "matrix=$hasMatrix poseValid=$geometryValid " +
+                        "poseConvert=${"%.2f".format(poseConvertMs)}ms " +
+                        "poseReject=[jump=$poseRejectedJump range=$poseRejectedRange " +
+                        "noMatrix=$poseMatrixMissing badMatrix=$poseMatrixInvalid] " +
                         "inference=${"%.1f".format(observation.inferenceMs)}ms " +
                         "inferenceFps=${"%.1f".format(observation.inferenceFps)} " +
                         "cameraFps=${"%.1f".format(observation.cameraFps)}",
                 )
+                poseRejectedJump = 0
+                poseRejectedRange = 0
+                poseMatrixMissing = 0
+                poseMatrixInvalid = 0
             }
         }
 

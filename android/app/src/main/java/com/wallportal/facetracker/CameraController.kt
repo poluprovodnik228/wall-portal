@@ -66,6 +66,7 @@ class CameraController(
     @Volatile private var iso = 0
     @Volatile private var smoothedCameraFps = 0f
     @Volatile private var captureToArrivalMs = -1f
+    @Volatile private var frameIntervalMs = -1f
     private var diagFrames = 0
     private var diagWindowStartNs = 0L
 
@@ -421,10 +422,14 @@ class CameraController(
             Log.i(
                 TAG,
                 "cam fps=${"%.1f".format(diagFrames * 1_000_000_000f / diagElapsed)} " +
+                    "interval=${"%.1f".format(frameIntervalMs)}ms " +
                     "captureToArrival=${"%.1f".format(captureToArrivalMs)}ms " +
                     "exposure=${"%.1f".format(exposureMs())}ms iso=$iso " +
                     "size=${upright.width}x${upright.height} " +
                     "mode=${if (glReader != null) "normal-gl" else "normal-yuv"} " +
+                    "gl=${"%.1f".format(glReader?.lastGlMs() ?: 0f)}ms " +
+                    "readPixels=${"%.1f".format(glReader?.lastReadPixelsMs() ?: 0f)}ms " +
+                    "copy=${"%.1f".format(glReader?.lastCopyMs() ?: 0f)}ms " +
                     "gain=${"%.2f".format(glReader?.currentGain() ?: 1f)} " +
                     "luma=${"%.0f".format(glReader?.lastLuma() ?: -1f)}",
             )
@@ -482,6 +487,7 @@ class CameraController(
         if (previous != 0L && timestampNs > previous) {
             val dt = timestampNs - previous
             if (dt in 1_000_000L..2_000_000_000L) {
+                frameIntervalMs = dt / 1_000_000f
                 val instant = 1_000_000_000f / dt.toFloat()
                 smoothedCameraFps = if (smoothedCameraFps <= 0f) {
                     instant

@@ -60,6 +60,7 @@ class FaceTracker(
         val bitmap: Bitmap,
         val timestampUs: Long,
         val cameraFps: Float,
+        val submittedAtNs: Long,
     )
 
     private data class CropSpec(
@@ -85,6 +86,12 @@ class FaceTracker(
         val summary: String,
     )
 
+    private data class DetectionOutcome(
+        val choice: DetectionChoice?,
+        val summary: String,
+        val rejectedByDistance: Boolean,
+    )
+
     private data class DetRoi(
         val x: Int,
         val y: Int,
@@ -98,6 +105,7 @@ class FaceTracker(
     private val scheduled = AtomicBoolean(false)
     private val pending = AtomicReference<TrackedFrame?>(null)
     private val dropped = AtomicLong(0)
+    private val diagnostics = TrackingCounters()
 
     // Only touched on handler thread.
     private var detector: FaceDetector? = null
@@ -115,6 +123,8 @@ class FaceTracker(
     private var lastPoseRunMs = 0L
     private var lastBodyLandmarks: ByteArray? = null
     private var lastBodyAtMs = 0L
+    private var lastProcessedCaptureUs = 0L
+    private var lastFrameIntervalMs = 0f
 
     private var activeCrop: CropSpec? = null
     private var lastDetectMs = 0L
@@ -146,7 +156,12 @@ class FaceTracker(
         @Suppress("UNUSED_PARAMETER") rotationDegrees: Int,
     ): Boolean {
         if (!running.get()) return false
-        val frame = TrackedFrame(bitmap, timestampUs, cameraFps)
+        val frame = TrackedFrame(
+            bitmap,
+            timestampUs,
+            cameraFps,
+            SystemClock.elapsedRealtimeNanos(),
+        )
         pending.getAndSet(frame)?.let { replaced ->
             if (!replaced.bitmap.isRecycled) replaced.bitmap.recycle()
             dropped.incrementAndGet()
@@ -279,7 +294,7 @@ class FaceTracker(
         detWidth: Int,
         detHeight: Int,
         roi: DetRoi,
-    ): DetectionChoice? {
+    ): DetectionOutcome {
         val scaleX = roi.width.toFloat() / detWidth.coerceAtLeast(1)
         val scaleY = roi.height.toFloat() / detHeight.coerceAtLeast(1)
         val boxes = detections.mapNotNull { d ->
@@ -303,7 +318,9 @@ class FaceTracker(
                     " s=${"%.2f".format(s)}"
             }
         }
-        if (boxes.isEmpty()) return null
+        if (boxes.isEmpty()) {
+            return DetectionOutcome(null, summary, rejectedByDistance = false)
+        }
 
         val ref = lastGood?.takeIf { SystemClock.elapsedRealtime() - lastGoodMs <= FACE_REFERENCE_MS }
             ?: activeCrop?.let { c -> HeldFace(ByteArray(0), null, 1f, c.centerX, c.centerY) }
@@ -315,7 +332,12 @@ class FaceTracker(
             }
             if (limited.isEmpty()) {
                 // No box near the currently tracked face: keep the old crop.
-                return null
+                return DetectionOutcome(
+                    null,
+                    "$summary rejected-distance=${boxes.size}>" +
+                        "%.0f".format(maxJump),
+                    rejectedByDistance = true,
+                )
             }
             limited
         } else {
@@ -352,13 +374,19 @@ class FaceTracker(
             .coerceAtMost(minSide.toFloat())
             .toInt()
             .coerceAtLeast(16)
-        if (side > minSide) return null
+        if (side > minSide) {
+            return DetectionOutcome(null, "$summary invalid-crop-side=$side", rejectedByDistance = false)
+        }
         val x0 = (union.centerX() - side / 2f).roundToInt().coerceIn(0, fullFrameW - side)
         val y0 = (union.centerY() - side / 2f).roundToInt().coerceIn(0, fullFrameH - side)
-        return DetectionChoice(
-            crop = CropSpec(x0, y0, side, union.centerX(), union.centerY(), score),
-            candidateCount = boxes.size,
+        return DetectionOutcome(
+            choice = DetectionChoice(
+                crop = CropSpec(x0, y0, side, union.centerX(), union.centerY(), score),
+                candidateCount = boxes.size,
+                summary = summary,
+            ),
             summary = summary,
+            rejectedByDistance = false,
         )
     }
 
@@ -435,6 +463,10 @@ class FaceTracker(
         fullFrameH = bitmap.height
         val startNs = SystemClock.elapsedRealtimeNanos()
         val startMs = SystemClock.elapsedRealtime()
+        if (lastProcessedCaptureUs > 0L && frame.timestampUs > lastProcessedCaptureUs) {
+            lastFrameIntervalMs = (frame.timestampUs - lastProcessedCaptureUs) / 1000f
+        }
+        lastProcessedCaptureUs = frame.timestampUs
         var found = false
         var held = false
         var matrix: FloatArray? = null
@@ -448,6 +480,12 @@ class FaceTracker(
         var bodyLandmarks: ByteArray? = null
         var detMs = 0f
         var lmMs = 0f
+        var prepMs = 0f
+        var bodyMs = 0f
+        var facePxW = 0f
+        var facePxH = 0f
+        val waitMs = ((startNs - frame.submittedAtNs).coerceAtLeast(0L)) / 1_000_000f
+        if (waitMs > STALE_FRAME_WAIT_MS) diagnostics.record(TrackingLossReason.FRAME_STALE)
         try {
             val fullW = bitmap.width
             val fullH = bitmap.height
@@ -487,7 +525,13 @@ class FaceTracker(
                 }
                 detMs = (SystemClock.elapsedRealtimeNanos() - detStart) / 1_000_000f
                 lastDetectMs = SystemClock.elapsedRealtime()
-                val choice = chooseDetection(detections, detW, detH, roi)
+                val outcome = chooseDetection(detections, detW, detH, roi)
+                val choice = outcome.choice
+                if (outcome.rejectedByDistance) {
+                    diagnostics.record(TrackingLossReason.DETECTION_REJECTED_BY_DISTANCE)
+                } else if (detections.isEmpty()) {
+                    diagnostics.record(TrackingLossReason.NO_DETECTION)
+                }
                 if (choice != null) {
                     crop = choice.crop
                     activeCrop = crop
@@ -495,9 +539,11 @@ class FaceTracker(
                         "sel=${choice.crop.centerX.toInt()},${choice.crop.centerY.toInt()} " +
                         "s=${"%.2f".format(choice.crop.score)} side=${choice.crop.side} all=[${choice.summary}]"
                 } else if (crop == null) {
-                    stageBox = "roi=${roi.x},${roi.y},${roi.width} det=${detW}x$detH dets=${detections.size} no-face"
+                    stageBox = "roi=${roi.x},${roi.y},${roi.width} det=${detW}x$detH " +
+                        "dets=${detections.size} no-face [${outcome.summary}]"
                 } else {
-                    stageBox = "roi=${roi.x},${roi.y},${roi.width} det=${detW}x$detH dets=${detections.size} keep-crop"
+                    stageBox = "roi=${roi.x},${roi.y},${roi.width} det=${detW}x$detH " +
+                        "dets=${detections.size} keep-crop [${outcome.summary}]"
                 }
             } else {
                 stageBox = "cached=${crop?.centerX?.toInt()},${crop?.centerY?.toInt()}"
@@ -507,12 +553,14 @@ class FaceTracker(
                 val side = crop.side
                 val x0 = crop.x0
                 val y0 = crop.y0
+                val prepStart = SystemClock.elapsedRealtimeNanos()
                 val faceImage = Bitmap.createBitmap(bitmap, x0, y0, side, side)
                 val scaled = try {
                     Bitmap.createScaledBitmap(faceImage, LANDMARK_INPUT_SIZE, LANDMARK_INPUT_SIZE, true)
                 } finally {
                     faceImage.recycle()
                 }
+                prepMs = (SystemClock.elapsedRealtimeNanos() - prepStart) / 1_000_000f
                 val frameTsMs = maxOf(frame.timestampUs / 1000L, lastVideoTimestampMs + 1L)
                 lastVideoTimestampMs = frameTsMs
                 val mp: MPImage = BitmapImageBuilder(scaled).build()
@@ -531,21 +579,38 @@ class FaceTracker(
                 if (face != null && face.isNotEmpty()) {
                     found = true
                     consecutiveMisses = 0
+                    diagnostics.recordFreshFace()
                     if (hasMatrix) {
                         matrix = mats.get()[0].copyOf()
+                    } else {
+                        diagnostics.record(TrackingLossReason.POSE_MATRIX_INVALID)
                     }
                     val n = minOf(face.size, MAX_LANDMARKS)
                     val pts = ByteArray(n * 2)
                     var sumX = 0f
                     var sumY = 0f
+                    var minPx = Float.MAX_VALUE
+                    var minPy = Float.MAX_VALUE
+                    var maxPx = -Float.MAX_VALUE
+                    var maxPy = -Float.MAX_VALUE
                     for (i in 0 until n) {
                         val p = face[i]
-                        val fx = ((x0 + p.x() * side) / fullW).coerceIn(0f, 1f)
-                        val fy = ((y0 + p.y() * side) / fullH).coerceIn(0f, 1f)
+                        val px = x0 + p.x() * side
+                        val py = y0 + p.y() * side
+                        minPx = minOf(minPx, px)
+                        minPy = minOf(minPy, py)
+                        maxPx = maxOf(maxPx, px)
+                        maxPy = maxOf(maxPy, py)
+                        val fx = (px / fullW).coerceIn(0f, 1f)
+                        val fy = (py / fullH).coerceIn(0f, 1f)
                         pts[i * 2] = (fx * 255f).roundToInt().toByte()
                         pts[i * 2 + 1] = (fy * 255f).roundToInt().toByte()
                         sumX += fx
                         sumY += fy
+                    }
+                    if (minPx.isFinite() && maxPx.isFinite()) {
+                        facePxW = maxPx - minPx
+                        facePxH = maxPy - minPy
                     }
                     landmarks = pts
                     // The crop was enlarged to fill the landmark input.
@@ -559,6 +624,7 @@ class FaceTracker(
                     )
                     lastGoodMs = SystemClock.elapsedRealtime()
                 } else {
+                    diagnostics.record(TrackingLossReason.LANDMARKER_EMPTY)
                     consecutiveMisses += 1
                     val now = SystemClock.elapsedRealtime()
                     val last = lastGood
@@ -569,6 +635,7 @@ class FaceTracker(
                         // sooner than the 2D skeleton.
                         found = true
                         held = true
+                        diagnostics.recordHeldFace()
                         landmarks = last.landmarks
                         if (ageMs <= POSE_HOLD_MS) {
                             matrix = last.matrix
@@ -586,12 +653,14 @@ class FaceTracker(
             } else {
                 // No face box available. Still allow the held skeleton if the
                 // face was found very recently.
+                diagnostics.record(TrackingLossReason.FACE_OUTSIDE_ROI)
                 val last = lastGood
                 val holdNow = SystemClock.elapsedRealtime()
                 val ageMs = holdNow - lastGoodMs
                 if (last != null && ageMs <= SKELETON_HOLD_MS) {
                     found = true
                     held = true
+                    diagnostics.recordHeldFace()
                     landmarks = last.landmarks
                     if (ageMs <= POSE_HOLD_MS) {
                         matrix = last.matrix
@@ -609,7 +678,9 @@ class FaceTracker(
                 val pose = poseLandmarker
                 if (pose != null && poseNow - lastPoseRunMs >= POSE_INTERVAL_MS) {
                     lastPoseRunMs = poseNow
+                    val bodyStart = SystemClock.elapsedRealtimeNanos()
                     val detected = detectBodyPose(pose, bitmap, frame.timestampUs, fullW, fullH)
+                    bodyMs = (SystemClock.elapsedRealtimeNanos() - bodyStart) / 1_000_000f
                     if (detected != null) {
                         lastBodyLandmarks = detected
                         lastBodyAtMs = SystemClock.elapsedRealtime()
@@ -620,6 +691,10 @@ class FaceTracker(
                     bodyFound = true
                     bodyLandmarks = heldBody
                     val predictedCrop = bodyCrop(heldBody, fullW, fullH)
+                    diagnostics.recordBodyPose(headValid = predictedCrop != null)
+                    if (predictedCrop == null) {
+                        diagnostics.record(TrackingLossReason.BODY_HEAD_INVALID)
+                    }
                     if (predictedCrop != null) {
                         activeCrop = predictedCrop
                         lastDetectMs = 0L
@@ -661,10 +736,16 @@ class FaceTracker(
             Log.i(
                 TAG,
                 "stage delegate=$delegateName full=${fullFrameW}x$fullFrameH " +
-                    "det=${"%.1f".format(detMs)}ms lm=${"%.1f".format(lmMs)}ms box=$stageBox " +
+                    "frameInterval=${"%.1f".format(lastFrameIntervalMs)}ms " +
+                    "wait=${"%.1f".format(waitMs)}ms det=${"%.1f".format(detMs)}ms " +
+                    "prep=${"%.0f".format(prepMs)}ms lm=${"%.1f".format(lmMs)}ms " +
+                    "bodyMs=${"%.1f".format(bodyMs)}ms box=$stageBox " +
                     "lm=[$stageLm] found=$found held=$held body=[$stageBody] matrix=${matrix != null} " +
+                    "facePx=${facePxW.toInt()}x${facePxH.toInt()} " +
+                    "drops=${dropped.get()} stats=[${diagnostics.summary()}] " +
                     "scale=${"%.2f".format(poseScale)} err=${errorMsg ?: ""}",
             )
+            diagnostics.reset()
         }
 
         if (errorMsg != null && running.get()) {
@@ -827,5 +908,6 @@ class FaceTracker(
         private const val MIN_CROP_FRACTION = 0.18f
         private const val CLUSTER_NEAR_FACTOR = 1.8f
         private const val DETECTOR_MAX_SIDE = 640
+        private const val STALE_FRAME_WAIT_MS = 180f
     }
 }
