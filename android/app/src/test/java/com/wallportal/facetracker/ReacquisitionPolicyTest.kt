@@ -1,0 +1,30 @@
+package com.wallportal.facetracker
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class ReacquisitionPolicyTest {
+    @Test
+    fun distanceLimitRelaxesThenDisappears() {
+        assertEquals(0.20f, ReacquisitionPolicy.distanceLimitFraction(0, true)!!, 0.001f)
+        assertEquals(0.35f, ReacquisitionPolicy.distanceLimitFraction(1, true)!!, 0.001f)
+        assertNull(ReacquisitionPolicy.distanceLimitFraction(2, true))
+        assertNull(ReacquisitionPolicy.distanceLimitFraction(0, false))
+        assertFalse(ReacquisitionPolicy.isGlobalSearch(1))
+        assertTrue(ReacquisitionPolicy.isGlobalSearch(2))
+    }
+
+    @Test
+    fun acquisitionAlternatesFullFrameAndOverlappingBands() {
+        assertTrue(ReacquisitionPolicy.shouldScanFullFrame(0))
+        assertTrue(ReacquisitionPolicy.shouldScanFullFrame(8))
+        assertFalse(ReacquisitionPolicy.shouldScanFullFrame(1))
+        assertEquals(0, ReacquisitionPolicy.bandIndex(1))
+        assertEquals(1, ReacquisitionPolicy.bandIndex(5))
+        assertEquals(2, ReacquisitionPolicy.bandIndex(9))
+        assertEquals(0, ReacquisitionPolicy.bandIndex(13))
+    }
+}

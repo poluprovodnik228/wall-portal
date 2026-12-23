@@ -325,16 +325,24 @@ class FaceTracker(
             return DetectionOutcome(null, summary, rejectedByDistance = false)
         }
 
-        val ref = lastGood?.takeIf { SystemClock.elapsedRealtime() - lastGoodMs <= FACE_REFERENCE_MS }
-            ?: activeCrop?.let { c -> HeldFace(ByteArray(0), null, 1f, c.centerX, c.centerY) }
-        val maxJump = maxOf(MAX_FACE_JUMP_PX, fullFrameH * MAX_FACE_JUMP_FRACTION)
-        val pool = if (ref != null) {
+        val ref = if (!ReacquisitionPolicy.isGlobalSearch(consecutiveMisses)) {
+            lastGood?.takeIf { SystemClock.elapsedRealtime() - lastGoodMs <= FACE_REFERENCE_MS }
+                ?: activeCrop?.let { c -> HeldFace(ByteArray(0), null, 1f, c.centerX, c.centerY) }
+        } else {
+            null
+        }
+        val limitFraction = ReacquisitionPolicy.distanceLimitFraction(
+            consecutiveMisses,
+            ref != null,
+        )
+        val maxJump = limitFraction?.let { maxOf(MAX_FACE_JUMP_PX, fullFrameH * it) }
+        val pool = if (ref != null && maxJump != null) {
             val limited = boxes.filter { (b, _) ->
                 hypot((b.centerX() - ref.centerX).toDouble(), (b.centerY() - ref.centerY).toDouble()) <=
                     maxJump
             }
             if (limited.isEmpty()) {
-                // No box near the currently tracked face: keep the old crop.
+                // No box near the currently tracked face at this search stage.
                 return DetectionOutcome(
                     null,
                     "$summary rejected-distance=${boxes.size}>" +
@@ -429,26 +437,40 @@ class FaceTracker(
         nowMs: Long,
     ): DetRoi {
         val minSide = minOf(fullW, fullH).coerceAtLeast(32)
-        val last = lastGood?.takeIf { nowMs - lastGoodMs <= FACE_REFERENCE_MS }
-        val refX = last?.centerX ?: crop?.centerX
-        val refY = last?.centerY ?: crop?.centerY
-        if (refX != null && refY != null) {
-            val wanted = ((crop?.side ?: 180) * 3f).coerceAtLeast(240f).coerceAtMost(minSide.toFloat())
-            val side = wanted.roundToInt().coerceAtLeast(32)
-            val x0 = (refX - side / 2f).roundToInt().coerceIn(0, fullW - side)
-            val y0 = (refY - side / 2f).roundToInt().coerceIn(0, fullH - side)
-            return DetRoi(x0, y0, side, side)
+        if (!ReacquisitionPolicy.isGlobalSearch(consecutiveMisses)) {
+            val last = lastGood?.takeIf { nowMs - lastGoodMs <= FACE_REFERENCE_MS }
+            val refX = last?.centerX ?: crop?.centerX
+            val refY = last?.centerY ?: crop?.centerY
+            if (refX != null && refY != null) {
+                val wanted = if (consecutiveMisses == 0) {
+                    ((crop?.side ?: 180) * 3f).coerceAtLeast(240f).coerceAtMost(minSide.toFloat())
+                } else {
+                    // Second miss: cover the whole short side around the last
+                    // known face instead of only a small square.
+                    minSide.toFloat()
+                }
+                val side = wanted.roundToInt().coerceAtLeast(32)
+                val x0 = (refX - side / 2f).roundToInt().coerceIn(0, fullW - side)
+                val y0 = (refY - side / 2f).roundToInt().coerceIn(0, fullH - side)
+                return DetRoi(x0, y0, side, side)
+            }
         }
         if (fullW == fullH) return DetRoi(0, 0, fullW, fullH)
-        // Acquisition mostly uses the upper square (larger face); every
-        // fourth attempt scans the full frame in case the face is lower.
+        // Global acquisition alternates the full frame with three overlapping
+        // square bands so a small distant face is not crushed by downscaling a
+        // tall portrait frame to the detector's max input side.
         acquisitionAttempts += 1
-        return if (acquisitionAttempts % 4 != 0) {
-            val side = minSide
-            DetRoi(0, 0, side, side)
-        } else {
-            DetRoi(0, 0, fullW, fullH)
+        if (ReacquisitionPolicy.shouldScanFullFrame(acquisitionAttempts)) {
+            return DetRoi(0, 0, fullW, fullH)
         }
+        val band = ReacquisitionPolicy.bandIndex(acquisitionAttempts)
+        val maxY = (fullH - minSide).coerceAtLeast(0)
+        val y0 = when (band) {
+            0 -> 0
+            1 -> maxY / 2
+            else -> maxY
+        }
+        return DetRoi(0, y0, minSide, minSide)
     }
 
     private fun processNext() {
