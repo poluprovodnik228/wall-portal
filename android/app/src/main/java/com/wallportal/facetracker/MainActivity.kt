@@ -175,9 +175,18 @@ class MainActivity : Activity() {
                     )
             val nowUs = SystemClock.elapsedRealtimeNanos() / 1000L
             val seq = sequence.incrementAndGet()
+            // Keep the capture timestamp tied to the measurement that produced
+            // this position. A held body/fallback frame must not look like a
+            // new face pose captured at this frame's time.
+            val packetCaptureTsUs = when {
+                geometryValid -> observation.captureTimestampUs
+                hasBody -> observation.bodyMeasurementTimestampUs
+                hasHeldFace -> observation.measurementTimestampUs
+                else -> observation.captureTimestampUs
+            }
             val packet = PosePacket(
                 sequence = seq,
-                captureTsUs = observation.captureTimestampUs,
+                captureTsUs = packetCaptureTsUs,
                 sendTsUs = nowUs,
                 flags = flags,
                 x = outPose.x,
