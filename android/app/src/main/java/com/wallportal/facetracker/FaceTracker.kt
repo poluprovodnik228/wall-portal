@@ -587,30 +587,28 @@ class FaceTracker(
                     }
                     val n = minOf(face.size, MAX_LANDMARKS)
                     val pts = ByteArray(n * 2)
-                    var sumX = 0f
-                    var sumY = 0f
-                    var minPx = Float.MAX_VALUE
-                    var minPy = Float.MAX_VALUE
-                    var maxPx = -Float.MAX_VALUE
-                    var maxPy = -Float.MAX_VALUE
+                    val contour = ArrayList<NormalizedPoint>(RoiMath.FACE_CONTOUR_INDICES.size)
                     for (i in 0 until n) {
                         val p = face[i]
-                        val px = x0 + p.x() * side
-                        val py = y0 + p.y() * side
-                        minPx = minOf(minPx, px)
-                        minPy = minOf(minPy, py)
-                        maxPx = maxOf(maxPx, px)
-                        maxPy = maxOf(maxPy, py)
-                        val fx = (px / fullW).coerceIn(0f, 1f)
-                        val fy = (py / fullH).coerceIn(0f, 1f)
+                        val fx = ((x0 + p.x() * side) / fullW).coerceIn(0f, 1f)
+                        val fy = ((y0 + p.y() * side) / fullH).coerceIn(0f, 1f)
                         pts[i * 2] = (fx * 255f).roundToInt().toByte()
                         pts[i * 2 + 1] = (fy * 255f).roundToInt().toByte()
-                        sumX += fx
-                        sumY += fy
                     }
-                    if (minPx.isFinite() && maxPx.isFinite()) {
-                        facePxW = maxPx - minPx
-                        facePxH = maxPy - minPy
+                    // Keep only the outer contour points for a compact bounds
+                    // calculation instead of copying all 478 points.
+                    for (index in RoiMath.FACE_CONTOUR_INDICES) {
+                        if (index < n) {
+                            val p = face[index]
+                            contour.add(NormalizedPoint(p.x(), p.y()))
+                        }
+                    }
+                    val bounds = RoiMath.faceBoundsFromContour(contour, x0, y0, side)
+                    val centerX = bounds?.centerX ?: ((x0 + (face[0].x()) * side).coerceIn(0f, fullW.toFloat()))
+                    val centerY = bounds?.centerY ?: ((y0 + (face[0].y()) * side).coerceIn(0f, fullH.toFloat()))
+                    if (bounds != null) {
+                        facePxW = bounds.width
+                        facePxH = bounds.height
                     }
                     landmarks = pts
                     // The crop was enlarged to fill the landmark input.
@@ -619,10 +617,33 @@ class FaceTracker(
                         landmarks = pts,
                         matrix = matrix,
                         poseScale = poseScale,
-                        centerX = (sumX / n) * fullW,
-                        centerY = (sumY / n) * fullH,
+                        centerX = centerX,
+                        centerY = centerY,
                     )
                     lastGoodMs = SystemClock.elapsedRealtime()
+                    // Follow the face between detector refreshes. Without this
+                    // a fast head movement leaves the old crop behind and the
+                    // landmarker keeps running on the background.
+                    val nextCrop = bounds?.let {
+                        RoiMath.roiFromBounds(
+                            it,
+                            fullW,
+                            fullH,
+                            CROP_MARGIN,
+                            MIN_CROP_FRACTION,
+                        )
+                    }
+                    if (nextCrop != null) {
+                        activeCrop = CropSpec(
+                            nextCrop.x0,
+                            nextCrop.y0,
+                            nextCrop.side,
+                            nextCrop.centerX,
+                            nextCrop.centerY,
+                            1f,
+                        )
+                        stageLm += " roi=${nextCrop.side}@${nextCrop.x0},${nextCrop.y0}"
+                    }
                 } else {
                     diagnostics.record(TrackingLossReason.LANDMARKER_EMPTY)
                     consecutiveMisses += 1
