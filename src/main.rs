@@ -996,6 +996,14 @@ impl WallPortalApp {
             }
         } else {
             self.face_body_prediction = false;
+            if let Some(valid_at) = self.face_last_valid_at {
+                let age = valid_at.elapsed().as_secs_f32();
+                self.target_eye = short_term_predict_eye(
+                    self.face_last_valid_eye,
+                    self.face_vel,
+                    age,
+                );
+            }
         }
     }
 
@@ -3357,6 +3365,32 @@ const FACE_CONNECTIONS: &[&[usize]] = &[
     &[61, 185, 40, 39, 37, 0, 267, 269, 270, 409, 291, 375, 321, 405, 314, 17, 84, 181, 91, 146, 61],
 ];
 
+/// Short confidence-limited extrapolation only while no face or validated body
+/// head is available. After 150 ms the prediction is fully back to the last
+/// measured position, so noisy mesh velocity cannot create a visible drift.
+fn short_term_predict_eye(last_eye: Vec3, velocity: Vec3, age_secs: f32) -> Vec3 {
+    if !last_eye.is_finite() || !velocity.is_finite() || !age_secs.is_finite() {
+        return last_eye;
+    }
+    let horizon = 0.15;
+    if age_secs <= 0.0 || age_secs >= horizon {
+        return last_eye;
+    }
+    let fade = 1.0 - age_secs / horizon;
+    let mut offset = velocity * age_secs * fade;
+    let max_offset = 0.04;
+    let len = offset.length();
+    if len > max_offset {
+        offset *= max_offset / len;
+    }
+    let p = last_eye + offset;
+    Vec3::new(
+        p.x.clamp(-5.0, 5.0),
+        p.y.clamp(-5.0, 5.0),
+        p.z.clamp(0.35, 10.0),
+    )
+}
+
 /// Coarse fallback aim from a validated body-pose head center. The image-space
 /// delta is converted to a small offset at the last measured eye depth; depth
 /// itself is never guessed from the body skeleton.
@@ -4521,6 +4555,15 @@ mod follow_filter_tests {
         assert_eq!(right.z, last.z);
         let down = approximate_eye_from_body_head(last, 0.5, 0.5, 0.5, 0.6);
         assert!(down.y < last.y);
+    }
+
+    #[test]
+    fn short_prediction_is_bounded_and_expires() {
+        let last = Vec3::new(0.0, 0.0, 2.0);
+        let early = short_term_predict_eye(last, Vec3::new(5.0, 0.0, 0.0), 0.05);
+        assert!((early - last).length() <= 0.0401);
+        assert_eq!(short_term_predict_eye(last, Vec3::new(1.0, 0.0, 0.0), 0.15), last);
+        assert_eq!(short_term_predict_eye(last, Vec3::new(1.0, 0.0, 0.0), 0.0), last);
     }
 
     #[test]
