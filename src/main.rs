@@ -321,6 +321,8 @@ struct WallPortalApp {
     default_eye: Vec3,
     target_eye: Vec3,
     smoothed_eye: Vec3,
+    filter_prev_target: Vec3,
+    filter_target_speed: f32,
     tracker_gain: f32,
     smoothing: f32,
     phone_count: usize,
@@ -728,6 +730,8 @@ impl WallPortalApp {
             default_eye: Vec3::new(0.0, 0.0, 2.0),
             target_eye: Vec3::new(0.0, 0.0, 2.0),
             smoothed_eye: Vec3::new(0.0, 0.0, 2.0),
+            filter_prev_target: Vec3::new(0.0, 0.0, 2.0),
+            filter_target_speed: 0.0,
             tracker_gain,
             smoothing,
             phone_count: 0,
@@ -1421,11 +1425,21 @@ impl WallPortalApp {
         // phone, so they get a faster follow filter, but still scaled by the
         // smoothness slider (the old hard 45/s floor made the slider dead).
         let base_rate = self.smoothing * 42.0;
-        // Marker poses are already One-Euro filtered on the phone: keep the
-        // app-side follow filter fast (tau ~10 ms at default smoothness, down
-        // to ~3.5 ms at max) so it does not add visible tracking latency.
+        if dt > 1e-5 {
+            let target_delta = self.target_eye - self.filter_prev_target;
+            let target_speed = if target_delta.is_finite() {
+                target_delta.length() / dt
+            } else {
+                0.0
+            };
+            self.filter_target_speed = self.filter_target_speed * 0.8 + target_speed * 0.2;
+        }
+        self.filter_prev_target = self.target_eye;
+        // Face/marker poses are already lightly smoothed on the phone. At rest
+        // damp residual mesh/pose jitter, but open the filter as soon as the
+        // target actually moves so fast motion is not lagged or rejected.
         let rate = if self.pose_fast {
-            base_rate * 6.0 + 25.0
+            adaptive_follow_rate(base_rate, self.filter_target_speed)
         } else {
             base_rate
         };
@@ -3305,6 +3319,20 @@ const FACE_CONNECTIONS: &[&[usize]] = &[
     &[61, 185, 40, 39, 37, 0, 267, 269, 270, 409, 291, 375, 321, 405, 314, 17, 84, 181, 91, 146, 61],
 ];
 
+/// Follow rate for phone-supplied eye positions. Slow/stationary targets get a
+/// lower rate to suppress mesh noise; real motion above a few cm/s opens the
+/// filter quickly (same fast rate used by marker poses at max speed).
+fn adaptive_follow_rate(base_rate: f32, speed_mps: f32) -> f32 {
+    let idle_rate = (base_rate + 6.0).max(8.0);
+    let fast_rate = base_rate * 6.0 + 25.0;
+    let motion = if speed_mps.is_finite() {
+        (speed_mps / 0.35).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    idle_rate + (fast_rate - idle_rate) * motion
+}
+
 fn debug_canvas_aspect(ui: &mut egui::Ui, aspect: Option<f32>) -> (Rect, egui::Painter) {
     let avail = ui.available_width().max(120.0);
     let aspect = aspect.unwrap_or(0.75).clamp(0.4, 2.5);
@@ -4388,5 +4416,22 @@ mod layout_sanitize_tests {
         clamp_input_rect(&mut r2);
         assert!((r2.x + r2.w - 1.0).abs() < 1e-5);
         assert!((r2.y + r2.h - 1.0).abs() < 1e-5);
+    }
+}
+
+#[cfg(test)]
+mod follow_filter_tests {
+    use super::*;
+
+    #[test]
+    fn follow_rate_opens_with_real_motion() {
+        let base = 21.0;
+        let still = adaptive_follow_rate(base, 0.0);
+        let moving = adaptive_follow_rate(base, 0.1);
+        let fast = adaptive_follow_rate(base, 2.0);
+        assert!(still < moving);
+        assert!(moving < fast);
+        assert!((fast - (base * 6.0 + 25.0)).abs() < 1e-4);
+        assert!((adaptive_follow_rate(base, f32::NAN) - still).abs() < 1e-4);
     }
 }
