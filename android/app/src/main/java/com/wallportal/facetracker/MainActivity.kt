@@ -27,7 +27,6 @@ import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.roundToInt
-import kotlin.math.sqrt
 
 class MainActivity : Activity() {
     private lateinit var prefs: SharedPreferences
@@ -69,7 +68,7 @@ class MainActivity : Activity() {
     @Volatile private var calibrated = false
     @Volatile private var latestPose = Vec3(0f, 0f, 2f)
     private var lastAcceptedFacePose: Vec3? = null
-    private var lastAcceptedFaceAtMs = 0L
+    private val poseGate = PoseGate()
     private var poseRejectedJump = 0
     private var poseRejectedRange = 0
     private var poseMatrixMissing = 0
@@ -143,25 +142,13 @@ class MainActivity : Activity() {
             }
             if (pose != null && candidatePose == null) poseRejectedRange += 1
             val poseNowMs = SystemClock.elapsedRealtime()
-            val previous = lastAcceptedFacePose
-            val previousAgeMs = poseNowMs - lastAcceptedFaceAtMs
-            val validPose = candidatePose?.takeIf { candidate ->
-                if (previous == null || previousAgeMs > FACE_REACQUIRE_RESET_MS) {
-                    true
-                } else {
-                    val dx = candidate.x - previous.x
-                    val dy = candidate.y - previous.y
-                    val dz = candidate.z - previous.z
-                    val distance = sqrt(dx * dx + dy * dy + dz * dz)
-                    distance <= (FACE_MAX_SPEED_MPS * (previousAgeMs / 1000f).coerceAtLeast(0.033f) + FACE_JUMP_ALLOWANCE_M)
-                }
-            }
-            if (candidatePose != null && validPose == null) poseRejectedJump += 1
+            val gateDecision = poseGate.evaluate(candidatePose, poseNowMs)
+            val validPose = gateDecision.accepted
+            if (gateDecision.rejectedJump) poseRejectedJump += 1
             val geometryValid = validPose != null
             if (validPose != null) {
                 latestPose = validPose
                 lastAcceptedFacePose = validPose
-                lastAcceptedFaceAtMs = poseNowMs
             }
             val outPose = validPose ?: latestPose
             val flags = (if (geometryValid) PosePacket.FLAG_FACE_VALID else 0) or
@@ -752,8 +739,5 @@ class MainActivity : Activity() {
 
     companion object {
         private const val REQUEST_CAMERA = 1001
-        private const val FACE_MAX_SPEED_MPS = 1.8f
-        private const val FACE_JUMP_ALLOWANCE_M = 0.08f
-        private const val FACE_REACQUIRE_RESET_MS = 700L
     }
 }
