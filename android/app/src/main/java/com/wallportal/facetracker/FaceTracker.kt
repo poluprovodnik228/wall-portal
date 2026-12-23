@@ -127,7 +127,7 @@ class FaceTracker(
     private var lastVideoTimestampMs = 0L
     private var lastPoseTimestampMs = 0L
     private var lastPoseRunMs = 0L
-    private var lastBodyLandmarks: ByteArray? = null
+    private var lastBodyPose: BodyPoseResult? = null
     private var lastBodyAtMs = 0L
     private var lastProcessedCaptureUs = 0L
     private var lastFrameIntervalMs = 0f
@@ -202,7 +202,7 @@ class FaceTracker(
         lastVideoTimestampMs = 0L
         lastPoseTimestampMs = 0L
         lastPoseRunMs = 0L
-        lastBodyLandmarks = null
+        lastBodyPose = null
         lastBodyAtMs = 0L
         activeCrop = null
         roiMotion.reset()
@@ -772,14 +772,14 @@ class FaceTracker(
                     val detected = detectBodyPose(pose, bitmap, frame.timestampUs, fullW, fullH)
                     bodyMs = (SystemClock.elapsedRealtimeNanos() - bodyStart) / 1_000_000f
                     if (detected != null) {
-                        lastBodyLandmarks = detected
+                        lastBodyPose = detected
                         lastBodyAtMs = SystemClock.elapsedRealtime()
                     }
                 }
-                val heldBody = lastBodyLandmarks
+                val heldBody = lastBodyPose
                 if (heldBody != null && poseNow - lastBodyAtMs <= BODY_HOLD_MS) {
                     bodyFound = true
-                    bodyLandmarks = heldBody
+                    bodyLandmarks = heldBody.encoded
                     val predictedCrop = bodyCrop(heldBody, fullW, fullH)
                     diagnostics.recordBodyPose(headValid = predictedCrop != null)
                     if (predictedCrop == null) {
@@ -789,9 +789,9 @@ class FaceTracker(
                         activeCrop = predictedCrop
                         roiMotion.reset()
                         lastDetectMs = 0L
-                        stageBody = "body=${heldBody.size / 2} crop=${predictedCrop.side}@${predictedCrop.x0},${predictedCrop.y0}"
+                        stageBody = "body=${heldBody.points.size} crop=${predictedCrop.side}@${predictedCrop.x0},${predictedCrop.y0}"
                     } else {
-                        stageBody = "body=${heldBody.size / 2}"
+                        stageBody = "body=${heldBody.points.size}"
                     }
                 } else if (heldBody != null) {
                     stageBody = "stale"
@@ -880,7 +880,7 @@ class FaceTracker(
         timestampUs: Long,
         fullW: Int,
         fullH: Int,
-    ): ByteArray? {
+    ): BodyPoseResult? {
         val scale = minOf(1f, DETECTOR_MAX_SIDE / fullW.toFloat(), DETECTOR_MAX_SIDE / fullH.toFloat())
         val w = (fullW * scale).roundToInt().coerceAtLeast(1)
         val h = (fullH * scale).roundToInt().coerceAtLeast(1)
@@ -899,23 +899,35 @@ class FaceTracker(
         if (body.isEmpty()) return null
         val n = minOf(body.size, MAX_BODY_LANDMARKS)
         val pts = ByteArray(n * 2)
+        val points = ArrayList<BodyPoint>(n)
         for (i in 0 until n) {
             val p = body[i]
+            val visibility = p.visibility().orElse(null)
+            val presence = p.presence().orElse(null)
+            points.add(
+                BodyPoint(
+                    x = p.x(),
+                    y = p.y(),
+                    z = p.z(),
+                    visibility = visibility,
+                    presence = presence,
+                ),
+            )
             pts[i * 2] = (p.x().coerceIn(0f, 1f) * 255f).roundToInt().toByte()
             pts[i * 2 + 1] = (p.y().coerceIn(0f, 1f) * 255f).roundToInt().toByte()
         }
-        return pts
+        return BodyPoseResult(points, pts)
     }
 
     /**
      * Body pose provides a coarse head ROI while the face is missing. That
      * both shows a body skeleton and lets the face detector reacquire faster.
      */
-    private fun bodyCrop(body: ByteArray, fullW: Int, fullH: Int): CropSpec? {
-        val count = body.size / 2
-        if (count < 13) return null
-        fun nx(i: Int): Float = (body[i * 2].toInt() and 0xff) / 255f
-        fun ny(i: Int): Float = (body[i * 2 + 1].toInt() and 0xff) / 255f
+    private fun bodyCrop(body: BodyPoseResult, fullW: Int, fullH: Int): CropSpec? {
+        val points = body.points
+        if (points.size < 13) return null
+        fun nx(i: Int): Float = points[i].x.coerceIn(0f, 1f)
+        fun ny(i: Int): Float = points[i].y.coerceIn(0f, 1f)
         val headIds = intArrayOf(0, 2, 5, 7, 8)
         var sumX = 0f
         var sumY = 0f
@@ -959,7 +971,7 @@ class FaceTracker(
         lastVideoTimestampMs = 0L
         lastPoseTimestampMs = 0L
         lastPoseRunMs = 0L
-        lastBodyLandmarks = null
+        lastBodyPose = null
         lastBodyAtMs = 0L
     }
 
