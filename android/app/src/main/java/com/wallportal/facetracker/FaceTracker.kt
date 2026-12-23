@@ -766,6 +766,7 @@ class FaceTracker(
             if (!found) {
                 val poseNow = SystemClock.elapsedRealtime()
                 val pose = poseLandmarker
+                var bodyMeasuredThisFrame = false
                 if (pose != null && poseNow - lastPoseRunMs >= POSE_INTERVAL_MS) {
                     lastPoseRunMs = poseNow
                     val bodyStart = SystemClock.elapsedRealtimeNanos()
@@ -774,24 +775,32 @@ class FaceTracker(
                     if (detected != null) {
                         lastBodyPose = detected
                         lastBodyAtMs = SystemClock.elapsedRealtime()
+                        bodyMeasuredThisFrame = true
                     }
                 }
                 val heldBody = lastBodyPose
                 if (heldBody != null && poseNow - lastBodyAtMs <= BODY_HOLD_MS) {
                     bodyFound = true
                     bodyLandmarks = heldBody.encoded
-                    val predictedCrop = bodyCrop(heldBody, fullW, fullH)
-                    diagnostics.recordBodyPose(headValid = predictedCrop != null)
-                    if (predictedCrop == null) {
-                        diagnostics.record(TrackingLossReason.BODY_HEAD_INVALID)
-                    }
-                    if (predictedCrop != null) {
-                        activeCrop = predictedCrop
-                        roiMotion.reset()
-                        lastDetectMs = 0L
-                        stageBody = "body=${heldBody.points.size} crop=${predictedCrop.side}@${predictedCrop.x0},${predictedCrop.y0}"
+                    // Only a fresh pose measurement may steer the face ROI.
+                    // Replaying the same held landmarks must not overwrite the
+                    // detector's search state every frame.
+                    if (bodyMeasuredThisFrame) {
+                        val predictedCrop = bodyCrop(heldBody, fullW, fullH)
+                        diagnostics.recordBodyPose(headValid = predictedCrop != null)
+                        if (predictedCrop == null) {
+                            diagnostics.record(TrackingLossReason.BODY_HEAD_INVALID)
+                        }
+                        if (predictedCrop != null) {
+                            activeCrop = predictedCrop
+                            roiMotion.reset()
+                            lastDetectMs = 0L
+                            stageBody = "body=${heldBody.points.size} fresh crop=${predictedCrop.side}@${predictedCrop.x0},${predictedCrop.y0}"
+                        } else {
+                            stageBody = "body=${heldBody.points.size} head-invalid"
+                        }
                     } else {
-                        stageBody = "body=${heldBody.points.size}"
+                        stageBody = "body=${heldBody.points.size} held"
                     }
                 } else if (heldBody != null) {
                     stageBody = "stale"
