@@ -106,6 +106,7 @@ class FaceTracker(
     private val pending = AtomicReference<TrackedFrame?>(null)
     private val dropped = AtomicLong(0)
     private val diagnostics = TrackingCounters()
+    private val roiMotion = RoiMotionTracker()
 
     // Only touched on handler thread.
     private var detector: FaceDetector? = null
@@ -199,6 +200,7 @@ class FaceTracker(
         lastBodyLandmarks = null
         lastBodyAtMs = 0L
         activeCrop = null
+        roiMotion.reset()
         lastGood = null
         consecutiveMisses = 0
         lastDetectMs = 0L
@@ -490,6 +492,31 @@ class FaceTracker(
             val fullW = bitmap.width
             val fullH = bitmap.height
             var crop = activeCrop
+            if (crop != null && roiMotion.hasState()) {
+                val predicted = roiMotion.predict(frame.timestampUs)
+                if (predicted != null) {
+                    val predictedRoi = RoiMath.roiFromCenter(
+                        predicted.centerX,
+                        predicted.centerY,
+                        predicted.faceSize,
+                        fullW,
+                        fullH,
+                        CROP_MARGIN,
+                        MIN_CROP_FRACTION,
+                    )
+                    if (predictedRoi != null) {
+                        crop = CropSpec(
+                            predictedRoi.x0,
+                            predictedRoi.y0,
+                            predictedRoi.side,
+                            predictedRoi.centerX,
+                            predictedRoi.centerY,
+                            crop.score,
+                        )
+                        activeCrop = crop
+                    }
+                }
+            }
             val nowMs = SystemClock.elapsedRealtime()
             val needDetection = crop == null || nowMs - lastDetectMs >= DETECT_INTERVAL_MS
             if (needDetection) {
@@ -621,6 +648,14 @@ class FaceTracker(
                         centerY = centerY,
                     )
                     lastGoodMs = SystemClock.elapsedRealtime()
+                    if (bounds != null) {
+                        roiMotion.update(
+                            bounds.centerX,
+                            bounds.centerY,
+                            maxOf(bounds.width, bounds.height),
+                            frame.timestampUs,
+                        )
+                    }
                     // Follow the face between detector refreshes. Without this
                     // a fast head movement leaves the old crop behind and the
                     // landmarker keeps running on the background.
@@ -667,6 +702,7 @@ class FaceTracker(
                         // has been gone for too long, so we re-detect fresh.
                         if (consecutiveMisses >= 2) {
                             activeCrop = null
+                            roiMotion.reset()
                             lastDetectMs = 0L
                         }
                     }
@@ -691,6 +727,7 @@ class FaceTracker(
                 consecutiveMisses += 1
                 if (consecutiveMisses >= 2) {
                     activeCrop = null
+                    roiMotion.reset()
                     lastDetectMs = 0L
                 }
             }
@@ -718,6 +755,7 @@ class FaceTracker(
                     }
                     if (predictedCrop != null) {
                         activeCrop = predictedCrop
+                        roiMotion.reset()
                         lastDetectMs = 0L
                         stageBody = "body=${heldBody.size / 2} crop=${predictedCrop.side}@${predictedCrop.x0},${predictedCrop.y0}"
                     } else {
@@ -739,6 +777,7 @@ class FaceTracker(
                     delegateName = "CPU"
                     usingGpu = false
                     activeCrop = null
+                    roiMotion.reset()
                     lastDetectMs = 0L
                     consecutiveMisses = 0
                 } catch (cpuError: Throwable) {
