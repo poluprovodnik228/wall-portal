@@ -667,6 +667,7 @@ fn motor_control_loop(
     let mut current_tilt: Option<f32> = None;
     let mut current_accel: Option<[f32; 3]> = None;
     let mut auto_target: Option<f32> = None;
+    let mut last_tilt_cmd: Option<Instant> = None;
     while open.load(Ordering::Relaxed) && !stop.load(Ordering::Relaxed) {
         let cfg = *config.lock().unwrap();
         if last_led != Some(cfg.led_mode) {
@@ -711,12 +712,17 @@ fn motor_control_loop(
             cfg.tilt_deg
         };
         if let Some(t) = tilt_command {
-            if last_tilt
+            let wanted = last_tilt
                 .map(|prev| (prev - t).abs() > 0.08)
-                .unwrap_or(true)
-            {
+                .unwrap_or(true);
+            let cooldown_ok = !cfg.auto_tilt
+                || last_tilt_cmd
+                    .map(|at| at.elapsed() >= Duration::from_millis(800))
+                    .unwrap_or(true);
+            if wanted && cooldown_ok {
                 let _ = unsafe { (api.set_tilt_degs)(dev, t as f64) };
                 last_tilt = Some(t);
+                last_tilt_cmd = Some(Instant::now());
             }
         }
         {
@@ -973,7 +979,7 @@ fn auto_tilt_delta(err: f32) -> f32 {
     if excess <= 0.0 {
         0.0
     } else {
-        (-err.signum() * excess * 3.5).clamp(-1.0, 1.0)
+        (-err.signum() * excess * 10.0).clamp(-6.0, 6.0)
     }
 }
 
@@ -1324,7 +1330,7 @@ mod tests {
         assert!(auto_tilt_delta(-0.5) > 0.0);
         assert!(auto_tilt_delta(0.5) < 0.0);
         assert_eq!(auto_tilt_delta(f32::NAN), 0.0);
-        assert!(auto_tilt_delta(5.0).abs() <= 1.0);
+        assert!(auto_tilt_delta(5.0).abs() <= 6.0);
         assert!(KinectConfig::default().auto_tilt);
     }
 
