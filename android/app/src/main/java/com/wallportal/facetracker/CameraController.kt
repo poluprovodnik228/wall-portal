@@ -70,6 +70,7 @@ class CameraController(
 
     @Volatile private var captureProfile = CaptureProfile.AUTO
     @Volatile private var stableFocus = false
+    @Volatile private var preferHighResolution = false
     private data class FaceMotion(val speedPxPerSec: Float, val sizePx: Float, val captureUs: Long)
     @Volatile private var faceMotion: FaceMotion? = null
     private var activeExposureTargetNs = 0L
@@ -158,6 +159,17 @@ class CameraController(
         handler.post {
             rebuildRepeatingRequest()
             reportStatus("Камера: фокус ${if (enabled) "стабильный" else "авто"}")
+        }
+    }
+
+    fun highResolutionEnabled(): Boolean = preferHighResolution
+
+    fun setHighResolution(enabled: Boolean) {
+        if (preferHighResolution == enabled) return
+        preferHighResolution = enabled
+        handler.post {
+            if (running.get()) openCamera(desiredLens)
+            reportStatus("Камера: режим ${profileStatusText()}")
         }
     }
 
@@ -508,11 +520,24 @@ class CameraController(
             emptyList()
         }
         if (sizes.isEmpty()) return null
-        val preferred = listOf(Size(1280, 720), Size(960, 540), Size(720, 480), Size(640, 480))
+        val preferred = if (preferHighResolution) {
+            listOf(
+                Size(1920, 1080),
+                Size(1440, 1080),
+                Size(1280, 960),
+                Size(1280, 720),
+                Size(960, 540),
+                Size(720, 480),
+                Size(640, 480),
+            )
+        } else {
+            listOf(Size(1280, 720), Size(960, 540), Size(720, 480), Size(640, 480))
+        }
         val chosen = preferred.firstOrNull { p -> sizes.any { it.width == p.width && it.height == p.height } }
         Log.i(
             TAG,
-            "normal GL sizes=${sizes.joinToString(",") { "${it.width}x${it.height}" }} chosen=${chosen?.let { "${it.width}x${it.height}" }}",
+            "normal GL sizes=${sizes.joinToString(",") { "${it.width}x${it.height}" }} " +
+                "highRes=$preferHighResolution chosen=${chosen?.let { "${it.width}x${it.height}" }}",
         )
         return chosen
     }

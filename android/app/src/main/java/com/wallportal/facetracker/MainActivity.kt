@@ -49,7 +49,9 @@ class MainActivity : Activity() {
     private lateinit var invertYBox: CheckBox
     private lateinit var invertZBox: CheckBox
     private lateinit var stableFocusBox: CheckBox
+    private lateinit var highResolutionBox: CheckBox
     @Volatile private var preferredStableFocus = false
+    @Volatile private var preferredHighResolution = false
 
     private val tcp = PoseTcpClient()
     private var camera: CameraController? = null
@@ -348,6 +350,7 @@ class MainActivity : Activity() {
         camera = CameraController(this, cameraListener)
         camera?.setProfile(preferredProfile)
         camera?.setStableFocus(preferredStableFocus)
+        camera?.setHighResolution(preferredHighResolution)
         startPreviewThread()
         uiHandler.post(uiTick)
     }
@@ -493,6 +496,17 @@ class MainActivity : Activity() {
         }
         root.addView(stableFocusBox)
 
+        highResolutionBox = CheckBox(this).apply {
+            text = "Высокое разрешение (1080p, ~2 м)"
+            setTextColor(Color.rgb(170, 180, 170))
+            setOnCheckedChangeListener { _, checked ->
+                preferredHighResolution = checked
+                prefs.edit().putBoolean("highResolution", checked).apply()
+                camera?.setHighResolution(checked)
+            }
+        }
+        root.addView(highResolutionBox)
+
         root.addView(Button(this).apply {
             text = "Сохранить калибровку"
             setOnClickListener { saveCalibrationFromFields() }
@@ -560,6 +574,7 @@ class MainActivity : Activity() {
         calibrated = prefs.getBoolean("calibrated", false)
         preferredProfile = CaptureProfile.fromName(prefs.getString("captureProfile", null))
         preferredStableFocus = prefs.getBoolean("stableFocus", false)
+        preferredHighResolution = prefs.getBoolean("highResolution", false)
     }
 
     private fun fillFields() {
@@ -575,6 +590,7 @@ class MainActivity : Activity() {
         invertYBox.isChecked = cfg.invertY
         invertZBox.isChecked = cfg.invertZ
         stableFocusBox.isChecked = preferredStableFocus
+        highResolutionBox.isChecked = preferredHighResolution
     }
 
     private fun formatNumber(v: Float): String = String.format(Locale.US, "%.4f", v).trimEnd('0').trimEnd('.')
@@ -645,6 +661,7 @@ class MainActivity : Activity() {
         tcp.start()
         camera?.setProfile(preferredProfile)
         camera?.setStableFocus(preferredStableFocus)
+        camera?.setHighResolution(preferredHighResolution)
         camera?.start(camera?.activeLens() ?: CameraController.Lens.MAIN)
         startButton.text = "Стоп"
         updateStatus()
