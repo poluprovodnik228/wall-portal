@@ -1067,6 +1067,7 @@ class FaceTracker(
             pts[i * 2] = (p.x().coerceIn(0f, 1f) * 255f).roundToInt().toByte()
             pts[i * 2 + 1] = (p.y().coerceIn(0f, 1f) * 255f).roundToInt().toByte()
         }
+        BodyPoseHead.sanitizePreviewHead(points, pts, fullW, fullH)
         return BodyPoseResult(points, pts, timestampUs)
     }
 

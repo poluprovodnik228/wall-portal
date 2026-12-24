@@ -67,6 +67,21 @@ class BodyPoseHeadTest {
     }
 
     @Test
+    fun lowConfidenceHeadPointDoesNotExpandPreviewSquare() {
+        val points = pose(leftEar = point(0f, 0.95f, 0.1f))
+        val encoded = ByteArray(points.size * 2)
+        for (i in points.indices) {
+            encoded[i * 2] = (points[i].x * 255f).toInt().toByte()
+            encoded[i * 2 + 1] = (points[i].y * 255f).toInt().toByte()
+        }
+        BodyPoseHead.sanitizePreviewHead(points, encoded, 100, 100)
+        // 7 = left ear (bad point), 0 = confident nose remains unchanged.
+        assertEquals(133.toByte(), encoded[7 * 2])
+        assertEquals(65.toByte(), encoded[7 * 2 + 1])
+        assertEquals((0.5f * 255f).toInt().toByte(), encoded[0])
+    }
+
+    @Test
     fun rejectsHeadFarToTheSideOfShoulders() {
         val far = pose(
             nose = point(0.05f, 0.25f),

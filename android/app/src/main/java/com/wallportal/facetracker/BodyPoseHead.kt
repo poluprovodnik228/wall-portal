@@ -2,6 +2,7 @@ package com.wallportal.facetracker
 
 import kotlin.math.abs
 import kotlin.math.hypot
+import kotlin.math.roundToInt
 
 data class BodyHead(
     val centerX: Float,
@@ -111,5 +112,19 @@ object BodyPoseHead {
             shoulderWidth = shoulderWidth,
             confidence = confidence,
         )
+    }
+
+    /** Keep low-confidence head points in the preview from expanding the head square. */
+    fun sanitizePreviewHead(points: List<BodyPoint>, encoded: ByteArray, fullW: Int, fullH: Int) {
+        if (encoded.size < points.size * 2) return
+        val head = validate(points, fullW, fullH) ?: return
+        val x = (head.centerX / fullW * 255f).roundToInt().coerceIn(0, 255).toByte()
+        val y = (head.centerY / fullH * 255f).roundToInt().coerceIn(0, 255).toByte()
+        for (index in HEAD_IDS) {
+            if (index < points.size && !points[index].confident) {
+                encoded[index * 2] = x
+                encoded[index * 2 + 1] = y
+            }
+        }
     }
 }
