@@ -14,6 +14,10 @@ data class FrameCaptureMetadata(
     val focusDiopters: Float = -1f,
     val afState: Int = -1,
     val aeMode: Int = -1,
+    val cropLeft: Int = -1,
+    val cropTop: Int = -1,
+    val cropRight: Int = -1,
+    val cropBottom: Int = -1,
 )
 
 /** One opt-in test capture; disk I/O and JPEG encoding stay off camera/inference threads. */
@@ -59,7 +63,8 @@ class TrackingRecording(
         val filename = "$timestampUs.jpg"
         val row = listOf(timestampUs, filename, bitmap.width, bitmap.height,
             metadata.exposureNs, metadata.iso, metadata.focusDiopters, metadata.afState,
-            metadata.aeMode, profile.name).joinToString("\t")
+            metadata.aeMode, profile.name, metadata.cropLeft, metadata.cropTop,
+            metadata.cropRight, metadata.cropBottom).joinToString("\t")
         val copy = try {
             bitmap.copy(Bitmap.Config.ARGB_8888, false)
         } catch (_: RuntimeException) {
@@ -138,6 +143,6 @@ class TrackingRecording(
 
     companion object {
         const val DURATION_MS = 25_000L
-        const val FRAME_HEADER = "capture_us\tfile\twidth\theight\texposure_ns\tiso\tfocus_diopters\taf_state\tae_mode\tprofile"
+        const val FRAME_HEADER = "capture_us\tfile\twidth\theight\texposure_ns\tiso\tfocus_diopters\taf_state\tae_mode\tprofile\tcrop_left\tcrop_top\tcrop_right\tcrop_bottom"
     }
 }

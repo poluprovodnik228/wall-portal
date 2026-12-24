@@ -9,7 +9,7 @@ import statistics
 from pathlib import Path
 
 TRACE_HEADER = "capture_us face_measurement_us body_measurement_us fresh_face held_face body body_measured head_valid candidate_xyz accepted_xyz jump_rejected calibrated inference_ms width height face_roi detector face_xy body_xy matrix".split()
-FRAME_HEADER = "capture_us file width height exposure_ns iso focus_diopters af_state ae_mode profile".split()
+FRAME_HEADER = "capture_us file width height exposure_ns iso focus_diopters af_state ae_mode profile crop_left crop_top crop_right crop_bottom".split()
 
 
 def rows(path, header):

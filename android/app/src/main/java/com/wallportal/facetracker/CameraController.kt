@@ -745,18 +745,24 @@ class CameraController(
             if (e != null) exposureNs = e
             val s = result.get(CaptureResult.SENSOR_SENSITIVITY)
             if (s != null) iso = s
-            result.get(CaptureResult.SCALER_CROP_REGION)?.let {
-                cropLeft = it.left
-                cropTop = it.top
-                cropRight = it.right
-                cropBottom = it.bottom
+            val crop = result.get(CaptureResult.SCALER_CROP_REGION)
+            if (crop != null) {
+                cropLeft = crop.left
+                cropTop = crop.top
+                cropRight = crop.right
+                cropBottom = crop.bottom
             }
             result.get(CaptureResult.SENSOR_TIMESTAMP)?.let { ts ->
                 val metadata = FrameCaptureMetadata(
-                    e ?: -1L, s ?: -1,
-                    result.get(CaptureResult.LENS_FOCUS_DISTANCE) ?: -1f,
-                    result.get(CaptureResult.CONTROL_AF_STATE) ?: -1,
-                    result.get(CaptureResult.CONTROL_AE_MODE) ?: -1,
+                    exposureNs = e ?: -1L,
+                    iso = s ?: -1,
+                    focusDiopters = result.get(CaptureResult.LENS_FOCUS_DISTANCE) ?: -1f,
+                    afState = result.get(CaptureResult.CONTROL_AF_STATE) ?: -1,
+                    aeMode = result.get(CaptureResult.CONTROL_AE_MODE) ?: -1,
+                    cropLeft = crop?.left ?: -1,
+                    cropTop = crop?.top ?: -1,
+                    cropRight = crop?.right ?: -1,
+                    cropBottom = crop?.bottom ?: -1,
                 )
                 // Camera2 can return the result before or after GL delivers its frame.
                 if (ts == pendingLumaTimestampNs) {

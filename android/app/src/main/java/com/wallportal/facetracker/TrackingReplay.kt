@@ -12,7 +12,7 @@ object TrackingReplay {
         var previousUs = 0L
         while (rows.hasNext()) {
             val row = rows.next().split('\t')
-            require(row.size == 10 && result.size < 1800) { "Invalid or oversized frame manifest" }
+            require(row.size == 14 && result.size < 1800) { "Invalid or oversized frame manifest" }
             val ts = row[0].toLong()
             val width = row[2].toInt()
             val height = row[3].toInt()

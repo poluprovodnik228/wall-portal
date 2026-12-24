@@ -11,8 +11,8 @@ class AnalyzeTrackingTest(unittest.TestCase):
             d = Path(temp)
             with (d / "frames.tsv").open("w") as f:
                 f.write("\t".join(FRAME_HEADER) + "\n")
-                f.write("100\ta.jpg\t1\t1\t0\t0\t0\t0\t0\tp\n")
-                f.write("200\tb.jpg\t1\t1\t0\t0\t0\t0\t0\tp\n")
+                f.write("100\ta.jpg\t1\t1\t0\t0\t0\t0\t0\tp\t0\t0\t1\t1\n")
+                f.write("200\tb.jpg\t1\t1\t0\t0\t0\t0\t0\tp\t0\t0\t1\t1\n")
             with (d / "observations.tsv").open("w") as f:
                 f.write("\t".join(TRACE_HEADER) + "\n")
                 for t, fresh, held in [(100, "false", "false"), (200, "true", "false"), (300, "false", "true"), (400, "true", "false"), (500, "false", "false")]:
