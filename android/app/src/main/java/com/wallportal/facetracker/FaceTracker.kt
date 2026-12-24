@@ -482,7 +482,14 @@ class FaceTracker(
         val y0 = (union.centerY() - side / 2f).roundToInt().coerceIn(0, fullFrameH - side)
         return DetectionOutcome(
             choice = DetectionChoice(
-                crop = CropSpec(x0, y0, side, union.centerX(), union.centerY(), score),
+                crop = CropSpec(
+                    x0,
+                    y0,
+                    side,
+                    x0 + side * 0.5f,
+                    y0 + side * 0.5f,
+                    score,
+                ),
                 candidateCount = boxes.size,
                 summary = summary,
             ),
@@ -644,11 +651,10 @@ class FaceTracker(
                             predictedRoi.x0,
                             predictedRoi.y0,
                             predictedRoi.side,
-                            predictedRoi.centerX,
-                            predictedRoi.centerY,
+                            predictedRoi.x0 + predictedRoi.side * 0.5f,
+                            predictedRoi.y0 + predictedRoi.side * 0.5f,
                             crop.score,
                         )
-                        activeCrop = crop
                     }
                 }
             }
@@ -722,7 +728,7 @@ class FaceTracker(
                 val source = if (bodyRoi != null) "body-" else ""
                 if (choice != null) {
                     crop = choice.crop
-                    activeCrop = crop
+                    if (activeCrop == null || consecutiveMisses > 0) activeCrop = crop
                     stageBox = "${source}roi=${roi.x},${roi.y},${roi.width} det=${detW}x$detH " +
                         "sel=${choice.crop.centerX.toInt()},${choice.crop.centerY.toInt()} " +
                         "s=${"%.2f".format(choice.crop.score)} side=${choice.crop.side} all=[${choice.summary}]"
@@ -838,6 +844,7 @@ class FaceTracker(
                         roiMotion.currentFaceSize(),
                         consecutiveMisses,
                     )
+                    val previousRoi = activeCrop
                     val nextCrop = bounds?.let {
                         RoiMath.roiFromBounds(
                             it,
@@ -845,19 +852,32 @@ class FaceTracker(
                             fullH,
                             roiMargin,
                             MIN_CROP_FRACTION,
-                            previousSide = crop?.side,
+                            previousSide = (previousRoi ?: crop)?.side,
                         )
                     }
-                    if (nextCrop != null) {
-                        activeCrop = CropSpec(
-                            nextCrop.x0,
-                            nextCrop.y0,
-                            nextCrop.side,
-                            nextCrop.centerX,
-                            nextCrop.centerY,
+                    val faceSize = bounds?.let { maxOf(it.width, it.height) } ?: 0f
+                    val desiredCrop = nextCrop?.let {
+                        CropSpec(
+                            it.x0,
+                            it.y0,
+                            it.side,
+                            it.x0 + it.side * 0.5f,
+                            it.y0 + it.side * 0.5f,
                             1f,
                         )
-                        stageLm += " roi=${nextCrop.side}@${nextCrop.x0},${nextCrop.y0}"
+                    }
+                    if (desiredCrop != null && bounds != null &&
+                        RoiMath.shouldUpdateRoi(
+                            bounds.centerX,
+                            bounds.centerY,
+                            faceSize,
+                            previousRoi?.let { FaceRoi(it.x0, it.y0, it.side, it.centerX, it.centerY) },
+                        )
+                    ) {
+                        activeCrop = desiredCrop
+                        stageLm += " roi=${desiredCrop.side}@${desiredCrop.x0},${desiredCrop.y0}"
+                    } else if (previousRoi != null) {
+                        stageLm += " keep=${previousRoi.side}@${previousRoi.x0},${previousRoi.y0}"
                     }
                 } else {
                     diagnostics.record(TrackingLossReason.LANDMARKER_EMPTY)

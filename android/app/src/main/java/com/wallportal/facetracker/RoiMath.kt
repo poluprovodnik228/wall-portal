@@ -135,6 +135,31 @@ object RoiMath {
     }
 
     /**
+     * Keep a far-face crop still until the face actually approaches an edge or
+     * changes size; moving the crop every frame resets temporal trackers.
+     */
+    fun shouldUpdateRoi(
+        faceCenterX: Float,
+        faceCenterY: Float,
+        faceSize: Float,
+        previous: FaceRoi?,
+        maxOffsetFraction: Float = 0.15f,
+        minFaceRatio: Float = 0.22f,
+        maxFaceRatio: Float = 0.62f,
+    ): Boolean {
+        if (previous == null) return true
+        if (!faceCenterX.isFinite() || !faceCenterY.isFinite() ||
+            !faceSize.isFinite() || faceSize <= 0f || previous.side <= 0
+        ) return false
+        val side = previous.side.toFloat()
+        val ratio = faceSize / side
+        val offsetX = kotlin.math.abs(faceCenterX - previous.centerX) / side
+        val offsetY = kotlin.math.abs(faceCenterY - previous.centerY) / side
+        return ratio < minFaceRatio || ratio > maxFaceRatio ||
+            offsetX > maxOffsetFraction || offsetY > maxOffsetFraction
+    }
+
+    /**
      * Square crop around a predicted/filtered center and face size. Used when
      * tracking a crop between fresh landmark measurements.
      */

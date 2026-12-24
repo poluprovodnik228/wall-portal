@@ -1,6 +1,7 @@
 package com.wallportal.facetracker
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -74,6 +75,16 @@ class RoiMathTest {
         assertTrue(medium < fast)
         assertTrue(fast <= 3.8f)
         assertTrue(RoiMath.adaptiveMargin(1200f, 100f, 3) >= fast)
+    }
+
+    @Test
+    fun roiStaysFixedForSmallMovesAndResizesOutsideDeadband() {
+        val roi = FaceRoi(x0 = 100, y0 = 200, side = 200, centerX = 200f, centerY = 300f)
+        assertFalse(RoiMath.shouldUpdateRoi(215f, 310f, 80f, roi))
+        assertTrue(RoiMath.shouldUpdateRoi(240f, 300f, 80f, roi))
+        assertTrue(RoiMath.shouldUpdateRoi(200f, 300f, 140f, roi))
+        assertTrue(RoiMath.shouldUpdateRoi(200f, 300f, 30f, roi))
+        assertTrue(RoiMath.shouldUpdateRoi(200f, 300f, 80f, null))
     }
 
     @Test
