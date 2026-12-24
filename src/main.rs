@@ -1322,14 +1322,9 @@ impl WallPortalApp {
         // (never below 0.8 in Auto), downgrades need sustained low fps, raising
         // needs a long stable period and is locked for the session if a raise
         // immediately drops fps again (that was the soap/sharp oscillation).
-        self.fps_frames += 1;
-        self.fps_accum += raw_dt.min(0.25);
-        if self.fps_accum >= 0.5 {
-            let cur_fps = self.fps_frames as f32 / self.fps_accum;
+        if let Some(cur_fps) = accumulate_fps_window(&mut self.fps_frames, &mut self.fps_accum, raw_dt) {
             self.fps_avg = self.fps_avg * 0.5 + cur_fps * 0.5;
             self.fps_display = cur_fps.round() as u32;
-            self.fps_frames = 0;
-            self.fps_accum = 0.0;
 
             const AUTO_WARMUP_SEC: f32 = 5.0;
             const DOWNGRADE_COOLDOWN_SEC: f32 = 6.0;
@@ -3447,6 +3442,24 @@ const FACE_CONNECTIONS: &[&[usize]] = &[
     &[61, 185, 40, 39, 37, 0, 267, 269, 270, 409, 291, 375, 321, 405, 314, 17, 84, 181, 91, 146, 61],
 ];
 
+fn accumulate_fps_window(frames: &mut u32, accum: &mut f32, raw_dt: f32) -> Option<f32> {
+    if !raw_dt.is_finite() || raw_dt <= 0.0 || raw_dt > 2.0 {
+        *frames = 0;
+        *accum = 0.0;
+        return None;
+    }
+    *frames += 1;
+    *accum += raw_dt;
+    if *accum >= 0.5 {
+        let fps = *frames as f32 / *accum;
+        *frames = 0;
+        *accum = 0.0;
+        Some(fps)
+    } else {
+        None
+    }
+}
+
 /// Short confidence-limited extrapolation only while no face or validated body
 /// head is available. After 150 ms the prediction is fully back to the last
 /// measured position, so noisy mesh velocity cannot create a visible drift.
@@ -4508,6 +4521,16 @@ fn main() {
 #[cfg(test)]
 mod layout_sanitize_tests {
     use super::*;
+
+    #[test]
+    fn fps_window_reports_real_slow_frames_without_a_four_fps_floor() {
+        let (mut frames, mut accum) = (0u32, 0.0f32);
+        assert_eq!(accumulate_fps_window(&mut frames, &mut accum, 0.3), None);
+        let fps = accumulate_fps_window(&mut frames, &mut accum, 0.3).unwrap();
+        assert!((fps - 2.0 / 0.6).abs() < 0.001, "unexpected fps {fps}");
+        assert_eq!(accumulate_fps_window(&mut frames, &mut accum, 5.0), None);
+        assert_eq!((frames, accum), (0, 0.0));
+    }
 
     #[test]
     fn decodes_preview_jpeg_off_render_thread() {
