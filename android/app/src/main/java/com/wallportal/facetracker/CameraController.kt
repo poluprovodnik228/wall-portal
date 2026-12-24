@@ -37,7 +37,7 @@ class CameraController(
 ) {
     interface Listener {
         /** Takes ownership of [bitmap]. */
-        fun onCameraFrame(bitmap: Bitmap, timestampUs: Long, cameraFps: Float, rotationDegrees: Int)
+        fun onCameraFrame(bitmap: Bitmap, timestampUs: Long, cameraFps: Float, rotationDegrees: Int, metadata: FrameCaptureMetadata)
         fun onCameraStatus(text: String)
     }
 
@@ -87,6 +87,8 @@ class CameraController(
     @Volatile private var frameIntervalMs = -1f
     private var diagFrames = 0
     private var diagWindowStartNs = 0L
+    // Both the capture callback and frame delivery run on the camera handler.
+    private val captureMetadata = LinkedHashMap<Long, FrameCaptureMetadata>()
 
     fun selectLens(lens: Lens) {
         desiredLens = lens
@@ -645,7 +647,8 @@ class CameraController(
             diagFrames = 0
             diagWindowStartNs = arrivalNs
         }
-        listener.onCameraFrame(upright, timestampNs / 1000L, fps, 0)
+        listener.onCameraFrame(upright, timestampNs / 1000L, fps, 0,
+            captureMetadata.remove(timestampNs) ?: FrameCaptureMetadata())
     }
 
     private val captureCallback = object : CameraCaptureSession.CaptureCallback() {
@@ -658,6 +661,15 @@ class CameraController(
             if (e != null) exposureNs = e
             val s = result.get(CaptureResult.SENSOR_SENSITIVITY)
             if (s != null) iso = s
+            result.get(CaptureResult.SENSOR_TIMESTAMP)?.let { ts ->
+                captureMetadata[ts] = FrameCaptureMetadata(
+                    e ?: -1L, s ?: -1,
+                    result.get(CaptureResult.LENS_FOCUS_DISTANCE) ?: -1f,
+                    result.get(CaptureResult.CONTROL_AF_STATE) ?: -1,
+                    result.get(CaptureResult.CONTROL_AE_MODE) ?: -1,
+                )
+                if (captureMetadata.size > 32) captureMetadata.remove(captureMetadata.keys.first())
+            }
             if (manualAeEnabled && captureProfile.usesManualControl) {
                 val nowNs = SystemClock.elapsedRealtimeNanos()
                 if (nowNs - lastManualAeNs >= 120_000_000L) {
@@ -801,6 +813,7 @@ class CameraController(
         manualAeEnabled = false
         lastManualAeNs = 0L
         frameIntervalMs = -1f
+        captureMetadata.clear()
         captureToArrivalMs = -1f
     }
 

@@ -4,6 +4,7 @@ import android.Manifest
 import android.app.Activity
 import android.content.Context
 import android.content.SharedPreferences
+import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Color
@@ -23,6 +24,7 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
@@ -65,6 +67,8 @@ class MainActivity : Activity() {
     private val previewLatest = LatestValue<PreviewFrame>()
     private val previewRunning = AtomicBoolean(false)
     private var previewThread: Thread? = null
+    @Volatile private var recording: TrackingRecording? = null
+    private var recordButton: Button? = null
 
     @Volatile private var calibration = CalibrationConfig()
     @Volatile private var calibrated = false
@@ -148,6 +152,7 @@ class MainActivity : Activity() {
             val validPose = gateDecision.accepted
             if (gateDecision.rejectedJump) poseRejectedJump += 1
             val geometryValid = validPose != null
+            recording?.observe(observation, pose, validPose, gateDecision.rejectedJump, isCalibrated)
             if (validPose != null) {
                 latestPose = validPose
                 lastAcceptedFacePose = validPose
@@ -282,7 +287,7 @@ class MainActivity : Activity() {
                         "body=$hasBody bodyMeasured=${observation.bodyMeasured} " +
                         "bodyHeadValid=${observation.bodyHeadValid} " +
                         "bodyPoints=${(observation.bodyLandmarks?.size ?: 0) / 2} " +
-                        "matrix=$hasMatrix poseValid=$geometryValid " +
+                        "matrix=$hasMatrix poseValid=$geometryValid calibrated=$isCalibrated " +
                         "poseConvert=${"%.2f".format(poseConvertMs)}ms " +
                         "poseReject=[jump=$poseRejectedJump range=$poseRejectedRange " +
                         "noMatrix=$poseMatrixMissing badMatrix=$poseMatrixInvalid] " +
@@ -309,7 +314,9 @@ class MainActivity : Activity() {
             timestampUs: Long,
             cameraFps: Float,
             rotationDegrees: Int,
+            metadata: FrameCaptureMetadata,
         ) {
+            recording?.offer(bitmap, timestampUs, metadata, preferredProfile)
             // Low-rate JPEG monitor for the laptop (10 FPS, 320 px max side).
             if (trackerRunning.get()) {
                 val nowNs = SystemClock.elapsedRealtimeNanos()
@@ -450,6 +457,13 @@ class MainActivity : Activity() {
         buttons.addView(cameraButton, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         buttons.addView(exposureButton, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
         root.addView(buttons)
+
+        if (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE != 0) {
+            recordButton = Button(this).apply {
+                text = "Запись теста (25 с)"
+                setOnClickListener { startRecording() }
+            }.also { root.addView(it) }
+        }
 
         root.addView(sectionLabel("Калибровка (метры, центр портала = 0,0,0; Z — к зрителю)"))
         camXField = numberField()
@@ -655,6 +669,7 @@ class MainActivity : Activity() {
     }
 
     private fun stopAll() {
+        recording?.stop()
         if (!trackerRunning.getAndSet(false)) return
         camera?.stop()
         faceTracker?.stop()
@@ -688,6 +703,27 @@ class MainActivity : Activity() {
         updateStatus()
     }
 
+    private fun startRecording() {
+        if (recording != null || !trackerRunning.get()) return
+        try {
+            recording = TrackingRecording(File(filesDir, "tracking-tests")) { _, status ->
+                recording = null
+                runOnUiThread {
+                    if (!isDestroyed) {
+                        recordButton?.text = "Запись теста (25 с)"
+                        recordButton?.isEnabled = trackerRunning.get()
+                        Toast.makeText(this, status, Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
+            recordButton?.text = "Запись…"
+            recordButton?.isEnabled = false
+        } catch (e: Exception) {
+            latestError = e.message
+            updateStatus()
+        }
+    }
+
     override fun onRequestPermissionsResult(
         requestCode: Int,
         permissions: Array<out String>,
@@ -712,6 +748,7 @@ class MainActivity : Activity() {
         if (::exposureButton.isInitialized && cam != null) {
             exposureButton.text = "Выд.: ${cam.captureProfile().label}"
         }
+        recordButton?.isEnabled = trackerRunning.get() && recording == null
         val text = buildString {
             append("Камера: ").append(if (trackerRunning.get()) "работает" else "остановлена")
             append(" · выд. режим ").append(cam?.captureProfile()?.label ?: preferredProfile.label)
@@ -776,6 +813,7 @@ class MainActivity : Activity() {
         uiHandler.removeCallbacks(uiTick)
         resumeTrackingOnStart = false
         trackerRunning.set(false)
+        recording?.stop()
         stopPreviewThread()
         previewLatest.take(0)?.let { if (!it.bitmap.isRecycled) it.bitmap.recycle() }
         camera?.release()

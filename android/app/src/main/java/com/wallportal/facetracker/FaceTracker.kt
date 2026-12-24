@@ -53,6 +53,12 @@ data class FaceObservation(
     val bodyHeadNormX: Float = 0f,
     val bodyHeadNormY: Float = 0f,
     val bodyHeadConfidence: Float = 0f,
+    val frameWidth: Int = 0,
+    val frameHeight: Int = 0,
+    val faceRoi: FaceRoi? = null,
+    /** Unclipped full-frame normalized coordinates, before preview quantization. */
+    val faceLandmarksFull: FloatArray? = null,
+    val detectorSummary: String = "",
 )
 
 /**
@@ -523,6 +529,8 @@ class FaceTracker(
         var held = false
         var matrix: FloatArray? = null
         var landmarks: ByteArray? = null
+        var faceLandmarksFull: FloatArray? = null
+        var usedRoi: FaceRoi? = null
         var measurementTimestampUs = frame.timestampUs
         var poseScale = 1f
         var errorMsg: String? = null
@@ -643,6 +651,7 @@ class FaceTracker(
                 val side = crop.side
                 val x0 = crop.x0
                 val y0 = crop.y0
+                usedRoi = FaceRoi(x0, y0, side, crop.centerX, crop.centerY)
                 val prepStart = SystemClock.elapsedRealtimeNanos()
                 val faceImage = Bitmap.createBitmap(bitmap, x0, y0, side, side)
                 val scaled = try {
@@ -677,13 +686,16 @@ class FaceTracker(
                     }
                     val n = minOf(face.size, MAX_LANDMARKS)
                     val pts = ByteArray(n * 2)
+                    val fullPoints = FloatArray(n * 2)
                     val contour = ArrayList<NormalizedPoint>(RoiMath.FACE_CONTOUR_INDICES.size)
                     for (i in 0 until n) {
                         val p = face[i]
-                        val fx = ((x0 + p.x() * side) / fullW).coerceIn(0f, 1f)
-                        val fy = ((y0 + p.y() * side) / fullH).coerceIn(0f, 1f)
-                        pts[i * 2] = (fx * 255f).roundToInt().toByte()
-                        pts[i * 2 + 1] = (fy * 255f).roundToInt().toByte()
+                        val fx = (x0 + p.x() * side) / fullW
+                        val fy = (y0 + p.y() * side) / fullH
+                        fullPoints[i * 2] = fx
+                        fullPoints[i * 2 + 1] = fy
+                        pts[i * 2] = (fx.coerceIn(0f, 1f) * 255f).roundToInt().toByte()
+                        pts[i * 2 + 1] = (fy.coerceIn(0f, 1f) * 255f).roundToInt().toByte()
                     }
                     // Keep only the outer contour points for a compact bounds
                     // calculation instead of copying all 478 points.
@@ -701,6 +713,7 @@ class FaceTracker(
                         facePxH = bounds.height
                     }
                     landmarks = pts
+                    faceLandmarksFull = fullPoints
                     // The crop was enlarged to fill the landmark input.
                     poseScale = ((fullW.toFloat() / side) + (fullH.toFloat() / side)) * 0.5f
                     lastGood = HeldFace(
@@ -932,6 +945,11 @@ class FaceTracker(
                     bodyHeadNormX = bodyHeadNormX,
                     bodyHeadNormY = bodyHeadNormY,
                     bodyHeadConfidence = bodyHeadConfidence,
+                    frameWidth = fullFrameW,
+                    frameHeight = fullFrameH,
+                    faceRoi = usedRoi,
+                    faceLandmarksFull = faceLandmarksFull,
+                    detectorSummary = stageBox,
                 ),
             )
         }
