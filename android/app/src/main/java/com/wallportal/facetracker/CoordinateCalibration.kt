@@ -84,6 +84,17 @@ object CoordinateCalibration {
         )
     }
 
+    fun measureFace(observation: FaceObservation, config: CalibrationConfig): Vec3? {
+        if (!observation.faceFound || observation.landmarks == null || observation.landmarks.isEmpty()) return null
+        val matrix = observation.matrix ?: return null
+        val zoom = observation.poseScale.takeIf { it.isFinite() && it > 0f } ?: 1f
+        return toWall(matrix, config.copy(scale = config.scale * zoom))
+    }
+
+    fun inWallBounds(pose: Vec3): Boolean =
+        pose.x.isFinite() && pose.y.isFinite() && pose.z.isFinite() &&
+            pose.x in -5f..5f && pose.y in -5f..5f && pose.z in 0.35f..10f
+
     fun isFinite(config: CalibrationConfig): Boolean =
         listOf(
             config.cameraX, config.cameraY, config.cameraZ,

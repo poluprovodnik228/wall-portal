@@ -2,6 +2,7 @@ package com.wallportal.facetracker
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.RectF
 import android.os.Handler
 import android.os.HandlerThread
@@ -15,6 +16,7 @@ import com.google.mediapipe.tasks.vision.core.RunningMode
 import com.google.mediapipe.tasks.vision.facedetector.FaceDetector
 import com.google.mediapipe.tasks.vision.facelandmarker.FaceLandmarker
 import com.google.mediapipe.tasks.vision.poselandmarker.PoseLandmarker
+import java.io.File
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
@@ -71,9 +73,12 @@ data class FaceObservation(
  * A found face is reported from landmarks alone; the transformation matrix is
  * optional and is only needed for the 3D wall pose.
  */
+enum class FaceInputMode { VIDEO, IMAGE, FULL_VIDEO }
+
 class FaceTracker(
     private val context: Context,
     private val callback: Callback,
+    private val inputMode: FaceInputMode = FaceInputMode.VIDEO,
 ) {
     interface Callback {
         fun onObservation(observation: FaceObservation)
@@ -174,6 +179,42 @@ class FaceTracker(
         }
     }
 
+    /** Process every saved frame on the model's own thread, without camera or transport. */
+    fun replay(directory: File, onFinished: (Throwable?) -> Unit) {
+        check(running.compareAndSet(false, true)) { "Tracker already running" }
+        handler.post {
+            var failure: Throwable? = null
+            try {
+                initOnTrackerThread()
+                check(running.get() && landmarker != null) { "Replay model initialization failed" }
+                var previousUs = 0L
+                for (entry in TrackingReplay.readFrames(directory)) {
+                    check(running.get()) { "Replay stopped" }
+                    val bitmap = BitmapFactory.decodeFile(entry.file.path)
+                        ?: error("Cannot decode ${entry.file.name}")
+                    if (bitmap.width != entry.width || bitmap.height != entry.height) {
+                        bitmap.recycle()
+                        error("Frame dimensions do not match manifest: ${entry.file.name}")
+                    }
+                    val fps = if (previousUs > 0) 1_000_000f / (entry.timestampUs - previousUs) else 0f
+                    previousUs = entry.timestampUs
+                    try {
+                        processFrame(TrackedFrame(bitmap, entry.timestampUs, fps, SystemClock.elapsedRealtimeNanos()))
+                    } finally {
+                        if (!bitmap.isRecycled) bitmap.recycle()
+                    }
+                }
+                check(running.get()) { "Replay stopped" }
+            } catch (e: Throwable) {
+                failure = e
+            } finally {
+                running.set(false)
+                closeModels()
+                onFinished(failure)
+            }
+        }
+    }
+
     /**
      * Takes ownership of [bitmap]. Returns false only when the tracker is not
      * running; the caller must recycle the bitmap in that case.
@@ -235,8 +276,16 @@ class FaceTracker(
         activeCrop = null
         roiMotion.reset()
         lastGood = null
+        lastGoodMs = 0L
         consecutiveMisses = 0
         lastDetectMs = 0L
+        acquisitionAttempts = 0
+        lastProcessedCaptureUs = 0L
+        lastFrameIntervalMs = 0f
+        fpsWindowStartMs = 0L
+        fpsCount = 0
+        lastInferenceFps = 0f
+        diagnostics.reset()
         try {
             createModels(Delegate.GPU)
             delegateName = "GPU"
@@ -284,7 +333,7 @@ class FaceTracker(
             context,
             FaceLandmarker.FaceLandmarkerOptions.builder()
                 .setBaseOptions(lmBase)
-                .setRunningMode(RunningMode.VIDEO)
+                .setRunningMode(if (inputMode == FaceInputMode.IMAGE) RunningMode.IMAGE else RunningMode.VIDEO)
                 .setNumFaces(1)
                 .setMinFaceDetectionConfidence(0.2f)
                 .setMinFacePresenceConfidence(0.2f)
@@ -330,6 +379,7 @@ class FaceTracker(
         detHeight: Int,
         roi: DetRoi,
         margin: Float,
+        nowMs: Long,
     ): DetectionOutcome {
         val scaleX = roi.width.toFloat() / detWidth.coerceAtLeast(1)
         val scaleY = roi.height.toFloat() / detHeight.coerceAtLeast(1)
@@ -359,7 +409,7 @@ class FaceTracker(
         }
 
         val ref = if (!ReacquisitionPolicy.isGlobalSearch(consecutiveMisses)) {
-            lastGood?.takeIf { SystemClock.elapsedRealtime() - lastGoodMs <= FACE_REFERENCE_MS }
+            lastGood?.takeIf { nowMs - lastGoodMs <= FACE_REFERENCE_MS }
                 ?: activeCrop?.let { c -> HeldFace(ByteArray(0), null, 1f, c.centerX, c.centerY) }
         } else {
             null
@@ -509,9 +559,14 @@ class FaceTracker(
     private fun processNext() {
         scheduled.set(false)
         if (!running.get()) return
+        val frame = pending.getAndSet(null) ?: return
+        processFrame(frame)
+        schedule()
+    }
+
+    private fun processFrame(frame: TrackedFrame) {
         val lm = landmarker
         val det = detector
-        val frame = pending.getAndSet(null) ?: return
         val bitmap = frame.bitmap
         if (lm == null || det == null || bitmap.isRecycled) {
             if (!bitmap.isRecycled) bitmap.recycle()
@@ -520,7 +575,7 @@ class FaceTracker(
         fullFrameW = bitmap.width
         fullFrameH = bitmap.height
         val startNs = SystemClock.elapsedRealtimeNanos()
-        val startMs = SystemClock.elapsedRealtime()
+        val captureMs = frame.timestampUs / 1000L
         if (lastProcessedCaptureUs > 0L && frame.timestampUs > lastProcessedCaptureUs) {
             lastFrameIntervalMs = (frame.timestampUs - lastProcessedCaptureUs) / 1000f
         }
@@ -587,9 +642,9 @@ class FaceTracker(
                     }
                 }
             }
-            val nowMs = SystemClock.elapsedRealtime()
-            val needDetection = crop == null ||
-                nowMs - lastDetectMs >= ReacquisitionPolicy.detectorIntervalMs(consecutiveMisses)
+            val nowMs = captureMs
+            val needDetection = inputMode != FaceInputMode.FULL_VIDEO && (crop == null ||
+                lastDetectMs == 0L || nowMs - lastDetectMs >= ReacquisitionPolicy.detectorIntervalMs(consecutiveMisses))
             if (needDetection) {
                 val detStart = SystemClock.elapsedRealtimeNanos()
                 val roi = chooseDetectorRoi(fullW, fullH, crop, nowMs)
@@ -622,8 +677,8 @@ class FaceTracker(
                     if (detBitmap !== bitmap && !detBitmap.isRecycled) detBitmap.recycle()
                 }
                 detMs = (SystemClock.elapsedRealtimeNanos() - detStart) / 1_000_000f
-                lastDetectMs = SystemClock.elapsedRealtime()
-                val outcome = chooseDetection(detections, detW, detH, roi, roiMargin)
+                lastDetectMs = nowMs
+                val outcome = chooseDetection(detections, detW, detH, roi, roiMargin, nowMs)
                 val choice = outcome.choice
                 if (outcome.rejectedByDistance) {
                     diagnostics.record(TrackingLossReason.DETECTION_REJECTED_BY_DISTANCE)
@@ -647,17 +702,23 @@ class FaceTracker(
                 stageBox = "cached=${crop?.centerX?.toInt()},${crop?.centerY?.toInt()}"
             }
 
-            if (crop != null) {
-                val side = crop.side
-                val x0 = crop.x0
-                val y0 = crop.y0
-                usedRoi = FaceRoi(x0, y0, side, crop.centerX, crop.centerY)
+            val fullVideo = inputMode == FaceInputMode.FULL_VIDEO
+            if (crop != null || fullVideo) {
+                val side = if (fullVideo) fullW else checkNotNull(crop).side
+                val inputH = if (fullVideo) fullH else side
+                val x0 = if (fullVideo) 0 else checkNotNull(crop).x0
+                val y0 = if (fullVideo) 0 else checkNotNull(crop).y0
+                usedRoi = if (fullVideo) null else crop?.let { FaceRoi(x0, y0, side, it.centerX, it.centerY) }
                 val prepStart = SystemClock.elapsedRealtimeNanos()
-                val faceImage = Bitmap.createBitmap(bitmap, x0, y0, side, side)
-                val scaled = try {
-                    Bitmap.createScaledBitmap(faceImage, LANDMARK_INPUT_SIZE, LANDMARK_INPUT_SIZE, true)
-                } finally {
-                    faceImage.recycle()
+                val scaled = if (fullVideo) bitmap.copy(Bitmap.Config.ARGB_8888, false) else {
+                    val faceImage = Bitmap.createBitmap(bitmap, x0, y0, side, side)
+                    var resized: Bitmap? = null
+                    try {
+                        resized = Bitmap.createScaledBitmap(faceImage, LANDMARK_INPUT_SIZE, LANDMARK_INPUT_SIZE, true)
+                        if (resized === bitmap) bitmap.copy(Bitmap.Config.ARGB_8888, false) else resized
+                    } finally {
+                        if (faceImage !== bitmap && faceImage !== resized) faceImage.recycle()
+                    }
                 }
                 prepMs = (SystemClock.elapsedRealtimeNanos() - prepStart) / 1_000_000f
                 val frameTsMs = maxOf(frame.timestampUs / 1000L, lastVideoTimestampMs + 1L)
@@ -665,7 +726,7 @@ class FaceTracker(
                 val mp: MPImage = BitmapImageBuilder(scaled).build()
                 val lmStart = SystemClock.elapsedRealtimeNanos()
                 val result = try {
-                    lm.detectForVideo(mp, frameTsMs)
+                    if (inputMode == FaceInputMode.IMAGE) lm.detect(mp) else lm.detectForVideo(mp, frameTsMs)
                 } finally {
                     // mp.close() recycles `scaled`.
                     mp.close()
@@ -691,7 +752,7 @@ class FaceTracker(
                     for (i in 0 until n) {
                         val p = face[i]
                         val fx = (x0 + p.x() * side) / fullW
-                        val fy = (y0 + p.y() * side) / fullH
+                        val fy = (y0 + p.y() * inputH) / fullH
                         fullPoints[i * 2] = fx
                         fullPoints[i * 2 + 1] = fy
                         pts[i * 2] = (fx.coerceIn(0f, 1f) * 255f).roundToInt().toByte()
@@ -702,12 +763,12 @@ class FaceTracker(
                     for (index in RoiMath.FACE_CONTOUR_INDICES) {
                         if (index < n) {
                             val p = face[index]
-                            contour.add(NormalizedPoint(p.x(), p.y()))
+                            contour.add(NormalizedPoint(p.x(), p.y() * inputH / side))
                         }
                     }
                     val bounds = RoiMath.faceBoundsFromContour(contour, x0, y0, side)
                     val centerX = bounds?.centerX ?: ((x0 + (face[0].x()) * side).coerceIn(0f, fullW.toFloat()))
-                    val centerY = bounds?.centerY ?: ((y0 + (face[0].y()) * side).coerceIn(0f, fullH.toFloat()))
+                    val centerY = bounds?.centerY ?: ((y0 + (face[0].y()) * inputH).coerceIn(0f, fullH.toFloat()))
                     if (bounds != null) {
                         facePxW = bounds.width
                         facePxH = bounds.height
@@ -715,7 +776,7 @@ class FaceTracker(
                     landmarks = pts
                     faceLandmarksFull = fullPoints
                     // The crop was enlarged to fill the landmark input.
-                    poseScale = ((fullW.toFloat() / side) + (fullH.toFloat() / side)) * 0.5f
+                    poseScale = if (fullVideo) 1f else ((fullW.toFloat() / side) + (fullH.toFloat() / side)) * 0.5f
                     lastGood = HeldFace(
                         landmarks = pts,
                         matrix = matrix,
@@ -724,7 +785,7 @@ class FaceTracker(
                         centerY = centerY,
                         measurementTimestampUs = frame.timestampUs,
                     )
-                    lastGoodMs = SystemClock.elapsedRealtime()
+                    lastGoodMs = captureMs
                     if (bounds != null) {
                         roiMotion.update(
                             bounds.centerX,
@@ -764,7 +825,7 @@ class FaceTracker(
                 } else {
                     diagnostics.record(TrackingLossReason.LANDMARKER_EMPTY)
                     consecutiveMisses += 1
-                    val now = SystemClock.elapsedRealtime()
+                    val now = captureMs
                     val last = lastGood
                     val ageMs = now - lastGoodMs
                     if (last != null && ageMs <= SKELETON_HOLD_MS) {
@@ -790,7 +851,7 @@ class FaceTracker(
                 // face was found very recently.
                 diagnostics.record(TrackingLossReason.FACE_OUTSIDE_ROI)
                 val last = lastGood
-                val holdNow = SystemClock.elapsedRealtime()
+                val holdNow = captureMs
                 val ageMs = holdNow - lastGoodMs
                 if (last != null && ageMs <= SKELETON_HOLD_MS) {
                     held = true
@@ -806,17 +867,17 @@ class FaceTracker(
                 }
             }
             if (!found) {
-                val poseNow = SystemClock.elapsedRealtime()
+                val poseNow = captureMs
                 val pose = poseLandmarker
                 var bodyMeasuredThisFrame = false
-                if (pose != null && poseNow - lastPoseRunMs >= POSE_INTERVAL_MS) {
+                if (pose != null && (lastPoseRunMs == 0L || poseNow - lastPoseRunMs >= POSE_INTERVAL_MS)) {
                     lastPoseRunMs = poseNow
                     val bodyStart = SystemClock.elapsedRealtimeNanos()
                     val detected = detectBodyPose(pose, bitmap, frame.timestampUs, fullW, fullH)
                     bodyMs = (SystemClock.elapsedRealtimeNanos() - bodyStart) / 1_000_000f
                     if (detected != null) {
                         lastBodyPose = detected
-                        lastBodyAtMs = SystemClock.elapsedRealtime()
+                        lastBodyAtMs = captureMs
                         bodyMeasuredThisFrame = true
                     }
                 }
@@ -953,7 +1014,6 @@ class FaceTracker(
                 ),
             )
         }
-        schedule()
     }
 
     private fun detectBodyPose(
@@ -968,7 +1028,8 @@ class FaceTracker(
         val h = (fullH * scale).roundToInt().coerceAtLeast(1)
         // Always use a separate bitmap: MPImage.close() recycles the wrapped
         // bitmap, and the original frame is still owned by processNext().
-        val poseBitmap = Bitmap.createScaledBitmap(bitmap, w, h, true)
+        val resized = Bitmap.createScaledBitmap(bitmap, w, h, true)
+        val poseBitmap = if (resized === bitmap) bitmap.copy(Bitmap.Config.ARGB_8888, false) else resized
         val ts = maxOf(timestampUs / 1000L, lastPoseTimestampMs + 1L)
         lastPoseTimestampMs = ts
         val mp = BitmapImageBuilder(poseBitmap).build()

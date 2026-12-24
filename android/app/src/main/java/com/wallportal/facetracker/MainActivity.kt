@@ -120,15 +120,7 @@ class MainActivity : Activity() {
             val pose = if (hasLandmarks && hasMatrix) {
                 convertStartNs = SystemClock.elapsedRealtimeNanos()
                 try {
-                    val zoom = if (observation.poseScale.isFinite() && observation.poseScale > 0f) {
-                        observation.poseScale
-                    } else {
-                        1f
-                    }
-                    CoordinateCalibration.toWall(
-                        observation.matrix!!,
-                        cfg.copy(scale = cfg.scale * zoom),
-                    )
+                    CoordinateCalibration.measureFace(observation, cfg)
                 } catch (_: Throwable) {
                     poseMatrixInvalid += 1
                     null
@@ -142,12 +134,9 @@ class MainActivity : Activity() {
             } else {
                 0f
             }
-            val candidatePose = pose?.takeIf {
-                it.x.isFinite() && it.y.isFinite() && it.z.isFinite() &&
-                    it.x in -5f..5f && it.y in -5f..5f && it.z in 0.35f..10f
-            }
+            val candidatePose = pose?.takeIf(CoordinateCalibration::inWallBounds)
             if (pose != null && candidatePose == null) poseRejectedRange += 1
-            val poseNowMs = SystemClock.elapsedRealtime()
+            val poseNowMs = observation.timestampMs
             val gateDecision = poseGate.evaluate(candidatePose, poseNowMs)
             val validPose = gateDecision.accepted
             if (gateDecision.rejectedJump) poseRejectedJump += 1
@@ -563,18 +552,7 @@ class MainActivity : Activity() {
     }
 
     private fun loadCalibration() {
-        calibration = CalibrationConfig(
-            cameraX = prefs.getFloat("cameraX", 0f),
-            cameraY = prefs.getFloat("cameraY", 0f),
-            cameraZ = prefs.getFloat("cameraZ", 2f),
-            offsetX = prefs.getFloat("offsetX", 0f),
-            offsetY = prefs.getFloat("offsetY", 0f),
-            offsetZ = prefs.getFloat("offsetZ", 0f),
-            scale = prefs.getFloat("scale", 0.01f),
-            invertX = prefs.getBoolean("invertX", false),
-            invertY = prefs.getBoolean("invertY", false),
-            invertZ = prefs.getBoolean("invertZ", false),
-        )
+        calibration = readCalibration(prefs)
         calibrated = prefs.getBoolean("calibrated", false)
         preferredProfile = CaptureProfile.fromName(prefs.getString("captureProfile", null))
         preferredStableFocus = prefs.getBoolean("stableFocus", false)
@@ -824,5 +802,18 @@ class MainActivity : Activity() {
 
     companion object {
         private const val REQUEST_CAMERA = 1001
+
+        internal fun readCalibration(prefs: SharedPreferences) = CalibrationConfig(
+            cameraX = prefs.getFloat("cameraX", 0f),
+            cameraY = prefs.getFloat("cameraY", 0f),
+            cameraZ = prefs.getFloat("cameraZ", 2f),
+            offsetX = prefs.getFloat("offsetX", 0f),
+            offsetY = prefs.getFloat("offsetY", 0f),
+            offsetZ = prefs.getFloat("offsetZ", 0f),
+            scale = prefs.getFloat("scale", 0.01f),
+            invertX = prefs.getBoolean("invertX", false),
+            invertY = prefs.getBoolean("invertY", false),
+            invertZ = prefs.getBoolean("invertZ", false),
+        )
     }
 }
