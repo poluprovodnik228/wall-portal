@@ -256,9 +256,9 @@ class TrackingEngine(
                 // of noisy/dim frames than VIDEO tracking across crop updates.
                 .setRunningMode(RunningMode.IMAGE)
                 .setNumFaces(1)
-                .setMinFaceDetectionConfidence(0.05f)
-                .setMinFacePresenceConfidence(0.05f)
-                .setMinTrackingConfidence(0.05f)
+                .setMinFaceDetectionConfidence(0.01f)
+                .setMinFacePresenceConfidence(0.01f)
+                .setMinTrackingConfidence(0.01f)
                 .setOutputFaceBlendshapes(false)
                 .setOutputFacialTransformationMatrixes(true)
                 .build(),
