@@ -57,10 +57,6 @@ pub struct MapperUniforms {
     pub params: [f32; 4],
     pub flags: [f32; 4],
     pub extra: [f32; 4],
-    /// x = show, y = half width (uv), z = half height (uv), w = centre offset x.
-    pub markers: [f32; 4],
-    /// x = centre offset y, yzw reserved.
-    pub markers2: [f32; 4],
 }
 
 fn mat3_to_wgsl(m: Mat3) -> [[f32; 4]; 3] {
@@ -169,7 +165,6 @@ pub struct RenderState {
     pub edit_mode: bool,
     pub show_grid: bool,
     pub align_mask: bool,
-    pub show_markers: bool,
     pub selected_idx: usize,
     pub time_sec: f32,
     pub sun_strength: f32,
@@ -1579,14 +1574,6 @@ impl PortalRenderer {
             let h = try_compute_homography_to_unit_square(dst);
             gs.valid = h.is_some();
             let h = h.unwrap_or(Mat3::IDENTITY);
-            // Fiducial layout shared with shaders.wgsl (fs_mapper), tracker.html
-            // (getMarkerWallCorners) and the /markers print page: four ~21 cm
-            // markers centred at (+-67, +-32) cm from the portal centre
-            // (MARKER_SIZE_M / MARKER_CX_M / MARKER_CY_M below).
-            let (half_u, half_v, cx_u, cy_v) = marker_layout_uv(state.portal_w, state.portal_h);
-            let show_m = state.show_markers
-                && i == state.selected_idx
-                && s.surface_type != SurfaceType::Mask;
             let mu = MapperUniforms {
                 homography: mat3_to_wgsl(h),
                 input_rect: [s.input_rect.x, s.input_rect.y, s.input_rect.w, s.input_rect.h],
@@ -1603,13 +1590,6 @@ impl PortalRenderer {
                     ((s.flip_x as u8) | ((s.flip_y as u8) << 1)) as f32,
                     (s.uv_rot & 3) as f32,
                 ],
-                markers: [
-                    if show_m { 1.0 } else { 0.0 },
-                    half_u,
-                    half_v,
-                    cx_u,
-                ],
-                markers2: [cy_v, 0.0, 0.0, 0.0],
             };
             self.queue.write_buffer(&gs.uniform_buf, 0, bytemuck::bytes_of(&mu));
         }
@@ -2181,8 +2161,6 @@ impl PortalRenderer {
                 params: [0.0, 1.0, 0.0, 0.0],
                 flags: [0.0, 0.0, 0.0, if win_surf.is_srgb { 1.0 } else { 0.0 }],
                 extra: [0.0, 1.0, 0.0, 0.0],
-                markers: [0.0; 4],
-                markers2: [0.0; 4],
             };
             self.queue.write_buffer(&self.input_ub, 0, bytemuck::bytes_of(&input_mu));
         }
@@ -2425,33 +2403,12 @@ pub fn village_model_matrix(state: &RenderState) -> Mat4 {
     scale_pos * r_pitch * r_yaw * t_origin
 }
 
-/// Marker layout in normalized portal UV: (half_u, half_v, centre_x, centre_y)
-/// for four square fiducials of `MARKER_SIZE_M` centred at (+-cx, +-cy) metres.
-/// Must match `getMarkerWallCorners` in assets/web/tracker.html and the
-/// `mp.markers`/`mp.markers2` checks in shaders.wgsl.
-pub const MARKER_SIZE_M: f32 = 0.208;
-pub const MARKER_CX_M: f32 = 0.672;
-pub const MARKER_CY_M: f32 = 0.322;
-
-pub fn marker_layout_uv(portal_w: f32, portal_h: f32) -> (f32, f32, f32, f32) {
-    let pw = portal_w.max(0.2);
-    let ph = portal_h.max(0.2);
-    // One common half-size in metres keeps markers square on any aspect while
-    // still leaving room for two of them side by side (<= 22% of each axis).
-    let half_m = (MARKER_SIZE_M * 0.5).min(pw * 0.22).min(ph * 0.22);
-    let half_u = half_m / pw;
-    let half_v = half_m / ph;
-    let cx_u = (MARKER_CX_M / pw).clamp(half_u + 0.01, (0.5 - half_u - 0.01).max(half_u + 0.01));
-    let cy_v = (MARKER_CY_M / ph).clamp(half_v + 0.01, (0.5 - half_v - 0.01).max(half_v + 0.01));
-    (half_u, half_v, cx_u, cy_v)
-}
-
 /// Computes the camera position (`village_pos`) that places `hit` exactly in
 /// the middle of the window for the current off-axis eye and yaw/pitch, at
 /// roughly `focus` model units of scaled viewing distance.
 ///
 /// The window's center ray in world space is the line through the portal
-/// center and the eye (`w = mu * eye`), so with an eye offset from mouse/phone
+/// center and the eye (`w = mu * eye`), so with an eye offset from mouse/Kinect
 /// tracking the picked point stays centered instead of drifting sideways.
 pub fn village_focus_pos(
     hit: Vec3,
@@ -2576,27 +2533,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn marker_layout_stays_inside_portal() {
-        for &(w, h) in &[(1.6_f32, 0.9_f32), (1.0, 1.0), (4.0, 0.6), (0.4, 1.2)] {
-            let (hu, hv, cu, cv) = marker_layout_uv(w, h);
-            assert!(hu > 0.0 && hv > 0.0);
-            assert!(cu - hu >= 0.0 && cu + hu <= 0.5, "u out for {w}x{h}");
-            assert!(cv - hv >= 0.0 && cv + hv <= 0.5, "v out for {w}x{h}");
-            // Marker is physically square in metres.
-            let sm = 2.0 * hu * w;
-            let sh = 2.0 * hv * h;
-            assert!((sm - sh).abs() < 1e-3, "not square {sm} vs {sh} for {w}x{h}");
-        }
-        // Default 1.6x0.9 window: frame-corner markers (as before the inset
-        // experiment) so they stay outside the visible picture.
-        let (hu, hv, cu, cv) = marker_layout_uv(1.6, 0.9);
-        assert!((hu - 0.065).abs() < 1e-5);
-        assert!((hv - 0.11555556).abs() < 1e-5);
-        assert!((cu - 0.42).abs() < 1e-5);
-        assert!((cv - 0.35777777).abs() < 1e-5);
     }
 
     #[test]

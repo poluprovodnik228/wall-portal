@@ -3,14 +3,3 @@
 crash.log
 runtime.log
 .DS_Store
-
-# Native Android face tracker build artifacts and downloaded model
-/android/.gradle/
-/android/.idea/
-/android/build/
-/android/app/build/
-/android/local.properties
-/android/app/src/main/assets/face_landmarker.task
-/android/app/src/main/assets/blaze_face_full_range.tflite
-/android/app/src/main/assets/pose_landmarker_lite.task
-*.apk

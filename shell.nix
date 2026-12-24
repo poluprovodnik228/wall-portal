@@ -13,6 +13,7 @@ let
     fontconfig
     freetype
     libGL
+    freenect
   ];
 in
 pkgs.mkShell {
@@ -22,7 +23,6 @@ pkgs.mkShell {
     gcc
     pkg-config
     cmake
-    nodejs
     python3
     xkeyboard-config
   ] ++ runtimeLibs;

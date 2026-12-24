@@ -21,14 +21,6 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg"]
 base64 = "0.22"
 earcutr = "0.4"
 pollster = "0.4"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "net", "io-util", "time"] }
-axum = { version = "0.7", features = ["ws"] }
-axum-server = { version = "0.7", features = ["tls-rustls"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-rcgen = "0.13"
-qrcode = { version = "0.14", default-features = false }
-local-ip-address = "0.6"
-futures-util = "0.3"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.5"

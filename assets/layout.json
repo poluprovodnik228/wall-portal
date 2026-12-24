@@ -60,7 +60,6 @@
   "portal_w": 1.6,
   "portal_h": 0.9,
   "show_virtual_frame": false,
-  "tracker_gain": 3.6,
   "smoothing": 0.4,
   "bookmarks": [
     {
@@ -129,6 +128,5 @@
   "village_scale": 0.25,
   "fov_scale": 1.15,
   "auto_day_cycle": false,
-  "day_cycle_phase": 0.0,
-  "tracking_source": "android_face"
+  "day_cycle_phase": 0.0
 }

@@ -671,24 +671,7 @@ struct MapperUniforms {
     params: vec4<f32>,  // x=feather, y=brightness, z=vignette, w=warmth
     flags: vec4<f32>,   // x=show_grid, y=align_mask, z=is_selected, w=surface_is_srgb
     extra: vec4<f32>,   // x=is_mask, y=opacity, z=flip_mask (bit0=X, bit1=Y), w=rot_quadrants (0..3)
-    markers: vec4<f32>, // x=show_markers, y=half_u, z=half_v, w=centre_x
-    markers2: vec4<f32>,// x=centre_y
 };
-
-fn eval_fiducial_4x4(lu: f32, lv: f32, code: u32) -> f32 {
-    let cx = clamp(i32(floor(lu * 8.0)), 0, 7);
-    let cy = clamp(i32(floor(lv * 8.0)), 0, 7);
-    if (cx == 0 || cx == 7 || cy == 0 || cy == 7) {
-        return 1.0; // white quiet zone
-    }
-    if (cx == 1 || cx == 6 || cy == 1 || cy == 6) {
-        return 0.0; // black border
-    }
-    let c = cx - 2;
-    let r = cy - 2;
-    let shift = 15u - u32(r * 4 + c);
-    return f32((code >> shift) & 1u);
-}
 
 @group(0) @binding(0) var scene_tex: texture_2d<f32>;
 @group(0) @binding(1) var scene_samp: sampler;
@@ -808,35 +791,6 @@ fn fs_mapper(in: MapperOut) -> @location(0) vec4<f32> {
             color = mix(color, vec3<f32>(0.96, 0.96, 0.96), cross_mask * 0.92);
         }
 
-        if (mp.markers.x > 0.5) {
-            // Four ~21 cm fiducials centred at (+-67, +-32) cm from the portal
-            // centre (layout shared with renderer.rs marker_layout_uv,
-            // tracker.html getMarkerWallCorners and /markers).
-            let hu = mp.markers.y;
-            let hv = mp.markers.z;
-            let cu = mp.markers.w;
-            let cv = mp.markers2.x;
-            let u = clamped_uv.x;
-            let v = clamped_uv.y;
-            // v grows downwards: the top row is at 0.5 - cv.
-            var code = 0u;
-            var u0 = 0.0;
-            var v0 = 0.0;
-            if (u >= 0.5 - cu - hu && u <= 0.5 - cu + hu && v >= 0.5 - cv - hv && v <= 0.5 - cv + hv) {
-                code = 0x103fu; u0 = 0.5 - cu - hu; v0 = 0.5 - cv - hv;
-            } else if (u >= 0.5 + cu - hu && u <= 0.5 + cu + hu && v >= 0.5 - cv - hv && v <= 0.5 - cv + hv) {
-                code = 0x11c7u; u0 = 0.5 + cu - hu; v0 = 0.5 - cv - hv;
-            } else if (u >= 0.5 + cu - hu && u <= 0.5 + cu + hu && v >= 0.5 + cv - hv && v <= 0.5 + cv + hv) {
-                code = 0x11f8u; u0 = 0.5 + cu - hu; v0 = 0.5 + cv - hv;
-            } else if (u >= 0.5 - cu - hu && u <= 0.5 - cu + hu && v >= 0.5 + cv - hv && v <= 0.5 + cv + hv) {
-                code = 0x164bu; u0 = 0.5 - cu - hu; v0 = 0.5 + cv - hv;
-            }
-            if (code != 0u) {
-                let m = eval_fiducial_4x4((u - u0) / (2.0 * hu), (v - v0) / (2.0 * hv), code);
-                color = vec3<f32>(m);
-                alpha = 1.0;
-            }
-        }
     }
 
     if (mp.flags.w > 0.5) {

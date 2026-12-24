@@ -8,7 +8,7 @@
   * строки приложения:  [diag] fps=60 avg=58.5 scale=1.00 rt=936x527 radius=96 locked=false world=BlueMap
   * старый формат:      [fps] 59.8   /   [fps] fps=59.8   /   [fps] avg=59.8 ...
 
-Нераспознанные строки (включая трекерные [diag] markers=... errPx=...) пропускаются.
+Нераспознанные строки (без поля fps) пропускаются.
 Записи группируются по (world, radius, scale, rt), для каждой группы считается
 count, min/median/mean/max fps.
 
@@ -45,7 +45,6 @@ def parse_line(line):
 
     if DIAG_TAG in line:
         fields = dict(KV_RE.findall(line.split(DIAG_TAG, 1)[1]))
-        # Трекерный [diag] (markers=..., errPx=...) не содержит fps.
         if "fps" not in fields:
             return None
         try:

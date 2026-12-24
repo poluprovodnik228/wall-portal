@@ -1,20 +1,16 @@
-mod android_face_server;
 mod bluemap;
 mod flight;
+mod kinect;
 mod mapper;
 mod model;
 mod math;
 mod renderer;
 mod scenes;
-mod tracker_server;
 
-use android_face_server::{
-    AndroidFaceServer, FaceDebugSnapshot, FaceSnapshot, DEBUG_FLAG_BODY,
-    DEBUG_FLAG_BODY_HEAD_VALID, DEBUG_FLAG_HELD,
-};
 use bluemap::load_bluemap_assets;
 use egui::{Color32, FontId, Pos2, Rect, Stroke, Vec2 as EguiVec2};
 use glam::{Vec2, Vec3};
+use kinect::{KinectConfig, KinectDevice, KinectSnapshot};
 use mapper::{point_in_polygon, Point2, Surface, SurfaceType};
 use renderer::{
     PortalRenderer, RenderState, WeatherKind, WindowRenderOpts, WindowSurface, WorldKind,
@@ -22,11 +18,8 @@ use renderer::{
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::mpsc::{sync_channel, Receiver as StdReceiver, SyncSender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
-use tokio::sync::mpsc::{channel, Receiver};
-use tracker_server::{spawn_tracker_server, MarkerDebug, TrackerEvent, TrackerServerInfo};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalPosition, LogicalSize};
 use winit::event::{ElementState, MouseButton, WindowEvent};
@@ -129,9 +122,6 @@ fn default_portal_w() -> f32 {
 fn default_portal_h() -> f32 {
     0.9
 }
-fn default_tracker_gain() -> f32 {
-    1.0
-}
 fn default_smoothing() -> f32 {
     0.28
 }
@@ -146,8 +136,6 @@ struct SavedLayout {
     portal_h: f32,
     #[serde(default)]
     show_virtual_frame: bool,
-    #[serde(default = "default_tracker_gain")]
-    tracker_gain: f32,
     #[serde(default = "default_smoothing")]
     smoothing: f32,
     #[serde(default)]
@@ -200,29 +188,14 @@ struct SavedLayout {
     auto_day_cycle: Option<bool>,
     #[serde(default)]
     day_cycle_phase: Option<f32>,
-    /// Pose source. Old layout.json files without this field keep using the
-    /// browser marker tracker.
     #[serde(default)]
-    tracking_source: TrackingSource,
+    kinect: KinectConfig,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum TrackingSource {
-    /// Browser page on the phone: 4 optical markers over HTTPS/WSS.
-    #[default]
-    Markers,
-    /// Native Android app: face tracking over USB/ADB TCP.
-    AndroidFace,
-}
-
-impl TrackingSource {
-    fn diag_name(self) -> &'static str {
-        match self {
-            Self::Markers => "markers",
-            Self::AndroidFace => "android_face",
-        }
-    }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RightTab {
+    Scene,
+    Kinect,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -266,40 +239,6 @@ struct Flight {
     to_pitch: f32,
 }
 
-/// Cached selected-surface geometry pushed to phones; fixed-size so the
-/// per-frame sync check in `tick_simulation` does not allocate.
-struct SurfaceSyncCache {
-    idx: usize,
-    count: usize,
-    len: usize,
-    pts: [[f32; 2]; 4],
-}
-
-struct PreviewDecodeJob {
-    session: u64,
-    sequence: u32,
-    jpeg: Vec<u8>,
-}
-struct DecodedFacePreview {
-    session: u64,
-    sequence: u32,
-    width: usize,
-    height: usize,
-    rgba: Vec<u8>,
-}
-fn decode_face_preview(session: u64, sequence: u32, jpeg: &[u8]) -> Option<DecodedFacePreview> {
-    let img = image::load_from_memory_with_format(jpeg, image::ImageFormat::Jpeg).ok()?;
-    let rgba = img.to_rgba8();
-    let (width, height) = (rgba.width() as usize, rgba.height() as usize);
-    Some(DecodedFacePreview {
-        session,
-        sequence,
-        width,
-        height,
-        rgba: rgba.into_raw(),
-    })
-}
-
 struct WallPortalApp {
     assets_dir: PathBuf,
     layout_path: PathBuf,
@@ -315,8 +254,8 @@ struct WallPortalApp {
     control_occluded: bool,
     projector_occluded: bool,
     last_hdmi_check: Instant,
-    /// Tracker-driven geometry changes are saved at most ~4 times a second
-    /// so a phone dragging/flooding cannot stall the UI with disk writes.
+    /// Layout changes are saved at most ~4 times a second so trackpad/kinect
+    /// driven edit bursts cannot stall the UI with disk writes.
     layout_save_pending: bool,
     last_layout_save: Instant,
     /// Last observed selected surface index; changes invalidate stale
@@ -324,10 +263,9 @@ struct WallPortalApp {
     last_selected_idx: usize,
     frame_scheduled: bool,
     show_laptop_preview: bool,
-    /// Camera monitor expanded over the whole laptop window (V / Esc toggles).
-    preview_expanded: bool,
     input_output_split: bool,
     projector_grid: bool,
+    right_tab: RightTab,
 
     egui_ctx: egui::Context,
     egui_state: Option<egui_winit::State>,
@@ -349,41 +287,17 @@ struct WallPortalApp {
     smoothed_eye: Vec3,
     filter_prev_target: Vec3,
     filter_target_speed: f32,
-    tracker_gain: f32,
     smoothing: f32,
-    phone_count: usize,
-    last_phone_pose: Option<Instant>,
+    last_tracker_pose: Option<Instant>,
     last_mouse_eye: Option<Instant>,
-    /// True while the eye target comes from the phone's already-smoothed
-    /// marker pose; the app then only applies a light follow filter.
+    /// True while the eye target comes from the Kinect depth tracker; the app
+    /// then applies the adaptive follow filter used by absolute poses.
     pose_fast: bool,
-    poses_window: u32,
-
-    tracker_info: TrackerServerInfo,
-    tracker_rx: Receiver<TrackerEvent>,
-
-    tracking_source: TrackingSource,
-    android_face: AndroidFaceServer,
-    face_snap: FaceSnapshot,
-    face_applied_session: u64,
-    face_applied_sequence: Option<u32>,
-    face_last_apply_ms: f32,
-    face_prev_capture_us: Option<u64>,
-    face_last_valid_eye: Vec3,
-    face_last_valid_at: Option<Instant>,
-    face_last_image_x: f32,
-    face_last_image_y: f32,
-    face_last_image_at: Option<Instant>,
-    face_vel: Vec3,
-    face_body_prediction: bool,
-    face_preview_seq: u32,
-    face_preview_uploaded_seq: u32,
-    face_preview_dims: Option<(usize, usize)>,
-    face_preview_tex: Option<egui::TextureHandle>,
-    preview_decode_tx: SyncSender<PreviewDecodeJob>,
-    preview_result_rx: StdReceiver<DecodedFacePreview>,
-    marker_debug: Vec<MarkerDebug>,
-    marker_debug_at: Option<Instant>,
+    kinect_config: KinectConfig,
+    kinect: KinectDevice,
+    kinect_state: KinectSnapshot,
+    kinect_preview_seq: u64,
+    kinect_preview_tex: Option<egui::TextureHandle>,
 
     held_keys: HashSet<KeyCode>,
     drag: Option<DragState>,
@@ -412,8 +326,6 @@ struct WallPortalApp {
     last_raise_elapsed: f32,
     auto_raise_locked: bool,
     bluemap_available: bool,
-    surface_sync_cache: Option<SurfaceSyncCache>,
-    qr_tex: Option<egui::TextureHandle>,
 }
 
 impl WallPortalApp {
@@ -476,9 +388,8 @@ impl WallPortalApp {
         let mut view_yaw_deg = 0.0_f32;
         let mut view_pitch_deg = 0.0_f32;
         let mut fov_scale = 1.0_f32;
-        let mut tracker_gain = 1.0_f32;
         let mut smoothing = 0.28;
-        let mut tracking_source = TrackingSource::Markers;
+        let mut kinect_config = KinectConfig::default();
         let mut bookmarks = default_bookmarks;
 
         let bluemap_available = assets_dir.join("bluemap/manifest.json").exists();
@@ -516,13 +427,8 @@ impl WallPortalApp {
                     portal_w = finite(saved.portal_w, portal_w).clamp(0.3, 5.0);
                     portal_h = finite(saved.portal_h, portal_h).clamp(0.3, 4.0);
                     let _ = saved.show_virtual_frame;
-                    // 1.4 was the previous default; it amplified X/Y jitter. Migrate it.
-                    tracker_gain = if (saved.tracker_gain - 1.4).abs() < 0.001 {
-                        1.0
-                    } else {
-                        finite(saved.tracker_gain, tracker_gain).clamp(0.3, 4.0)
-                    };
                     smoothing = finite(saved.smoothing, smoothing).clamp(0.05, 1.0);
+                    kinect_config = saved.kinect.sanitized();
                     let clean_bookmarks: Vec<Bookmark> = saved
                         .bookmarks
                         .into_iter()
@@ -622,7 +528,6 @@ impl WallPortalApp {
                     if let Some(v) = saved.day_cycle_phase {
                         day_cycle_phase = finite(v, day_cycle_phase).rem_euclid(std::f32::consts::TAU);
                     }
-                    tracking_source = saved.tracking_source;
                 }
                 Err(e) => {
                     eprintln!(
@@ -656,55 +561,10 @@ impl WallPortalApp {
             _ => 1.0,
         };
 
-        // Bounded queue: the server drops/coalesces instead of letting a
-        // flood or a stalled UI grow memory without bound.
-        let (tx, rx) = channel(256);
-        let tracker_info = spawn_tracker_server(assets_dir.join("web"), tx, portal_w, portal_h);
-        let android_face = AndroidFaceServer::spawn_default();
-        let face_snap = android_face.snapshot();
-
         let egui_ctx = egui::Context::default();
         configure_graphite_theme(&egui_ctx);
-        // QR code as a tiny nearest-filtered egui texture (uploaded once) instead
-        // of re-emitting ~625 rect shapes through the tessellator every frame.
-        let n = tracker_info.qr_modules.len();
-        let qr_square = n > 0 && tracker_info.qr_modules.iter().all(|row| row.len() == n);
-        let qr_tex = if !qr_square {
-            None
-        } else {
-            let mut rgba = vec![0u8; n * n * 4];
-            for (y, row) in tracker_info.qr_modules.iter().enumerate() {
-                for (x, &dark) in row.iter().enumerate() {
-                    let o = (y * n + x) * 4;
-                    let (r, g, b) = if dark { (237, 237, 237) } else { (25, 25, 27) };
-                    rgba[o] = r;
-                    rgba[o + 1] = g;
-                    rgba[o + 2] = b;
-                    rgba[o + 3] = 255;
-                }
-            }
-            Some(egui_ctx.load_texture(
-                "qr-tracking",
-                egui::ColorImage::from_rgba_unmultiplied([n, n], &rgba),
-                egui::TextureOptions::NEAREST,
-            ))
-        };
-        let (preview_decode_tx, preview_job_rx) = sync_channel::<PreviewDecodeJob>(1);
-        let (preview_result_tx, preview_result_rx) = sync_channel::<DecodedFacePreview>(2);
-        std::thread::Builder::new()
-            .name("face-preview-decode".into())
-            .spawn(move || {
-                while let Ok(job) = preview_job_rx.recv() {
-                    if let Some(decoded) =
-                        decode_face_preview(job.session, job.sequence, &job.jpeg)
-                    {
-                        if preview_result_tx.send(decoded).is_err() {
-                            break;
-                        }
-                    }
-                }
-            })
-            .expect("spawn face preview decode thread");
+        let kinect = KinectDevice::spawn(kinect_config);
+        let kinect_state = kinect.snapshot();
 
         Self {
             assets_dir,
@@ -723,9 +583,9 @@ impl WallPortalApp {
             last_selected_idx: 0,
             frame_scheduled: false,
             show_laptop_preview: true,
-            preview_expanded: std::env::var_os("WP_PREVIEW_EXPANDED").is_some(),
             input_output_split: false,
             projector_grid: false,
+            right_tab: RightTab::Scene,
             egui_ctx,
             egui_state: None,
             next_id,
@@ -742,7 +602,6 @@ impl WallPortalApp {
                 edit_mode: true,
                 show_grid: true,
                 align_mask: false,
-                show_markers: false,
                 selected_idx: 0,
                 time_sec: 0.0,
                 sun_strength,
@@ -779,37 +638,15 @@ impl WallPortalApp {
             smoothed_eye: Vec3::new(0.0, 0.0, 2.0),
             filter_prev_target: Vec3::new(0.0, 0.0, 2.0),
             filter_target_speed: 0.0,
-            tracker_gain,
             smoothing,
-            phone_count: 0,
-            last_phone_pose: None,
+            last_tracker_pose: None,
             last_mouse_eye: None,
             pose_fast: false,
-            poses_window: 0,
-            tracker_info,
-            tracker_rx: rx,
-            tracking_source,
-            android_face,
-            face_snap,
-            face_applied_session: 0,
-            face_applied_sequence: None,
-            face_last_apply_ms: 0.0,
-            face_prev_capture_us: None,
-            face_last_valid_eye: Vec3::new(0.0, 0.0, 2.0),
-            face_last_valid_at: None,
-            face_last_image_x: 0.5,
-            face_last_image_y: 0.5,
-            face_last_image_at: None,
-            face_vel: Vec3::ZERO,
-            face_body_prediction: false,
-            face_preview_seq: 0,
-            face_preview_uploaded_seq: 0,
-            face_preview_dims: None,
-            face_preview_tex: None,
-            preview_decode_tx,
-            preview_result_rx,
-            marker_debug: Vec::new(),
-            marker_debug_at: None,
+            kinect_config,
+            kinect,
+            kinect_state,
+            kinect_preview_seq: 0,
+            kinect_preview_tex: None,
             held_keys: HashSet::new(),
             drag: None,
             selected_point: None,
@@ -833,8 +670,6 @@ impl WallPortalApp {
             last_raise_elapsed: -100.0,
             auto_raise_locked: false,
             bluemap_available,
-            surface_sync_cache: None,
-            qr_tex,
         }
     }
 
@@ -844,7 +679,6 @@ impl WallPortalApp {
             portal_w: self.render_state.portal_w,
             portal_h: self.render_state.portal_h,
             show_virtual_frame: self.render_state.show_virtual_frame,
-            tracker_gain: self.tracker_gain,
             smoothing: self.smoothing,
             bookmarks: self.bookmarks.clone(),
             world: Some(self.render_state.world),
@@ -871,7 +705,7 @@ impl WallPortalApp {
             view_pitch_deg: Some(self.render_state.view_pitch_deg),
             auto_day_cycle: Some(self.auto_day_cycle),
             day_cycle_phase: Some(self.day_cycle_phase),
-            tracking_source: self.tracking_source,
+            kinect: self.kinect_config,
         };
         if let Ok(mut json) = serde_json::to_string_pretty(&saved) {
             json.push('\n');
@@ -912,311 +746,39 @@ impl WallPortalApp {
         }
     }
 
-    /// Apply a new measurement before handling search status. In particular,
-    /// a newer miss must not hide a successful measurement from the renderer.
-    fn sync_android_face(&mut self) {
-        self.face_snap = self.android_face.snapshot();
-        if self.tracking_source != TrackingSource::AndroidFace {
-            return;
-        }
-        if self.face_applied_session != self.face_snap.session {
-            self.face_applied_session = self.face_snap.session;
-            self.face_applied_sequence = None;
-            self.face_last_apply_ms = 0.0;
-            self.face_prev_capture_us = None;
-            self.face_last_valid_at = None;
-            self.face_last_image_at = None;
-            self.face_vel = Vec3::ZERO;
-            self.face_body_prediction = false;
-            self.face_preview_seq = 0;
-            self.face_preview_uploaded_seq = 0;
-        }
-        if let Some(preview) = self.face_snap.preview.as_ref() {
-            if preview.packet.sequence != self.face_preview_seq {
-                let job = PreviewDecodeJob {
-                    session: self.face_snap.session,
-                    sequence: preview.packet.sequence,
-                    jpeg: preview.packet.jpeg.clone(),
-                };
-                if self.preview_decode_tx.try_send(job).is_ok() {
-                    self.face_preview_seq = preview.packet.sequence;
-                }
-            }
-        }
-        while let Ok(decoded) = self.preview_result_rx.try_recv() {
-            if decoded.session != self.face_snap.session
-                || decoded.sequence <= self.face_preview_uploaded_seq
-            {
-                continue;
-            }
-            self.face_preview_uploaded_seq = decoded.sequence;
-            let color = egui::ColorImage::from_rgba_unmultiplied(
-                [decoded.width, decoded.height],
-                &decoded.rgba,
-            );
-            if let Some(tex) = self.face_preview_tex.as_mut() {
-                tex.set(color, egui::TextureOptions::LINEAR);
-            } else {
-                self.face_preview_tex = Some(self.egui_ctx.load_texture(
-                    "face-preview",
-                    color,
-                    egui::TextureOptions::LINEAR,
-                ));
-            }
-            self.face_preview_dims = Some((decoded.width, decoded.height));
-        }
-        let now = Instant::now();
-        if let Some(latest) = self.face_snap.unconsumed_pose(self.face_applied_sequence, now) {
-            let packet = latest.packet;
-            self.face_applied_sequence = Some(packet.sequence);
-            self.face_last_apply_ms = now.duration_since(latest.received_at).as_secs_f32() * 1000.0;
-            self.last_phone_pose = Some(latest.received_at);
-            // Face tracking is absolute metres in wall coordinates, already
-            // smoothed on the phone only lightly; use the same fast follow path
-            // as marker poses and never apply the relative-source sensitivity.
-            self.pose_fast = true;
-            self.poses_window = self.poses_window.saturating_add(1);
-            let new_eye = Vec3::new(packet.x, packet.y, packet.z);
-            if let Some(prev_capture_us) = self.face_prev_capture_us {
-                let dt = packet.capture_ts_us.saturating_sub(prev_capture_us) as f32 * 0.000_001;
-                if (0.015..=0.6).contains(&dt) {
-                    let vel = (new_eye - self.face_last_valid_eye) / dt;
-                    if vel.is_finite() {
-                        let clamped = Vec3::new(
-                            vel.x.clamp(-0.8, 0.8),
-                            vel.y.clamp(-0.5, 0.5),
-                            vel.z.clamp(-0.4, 0.4),
-                        );
-                        // Smooth hard: face-mesh pose noise is not real head
-                        // velocity and must not turn into a visible drift.
-                        self.face_vel = self.face_vel.lerp(clamped, 0.2);
-                    }
+    fn sync_kinect(&mut self) {
+        let snap = self.kinect.snapshot();
+        if let Some(preview) = snap.preview.as_ref() {
+            if snap.preview_seq != self.kinect_preview_seq {
+                self.kinect_preview_seq = snap.preview_seq;
+                let color = egui::ColorImage::from_rgba_unmultiplied(
+                    [preview.width, preview.height],
+                    &preview.rgba,
+                );
+                if let Some(tex) = self.kinect_preview_tex.as_mut() {
+                    tex.set(color, egui::TextureOptions::LINEAR);
                 } else {
-                    self.face_vel = Vec3::ZERO;
+                    self.kinect_preview_tex = Some(self.egui_ctx.load_texture(
+                        "kinect-depth",
+                        color,
+                        egui::TextureOptions::LINEAR,
+                    ));
                 }
             }
-            self.face_prev_capture_us = Some(packet.capture_ts_us);
-            self.face_last_valid_eye = new_eye;
-            self.face_last_valid_at = Some(latest.received_at);
-            if packet.yaw.is_finite()
-                && packet.pitch.is_finite()
-                && (0.0..=1.0).contains(&packet.yaw)
-                && (0.0..=1.0).contains(&packet.pitch)
-            {
-                self.face_last_image_x = packet.yaw;
-                self.face_last_image_y = packet.pitch;
-                self.face_last_image_at = Some(latest.received_at);
-            } else {
-                self.face_last_image_at = None;
-            }
-            self.face_body_prediction = false;
-            self.target_eye = new_eye;
-            return;
         }
-
-        let Some(latest) = self.face_snap.latest else {
-            if self.face_body_prediction {
-                self.face_body_prediction = false;
-                self.target_eye = self.face_last_valid_eye;
-            }
-            return;
-        };
-        let packet = latest.packet;
-        if self.face_applied_sequence == Some(packet.sequence) {
-            return;
-        }
-        if latest.is_fresh_at(now) && packet.body_valid() {
-            // A validated pose head gives a coarse 2D head center. Move the
-            // last eye ray by the image-space delta from the last face while
-            // retaining its depth; never let hand/hip points steer the aim.
-            let recent_face = self
-                .face_last_valid_at
-                .is_some_and(|t| t.elapsed() <= Duration::from_millis(2000));
-            let recent_image = self
-                .face_last_image_at
-                .is_some_and(|t| t.elapsed() <= Duration::from_millis(2000));
-            if recent_face
-                && recent_image
-                && packet.calibrated()
-                && packet.body_head_valid()
-                && self.face_prev_capture_us.is_some_and(|ts| packet.capture_ts_us >= ts)
-                && (0.5..=1.0).contains(&packet.roll)
-                && (0.0..=1.0).contains(&packet.yaw)
-                && (0.0..=1.0).contains(&packet.pitch)
-            {
-                let approx = approximate_eye_from_body_head(
-                    self.face_last_valid_eye,
-                    self.face_last_image_x,
-                    self.face_last_image_y,
-                    packet.yaw,
-                    packet.pitch,
-                );
-                self.target_eye = approx;
-                self.face_body_prediction = true;
-            } else {
-                self.face_body_prediction = false;
-                if self.face_last_valid_at.is_some() {
-                    self.target_eye = self.face_last_valid_eye;
-                }
-            }
-        } else {
-            self.face_body_prediction = false;
-            if let Some(valid_at) = self.face_last_valid_at {
-                let age = valid_at.elapsed().as_secs_f32();
-                self.target_eye = short_term_predict_eye(
-                    self.face_last_valid_eye,
-                    self.face_vel,
-                    age,
+        if let Some(head) = snap.head {
+            let eye = head.eye;
+            if eye.x.is_finite() && eye.y.is_finite() && eye.z.is_finite() {
+                self.last_tracker_pose = Some(Instant::now());
+                self.pose_fast = true;
+                self.target_eye = Vec3::new(
+                    eye.x.clamp(-5.0, 5.0),
+                    eye.y.clamp(-5.0, 5.0),
+                    eye.z.clamp(0.35, 10.0),
                 );
             }
         }
-    }
-
-    fn drain_tracker_events(&mut self) {
-        let mut save_after = false;
-        while let Ok(ev) = self.tracker_rx.try_recv() {
-            match ev {
-                TrackerEvent::TrackerCount(c) => {
-                    self.phone_count = c;
-                }
-                TrackerEvent::Pose { x, y, z, source } => {
-                    // Inactive sources must never overwrite the active eye
-                    // target, including when switching sources mid-session.
-                    if self.tracking_source != TrackingSource::Markers {
-                        continue;
-                    }
-                    if !(x.is_finite() && y.is_finite() && z.is_finite()) {
-                        continue;
-                    }
-                    self.last_phone_pose = Some(Instant::now());
-                    // Marker tracking is already absolute metres; the
-                    // sensitivity slider only scales the relative sources.
-                    let is_markers = source.as_deref() == Some("markers");
-                    let gain = if is_markers { 1.0 } else { self.tracker_gain };
-                    // The phone page already runs a One-Euro filter on marker
-                    // poses, so the app must not add its full ~85 ms low-pass
-                    // on top of it (double filtering was the main eye lag).
-                    self.pose_fast = is_markers;
-                    self.poses_window = self.poses_window.saturating_add(1);
-                    // Physical bounds: a huge (still finite) value would
-                    // overflow the off-axis projection into NaN/Inf.
-                    self.target_eye = Vec3::new(
-                        (x * gain).clamp(-5.0, 5.0),
-                        (y * gain).clamp(-5.0, 5.0),
-                        z.clamp(0.35, 10.0),
-                    );
-                }
-                TrackerEvent::DebugMarkers(markers) => {
-                    self.marker_debug = markers;
-                    self.marker_debug_at = Some(Instant::now());
-                }
-                TrackerEvent::Mapping(pts) => {
-                    if pts.len() == 4
-                        && pts.iter().all(|p| p[0].is_finite() && p[1].is_finite())
-                    {
-                        let corners: [Point2; 4] = [
-                            Point2 { x: pts[0][0].clamp(0.0, 1.0), y: pts[0][1].clamp(0.0, 1.0) },
-                            Point2 { x: pts[1][0].clamp(0.0, 1.0), y: pts[1][1].clamp(0.0, 1.0) },
-                            Point2 { x: pts[2][0].clamp(0.0, 1.0), y: pts[2][1].clamp(0.0, 1.0) },
-                            Point2 { x: pts[3][0].clamp(0.0, 1.0), y: pts[3][1].clamp(0.0, 1.0) },
-                        ];
-                        // Shoelace area: reject collapsed/self-crossed phone
-                        // quads (they produce a singular homography).
-                        let area: f32 = (0..4)
-                            .map(|i| {
-                                let a = corners[i];
-                                let b = corners[(i + 1) % 4];
-                                a.x * b.y - b.x * a.y
-                            })
-                            .sum::<f32>()
-                            .abs()
-                            * 0.5;
-                        if area > 1e-4 {
-                            let sel = self.render_state.selected_idx;
-                            if let Some(surf) = self.surfaces.get_mut(sel) {
-                                if surf.surface_type != SurfaceType::Mask {
-                                    if surf.points.len() == 4 {
-                                        surf.points = corners.to_vec();
-                                        if surf.surface_type == SurfaceType::Quad {
-                                            surf.sync_quad_warp();
-                                        } else {
-                                            // Four-corner polygon: align both the
-                                            // outline and the texture quad.
-                                            surf.warp_corners = corners;
-                                        }
-                                    } else {
-                                        surf.warp_corners = corners;
-                                    }
-                                    save_after = true;
-                                }
-                            }
-                        }
-                    }
-                }
-                TrackerEvent::Command(cmd) => match cmd.as_str() {
-                    "zero" => {
-                        self.target_eye = self.default_eye;
-                        self.pose_fast = false;
-                        // Do not let the recent pose keep suppressing mouse hover.
-                        self.last_phone_pose = None;
-                    }
-                    "next-world" => {
-                        self.flight = None;
-                        self.render_state.world = match self.render_state.world {
-                            WorldKind::Voxel => WorldKind::Neon,
-                            WorldKind::Neon => {
-                                if self.bluemap_available {
-                                    WorldKind::BlueMap
-                                } else {
-                                    WorldKind::Village
-                                }
-                            }
-                            WorldKind::BlueMap => WorldKind::Village,
-                            WorldKind::Village => WorldKind::Voxel,
-                        };
-                        save_after = true;
-                    }
-                    "next-weather" => {
-                        self.render_state.weather = match self.render_state.weather {
-                            WeatherKind::Off => WeatherKind::Dust,
-                            WeatherKind::Dust => WeatherKind::Rain,
-                            WeatherKind::Rain => WeatherKind::Snow,
-                            WeatherKind::Snow => WeatherKind::Off,
-                        };
-                        save_after = true;
-                    }
-                    "toggle-grid" => {
-                        self.render_state.show_grid = !self.render_state.show_grid;
-                    }
-                    "toggle-align" => {
-                        self.render_state.align_mask = !self.render_state.align_mask;
-                    }
-                    "toggle-markers" => {
-                        self.render_state.show_markers = !self.render_state.show_markers;
-                    }
-                    "prev-surface" => {
-                        let n = self.surfaces.len();
-                        if n > 0 {
-                            let i = self.render_state.selected_idx;
-                            self.render_state.selected_idx = (i + n - 1) % n;
-                        }
-                    }
-                    "next-surface" => {
-                        let n = self.surfaces.len();
-                        if n > 0 {
-                            let i = self.render_state.selected_idx;
-                            self.render_state.selected_idx = (i + 1) % n;
-                        }
-                    }
-                    _ => {}
-                },
-            }
-        }
-        if save_after {
-            // Coalesce bursts (a phone dragging corners at 60 Hz) into at most
-            // one layout write every 250 ms; tick_simulation flushes the rest.
-            self.queue_layout_save();
-        }
+        self.kinect_state = snap;
     }
 
     /// Left click on the village model in look mode: center the clicked spot
@@ -1363,35 +925,24 @@ impl WallPortalApp {
                     self.last_raise_elapsed = elapsed;
                 }
             }
-            let poses_per_sec = self.poses_window * 2;
-            self.poses_window = 0;
             if std::env::var_os("WP_DIAG").is_some() {
                 let (rt_w, rt_h) = self
                     .renderer
                     .as_ref()
                     .map(|r| (r.rt_width, r.rt_height))
                     .unwrap_or((0, 0));
-                let (face_age_ms, face_c2s_ms, face_inf_ms) = self
-                    .face_snap
-                    .latest
-                    .map(|p| {
-                        (
-                            p.received_at.elapsed().as_secs_f32() * 1000.0,
-                            p.packet.capture_to_send_ms().unwrap_or(-1.0),
-                            p.packet.inference_ms(),
-                        )
-                    })
-                    .unwrap_or((-1.0, -1.0, -1.0));
-                let (face_status, face_flags) = self.face_snap.latest.map_or(("no_packet", 0), |p| {
-                    let status = if !p.is_fresh_at(now) {
-                        "stale"
-                    } else {
-                        p.packet.pose_rejection().unwrap_or("usable")
-                    };
-                    (status, p.packet.flags)
-                });
+                let kinect_age_ms = self
+                    .kinect_state
+                    .last_frame_at
+                    .map(|t| t.elapsed().as_secs_f32() * 1000.0)
+                    .unwrap_or(-1.0);
+                let (head_px, head_z) = self
+                    .kinect_state
+                    .head
+                    .map(|h| (h.pixels, h.depth_m))
+                    .unwrap_or((0, 0.0));
                 eprintln!(
-                    "[diag] fps={} avg={:.1} scale={:.2} rt={}x{} radius={:.0} locked={} world={:?} phones={} poses={}/s eye=({:.2},{:.2},{:.2}) src={} face_conn={} face_age_ms={:.1} face_c2s_ms={:.1} face_inf_ms={:.1} face_status={} face_flags={:#x} face_apply_ms={:.1} face_body_aim={}",
+                    "[diag] fps={} avg={:.1} scale={:.2} rt={}x{} radius={:.0} locked={} world={:?} kinect_conn={} kinect_fps={:.1} kinect_age_ms={:.1} kinect_head_px={} kinect_z={:.2} eye=({:.2},{:.2},{:.2})",
                     self.fps_display,
                     self.fps_avg,
                     self.render_scale,
@@ -1400,20 +951,14 @@ impl WallPortalApp {
                     self.render_state.bm_hires_radius,
                     self.auto_raise_locked,
                     self.render_state.world,
-                    self.phone_count,
-                    poses_per_sec,
+                    self.kinect_state.connected,
+                    self.kinect_state.fps,
+                    kinect_age_ms,
+                    head_px,
+                    head_z,
                     self.smoothed_eye.x,
                     self.smoothed_eye.y,
                     self.smoothed_eye.z,
-                    self.tracking_source.diag_name(),
-                    self.face_snap.connected,
-                    face_age_ms,
-                    face_c2s_ms,
-                    face_inf_ms,
-                    face_status,
-                    face_flags,
-                    self.face_last_apply_ms,
-                    self.face_body_prediction
                 );
             }
         }
@@ -1519,19 +1064,16 @@ impl WallPortalApp {
             }
         }
 
-        // Idle sway: only when no phone is connected. A connected phone that
-        // briefly faces away must keep the last eye pose instead of swaying
-        // and jumping when tracking resumes.
+        // Idle sway: only when Kinect is disconnected. A connected sensor that
+        // briefly loses the viewer must keep the last eye pose instead of
+        // swaying and jumping when tracking resumes.
         if self.idle_sway {
-            let idle_phone = match self.tracking_source {
-                TrackingSource::Markers => self.phone_count == 0,
-                TrackingSource::AndroidFace => !self.face_snap.connected,
-            };
+            let idle_tracker = !self.kinect_state.connected;
             let idle_mouse = self
                 .last_mouse_eye
                 .map(|t| now.duration_since(t).as_secs_f32() > 4.0)
                 .unwrap_or(true);
-            if idle_phone && idle_mouse {
+            if idle_tracker && idle_mouse {
                 self.pose_fast = false;
                 self.target_eye.x = (elapsed * 0.45).sin() * 0.14;
                 self.target_eye.y = (elapsed * 0.72).sin() * 0.04;
@@ -1539,9 +1081,9 @@ impl WallPortalApp {
             }
         }
 
-        // dt-independent damping. Marker poses are already filtered on the
-        // phone, so they get a faster follow filter, but still scaled by the
-        // smoothness slider (the old hard 45/s floor made the slider dead).
+        // dt-independent damping. Kinect depth poses are already averaged in
+        // the capture thread, so they get the adaptive follow filter, still
+        // scaled by the smoothness slider.
         let base_rate = self.smoothing * 42.0;
         if dt > 1e-5 {
             let target_delta = self.target_eye - self.filter_prev_target;
@@ -1553,9 +1095,9 @@ impl WallPortalApp {
             self.filter_target_speed = self.filter_target_speed * 0.8 + target_speed * 0.2;
         }
         self.filter_prev_target = self.target_eye;
-        // Face/marker poses are already lightly smoothed on the phone. At rest
-        // damp residual mesh/pose jitter, but open the filter as soon as the
-        // target actually moves so fast motion is not lagged or rejected.
+        // Kinect depth poses are absolute metres from the sensor. At rest damp
+        // residual depth jitter, but open the filter as soon as the target
+        // actually moves so fast motion is not lagged or rejected.
         let rate = if self.pose_fast {
             adaptive_follow_rate(base_rate, self.filter_target_speed)
         } else {
@@ -1573,28 +1115,6 @@ impl WallPortalApp {
             self.smoothed_eye = self.default_eye;
         }
         self.render_state.eye = self.smoothed_eye;
-
-        // Push the selected surface corners to phones when they change (also
-        // echoes phone-side mapping edits back as the new canonical state).
-        let idx = self.render_state.selected_idx;
-        let count = self.surfaces.len();
-        let mut pts = [[0.0_f32; 2]; 4];
-        let mut len = 0usize;
-        if let Some(surf) = self.surfaces.get(idx) {
-            for (i, p) in surf.points.iter().take(4).enumerate() {
-                pts[i] = [p.x, p.y];
-                len += 1;
-            }
-        }
-        let unchanged = match &self.surface_sync_cache {
-            Some(c) => c.idx == idx && c.count == count && c.len == len && c.pts == pts,
-            None => false,
-        };
-        if !unchanged {
-            self.surface_sync_cache = Some(SurfaceSyncCache { idx, count, len, pts });
-            self.tracker_info
-                .set_surface(idx, count, pts[..len].to_vec());
-        }
     }
 
     fn apply_render_scale(&mut self) {
@@ -2028,12 +1548,6 @@ impl WallPortalApp {
                         {
                             self.render_state.align_mask = !self.render_state.align_mask;
                         }
-                        if ui
-                            .selectable_label(self.render_state.show_markers, "Метки [K]")
-                            .clicked()
-                        {
-                            self.render_state.show_markers = !self.render_state.show_markers;
-                        }
 
                         ui.separator();
 
@@ -2048,21 +1562,19 @@ impl WallPortalApp {
                         }
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let phone_col = if self.phone_count > 0 {
-                                Color32::from_rgb(76, 195, 138)
+                            let (kinect_col, kinect_txt) = if !self.kinect_state.connected {
+                                (Color32::from_rgb(229, 72, 77), "Кинект оффлайн".to_string())
+                            } else if self.kinect_state.head.is_some() {
+                                (Color32::from_rgb(76, 195, 138), "Кинект: голова".to_string())
                             } else {
-                                Color32::from_rgb(229, 72, 77)
+                                (
+                                    Color32::from_rgb(229, 160, 64),
+                                    format!("Кинект: {:.0} FPS", self.kinect_state.fps),
+                                )
                             };
-                            ui.label(
-                                egui::RichText::new(if self.phone_count > 0 {
-                                    format!("Телефон ({})", self.phone_count)
-                                } else {
-                                    "Телефон оффлайн".into()
-                                })
-                                .size(11.0),
-                            );
+                            ui.label(egui::RichText::new(kinect_txt).size(11.0));
                             let (pd, _) = ui.allocate_exact_size(EguiVec2::splat(8.0), egui::Sense::hover());
-                            ui.painter().circle_filled(pd.center(), 4.0, phone_col);
+                            ui.painter().circle_filled(pd.center(), 4.0, kinect_col);
                             ui.label(
                                 egui::RichText::new(format!("{} fps", self.fps_display))
                                     .monospace()
@@ -2324,7 +1836,6 @@ impl WallPortalApp {
                             ui.checkbox(&mut self.render_state.show_grid, "Сетка в превью");
                             ui.checkbox(&mut self.projector_grid, "Сетка на проекторе [G]");
                             ui.checkbox(&mut self.render_state.align_mask, "Контур стен [M]");
-                            ui.checkbox(&mut self.render_state.show_markers, "Метки камеры на стене [K]");
                             ui.label(
                                 egui::RichText::new("Тяни узлы в превью · Стрелки 1px · ПКМ убрать точку")
                                     .size(10.5)
@@ -2333,7 +1844,7 @@ impl WallPortalApp {
                         });
                     });
 
-                // 4. Right Inspector: 3D Scene & Phone Tracking
+                // 4. Right Inspector: 3D Scene & Kinect
                 egui::SidePanel::right("scene_panel")
                     .exact_width(RIGHT_PANEL_W)
                     .frame(
@@ -2343,11 +1854,17 @@ impl WallPortalApp {
                             .inner_margin(10.0),
                     )
                     .show(ctx, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.selectable_value(&mut self.right_tab, RightTab::Scene, "Сцена");
+                            ui.selectable_value(&mut self.right_tab, RightTab::Kinect, "Кинект");
+                        });
+                        ui.separator();
                         egui::ScrollArea::vertical().show(ui, |ui| {
                             ui.spacing_mut().item_spacing.y = 7.0;
                             // Slider + label + value box must fit the panel width.
                             ui.spacing_mut().slider_width = 92.0;
 
+                            if self.right_tab == RightTab::Scene {
                             // Section 2: World
                             egui::CollapsingHeader::new("Источник: Мир 3D")
                                 .default_open(true)
@@ -2522,11 +2039,9 @@ impl WallPortalApp {
                                     ui.horizontal(|ui| {
                                         if ui.add(egui::DragValue::new(&mut self.render_state.portal_w).speed(0.05).range(0.3..=5.0).prefix("Ш: ")).changed() {
                                             layout_changed = true;
-                                            self.tracker_info.set_portal_dims(self.render_state.portal_w, self.render_state.portal_h);
                                         }
                                         if ui.add(egui::DragValue::new(&mut self.render_state.portal_h).speed(0.05).range(0.3..=4.0).prefix("В: ")).changed() {
                                             layout_changed = true;
-                                            self.tracker_info.set_portal_dims(self.render_state.portal_w, self.render_state.portal_h);
                                         }
                                         if ui.button("В по области").clicked() {
                                             // Physical aspect of the selected surface on the wall:
@@ -2547,10 +2062,6 @@ impl WallPortalApp {
                                                         (self.render_state.portal_w / ratio.max(0.1))
                                                             .clamp(0.3, 4.0);
                                                     layout_changed = true;
-                                                    self.tracker_info.set_portal_dims(
-                                                        self.render_state.portal_w,
-                                                        self.render_state.portal_h,
-                                                    );
                                                 }
                                             }
                                         }
@@ -2614,234 +2125,9 @@ impl WallPortalApp {
                                     );
                                 });
 
-                            // Section 3: Phone Tracking
-                            egui::CollapsingHeader::new("Трекинг с телефона")
+                            egui::CollapsingHeader::new("Взгляд")
                                 .default_open(true)
                                 .show(ui, |ui| {
-                                    let prev_source = self.tracking_source;
-                                    ui.horizontal(|ui| {
-                                        ui.selectable_value(
-                                            &mut self.tracking_source,
-                                            TrackingSource::Markers,
-                                            "Метки (браузер)",
-                                        );
-                                        ui.selectable_value(
-                                            &mut self.tracking_source,
-                                            TrackingSource::AndroidFace,
-                                            "Лицо (USB)",
-                                        );
-                                    });
-                                    if self.tracking_source != prev_source {
-                                        layout_changed = true;
-                                        // Drop state from the old source so its
-                                        // next pose cannot mix with the new one.
-                                        self.pose_fast = false;
-                                        self.last_phone_pose = None;
-                                        self.last_mouse_eye = None;
-                                        self.target_eye = self.default_eye;
-                                        self.smoothed_eye = self.default_eye;
-                                        self.face_applied_sequence = None;
-                                        self.face_applied_session = self.face_snap.session;
-                                        self.face_last_apply_ms = 0.0;
-                                        self.face_prev_capture_us = None;
-                                        self.face_last_valid_at = None;
-                                        self.face_last_image_at = None;
-                                        self.face_vel = Vec3::ZERO;
-                                        self.face_body_prediction = false;
-                                    }
-
-                                    if self.tracking_source == TrackingSource::Markers {
-                                        if let Some(qr) = &self.qr_tex {
-                                            let qr_px = 88.0;
-                                            let (rect, _) = ui.allocate_exact_size(
-                                                EguiVec2::splat(qr_px),
-                                                egui::Sense::hover(),
-                                            );
-                                            ui.painter().rect_filled(rect, 4.0, Color32::from_rgb(25, 25, 27));
-                                            ui.painter().image(
-                                                qr.id(),
-                                                rect.shrink(4.0),
-                                                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-                                                Color32::WHITE,
-                                            );
-                                        }
-                                        ui.label(
-                                            egui::RichText::new(&self.tracker_info.url)
-                                                .monospace()
-                                                .size(10.5)
-                                                .color(Color32::from_rgb(161, 161, 166)),
-                                        );
-                                        if let Some(err) = self.tracker_info.error() {
-                                            ui.label(
-                                                egui::RichText::new(format!(
-                                                    "Сервер трекинга недоступен: {err}"
-                                                ))
-                                                .size(10.0)
-                                                .color(Color32::from_rgb(235, 87, 87)),
-                                            );
-                                        } else if self.tracker_info.ip == "127.0.0.1"
-                                            || self.tracker_info.ip.is_empty()
-                                        {
-                                            ui.label(
-                                                egui::RichText::new(
-                                                    "Локальный IP не найден — телефон сможет подключиться только с этого компьютера",
-                                                )
-                                                .size(10.0)
-                                                .color(Color32::from_rgb(229, 160, 64)),
-                                            );
-                                        }
-                                        if self.phone_count > 0 {
-                                            let stale = self
-                                                .last_phone_pose
-                                                .map(|t| t.elapsed().as_secs_f32() > 2.0)
-                                                .unwrap_or(true);
-                                            if stale {
-                                                ui.label(
-                                                    egui::RichText::new(
-                                                        "Телефон онлайн, позы не приходят — проверьте камеру/метки",
-                                                    )
-                                                    .size(10.0)
-                                                    .color(Color32::from_rgb(229, 160, 64)),
-                                                );
-                                            }
-                                        }
-                                    } else {
-                                        // Native Android face tracker over adb reverse.
-                                        ui.label(
-                                            egui::RichText::new("USB: adb reverse tcp:3445 tcp:3445")
-                                                .monospace()
-                                                .size(10.5)
-                                                .color(Color32::from_rgb(161, 161, 166)),
-                                        );
-                                        if let Some(err) = self.face_snap.listener_error.clone() {
-                                            ui.label(
-                                                egui::RichText::new(format!(
-                                                    "Android-трекер недоступен: {err}"
-                                                ))
-                                                .size(10.0)
-                                                .color(Color32::from_rgb(235, 87, 87)),
-                                            );
-                                        } else if !self.face_snap.connected {
-                                            ui.label(
-                                                egui::RichText::new(
-                                                    "Телефон не подключён — запустите приложение и adb reverse",
-                                                )
-                                                .size(10.0)
-                                                .color(Color32::from_rgb(229, 160, 64)),
-                                            );
-                                        } else if let Some(latest) = self.face_snap.latest {
-                                            let p = latest.packet;
-                                            let age_ms = latest.received_at.elapsed().as_secs_f32() * 1000.0;
-                                            let face_txt = if p.face_valid() {
-                                                "лицо найдено"
-                                            } else if p.face_measured() {
-                                                "лицо найдено · 3D отклонена"
-                                            } else if p.body_valid() {
-                                                if p.position_held() {
-                                                    if p.body_head_valid() {
-                                                        "тело · голова · удержание"
-                                                    } else {
-                                                        "тело · удержание"
-                                                    }
-                                                } else if p.body_head_valid() {
-                                                    "тело · голова"
-                                                } else {
-                                                    "тело · голова не определена"
-                                                }
-                                            } else {
-                                                "лицо потеряно"
-                                            };
-                                            let cal_txt = if p.calibrated() {
-                                                "калибровка есть"
-                                            } else {
-                                                "нет калибровки"
-                                            };
-                                            ui.label(
-                                                egui::RichText::new(format!(
-                                                    "Подключено · {} · {}",
-                                                    face_txt, cal_txt
-                                                ))
-                                                .size(10.5)
-                                                .color(if p.pose_valid() {
-                                                    Color32::from_rgb(112, 201, 130)
-                                                } else {
-                                                    Color32::from_rgb(229, 160, 64)
-                                                }),
-                                            );
-                                            ui.label(
-                                                egui::RichText::new(format!(
-                                                    "Камера {:.1} FPS · детект {:.1} мс ({:.1}/с)",
-                                                    p.camera_fps(),
-                                                    p.inference_ms(),
-                                                    p.inference_fps()
-                                                ))
-                                                .monospace()
-                                                .size(10.0),
-                                            );
-                                            ui.label(
-                                                egui::RichText::new(format!(
-                                                    "capture→send {:.1} мс · получено→применение {:.1} мс",
-                                                    p.capture_to_send_ms().unwrap_or(-1.0),
-                                                    self.face_last_apply_ms
-                                                ))
-                                                .monospace()
-                                                .size(10.0),
-                                            );
-                                            ui.label(
-                                                egui::RichText::new(format!(
-                                                    "seq {} · возраст позы {:.0} мс · пакетов {} (дублей {}, ошибок {})",
-                                                    p.sequence,
-                                                    age_ms,
-                                                    self.face_snap.packets_received,
-                                                    self.face_snap.duplicates,
-                                                    self.face_snap.rejected
-                                                ))
-                                                .size(9.5)
-                                                .color(Color32::from_rgb(133, 133, 139)),
-                                            );
-                                            if age_ms > 300.0 {
-                                                ui.label(
-                                                    egui::RichText::new(
-                                                        "Позы устарели — проверьте камеру и USB/ADB",
-                                                    )
-                                                    .size(10.0)
-                                                    .color(Color32::from_rgb(229, 160, 64)),
-                                                );
-                                            }
-                                        } else {
-                                            ui.label(
-                                                egui::RichText::new(
-                                                    "Подключено, но позы ещё не приходят",
-                                                )
-                                                .size(10.0)
-                                                .color(Color32::from_rgb(229, 160, 64)),
-                                            );
-                                        }
-                                    }
-
-                                    ui.add_space(4.0);
-                                    if self.tracking_source == TrackingSource::AndroidFace {
-                                        let expand_label = if self.preview_expanded {
-                                            "Свернуть превью [V]"
-                                        } else {
-                                            "Развернуть превью [V]"
-                                        };
-                                        if ui.button(expand_label).clicked() {
-                                            self.preview_expanded = !self.preview_expanded;
-                                        }
-                                        let preview_fresh = self.face_snap.preview.as_ref().is_some_and(|p| {
-                                            p.received_at.elapsed() < Duration::from_millis(800)
-                                        });
-                                        draw_face_monitor(
-                                            ui,
-                                            self.face_preview_tex.as_ref(),
-                                            self.face_preview_dims,
-                                            self.face_snap.matched_debug(),
-                                            preview_fresh,
-                                        );
-                                    } else {
-                                        draw_marker_squares(ui, &self.marker_debug, self.marker_debug_at);
-                                    }
                                     ui.label(
                                         egui::RichText::new(format!(
                                             "X {:.2}  Y {:.2}  Z {:.2}",
@@ -2852,17 +2138,10 @@ impl WallPortalApp {
                                     );
                                     ui.checkbox(&mut self.mouse_sim, "Мышь на превью");
                                     ui.checkbox(&mut self.idle_sway, "Дыхание в покое");
-                                    if self.tracking_source == TrackingSource::Markers
-                                        && ui
-                                            .add(
-                                                egui::Slider::new(&mut self.tracker_gain, 0.3..=4.0)
-                                                    .text("Чувствит."),
-                                            )
-                                            .changed()
+                                    if ui
+                                        .add(egui::Slider::new(&mut self.smoothing, 0.05..=1.0).text("Плавность"))
+                                        .changed()
                                     {
-                                        layout_changed = true;
-                                    }
-                                    if ui.add(egui::Slider::new(&mut self.smoothing, 0.05..=1.0).text("Плавность")).changed() {
                                         layout_changed = true;
                                     }
                                     if ui.button("Сбросить взгляд").clicked() {
@@ -2871,100 +2150,205 @@ impl WallPortalApp {
                                         self.last_mouse_eye = None;
                                         self.pose_fast = false;
                                     }
+                                    ui.label(
+                                        egui::RichText::new("Параллакс от положения глаз: Kinect или мышь на превью")
+                                            .size(10.0)
+                                            .color(Color32::from_rgb(133, 133, 139)),
+                                    );
                                 });
-
                             ui.label(
                                 egui::RichText::new("WASD полет · ПКМ обзор · R сброс")
                                     .size(10.5)
                                     .color(Color32::from_rgb(133, 133, 139)),
                             );
+                            } else {
+                            egui::CollapsingHeader::new("Кинект v1")
+                                .default_open(true)
+                                .show(ui, |ui| {
+                                    let connected = self.kinect_state.connected;
+                                    let has_head = self.kinect_state.head.is_some();
+                                    let status_col = if !connected {
+                                        Color32::from_rgb(229, 72, 77)
+                                    } else if has_head {
+                                        Color32::from_rgb(76, 195, 138)
+                                    } else {
+                                        Color32::from_rgb(229, 160, 64)
+                                    };
+                                    ui.horizontal(|ui| {
+                                        let (dot, _) = ui.allocate_exact_size(
+                                            EguiVec2::splat(10.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        ui.painter().circle_filled(dot.center(), 5.0, status_col);
+                                        let txt = if !connected {
+                                            "Нет устройства"
+                                        } else if has_head {
+                                            "Голова найдена"
+                                        } else {
+                                            "Подключён, ищу голову"
+                                        };
+                                        ui.label(egui::RichText::new(txt).size(11.5));
+                                    });
+                                    if let Some(err) = &self.kinect_state.error {
+                                        ui.label(
+                                            egui::RichText::new(err)
+                                                .size(10.0)
+                                                .color(Color32::from_rgb(235, 87, 87)),
+                                        );
+                                    }
+                                    if connected {
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "{:.0} FPS · кадров {}",
+                                                self.kinect_state.fps, self.kinect_state.frames
+                                            ))
+                                            .monospace()
+                                            .size(10.5)
+                                            .color(Color32::from_rgb(161, 161, 166)),
+                                        );
+                                    }
+
+                                    if let Some(tex) = self.kinect_preview_tex.as_ref() {
+                                        let width = ui.available_width().max(120.0);
+                                        let height = width * 3.0 / 4.0;
+                                        let (slot, _) = ui.allocate_exact_size(
+                                            EguiVec2::new(width, height),
+                                            egui::Sense::hover(),
+                                        );
+                                        let painter = ui.painter_at(slot);
+                                        painter.rect_filled(slot, 3.0, Color32::from_rgb(10, 10, 12));
+                                        painter.image(
+                                            tex.id(),
+                                            slot,
+                                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                            Color32::WHITE,
+                                        );
+                                        if let Some(head) = self.kinect_state.head {
+                                            let px = |x: f32, y: f32| {
+                                                Pos2::new(
+                                                    slot.min.x + x / kinect::KINECT_W as f32 * slot.width(),
+                                                    slot.min.y + y / kinect::KINECT_H as f32 * slot.height(),
+                                                )
+                                            };
+                                            let r = Rect::from_min_max(
+                                                px(head.head_box[0], head.head_box[1]),
+                                                px(head.head_box[2], head.head_box[3]),
+                                            );
+                                            painter.rect_stroke(
+                                                r,
+                                                2.0,
+                                                Stroke::new(1.5_f32, Color32::from_rgb(76, 195, 138)),
+                                            );
+                                            painter.circle_filled(
+                                                r.center(),
+                                                3.0,
+                                                Color32::from_rgb(229, 160, 64),
+                                            );
+                                        }
+                                    } else {
+                                        ui.label(
+                                            egui::RichText::new("Превью глубины пока недоступно")
+                                                .size(10.0)
+                                                .color(Color32::from_rgb(133, 133, 139)),
+                                        );
+                                    }
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "X {:.2}  Y {:.2}  Z {:.2}",
+                                            self.smoothed_eye.x, self.smoothed_eye.y, self.smoothed_eye.z
+                                        ))
+                                        .monospace()
+                                        .size(11.0),
+                                    );
+
+                                    ui.separator();
+                                    ui.label(egui::RichText::new("Калибровка").size(12.0));
+                                    ui.label(
+                                        egui::RichText::new("Смещение камеры от центра портала, м")
+                                            .size(10.0)
+                                            .color(Color32::from_rgb(133, 133, 139)),
+                                    );
+                                    let mut cfg_changed = false;
+                                    ui.horizontal(|ui| {
+                                        cfg_changed |= ui
+                                            .add(
+                                                egui::DragValue::new(&mut self.kinect_config.offset_x)
+                                                    .speed(0.01)
+                                                    .range(-2.0..=2.0)
+                                                    .prefix("X "),
+                                            )
+                                            .changed();
+                                        cfg_changed |= ui
+                                            .add(
+                                                egui::DragValue::new(&mut self.kinect_config.offset_y)
+                                                    .speed(0.01)
+                                                    .range(-2.0..=2.0)
+                                                    .prefix("Y "),
+                                            )
+                                            .changed();
+                                        cfg_changed |= ui
+                                            .add(
+                                                egui::DragValue::new(&mut self.kinect_config.offset_z)
+                                                    .speed(0.01)
+                                                    .range(-2.0..=2.0)
+                                                    .prefix("Z "),
+                                            )
+                                            .changed();
+                                    });
+                                    cfg_changed |= ui
+                                        .add(
+                                            egui::Slider::new(&mut self.kinect_config.fov_x_deg, 40.0..=80.0)
+                                                .text("FOV X, °"),
+                                        )
+                                        .changed();
+                                    cfg_changed |= ui
+                                        .add(
+                                            egui::Slider::new(&mut self.kinect_config.fov_y_deg, 30.0..=70.0)
+                                                .text("FOV Y, °"),
+                                        )
+                                        .changed();
+                                    cfg_changed |= ui
+                                        .add(
+                                            egui::Slider::new(&mut self.kinect_config.min_depth_m, 0.4..=2.0)
+                                                .text("Мин. дальность"),
+                                        )
+                                        .changed();
+                                    cfg_changed |= ui
+                                        .add(
+                                            egui::Slider::new(&mut self.kinect_config.max_depth_m, 1.0..=5.0)
+                                                .text("Макс. дальность"),
+                                        )
+                                        .changed();
+                                    ui.horizontal(|ui| {
+                                        cfg_changed |= ui
+                                            .checkbox(&mut self.kinect_config.invert_x, "Инверсия X")
+                                            .changed();
+                                        cfg_changed |= ui
+                                            .checkbox(&mut self.kinect_config.invert_y, "Инверсия Y")
+                                            .changed();
+                                    });
+                                    if ui.button("Сбросить калибровку").clicked() {
+                                        self.kinect_config = KinectConfig::default();
+                                        cfg_changed = true;
+                                    }
+                                    if cfg_changed {
+                                        self.kinect_config = self.kinect_config.sanitized();
+                                        self.kinect.set_config(self.kinect_config);
+                                        layout_changed = true;
+                                    }
+                                    ui.label(
+                                        egui::RichText::new(
+                                            "Камера у центра портала смотрит на зрителя; X/Y/Z сдвигают координаты глаз в системе портала",
+                                        )
+                                        .size(10.0)
+                                        .color(Color32::from_rgb(133, 133, 139)),
+                                    );
+                                });
+                            }
                         });
                     });
             }
 
-            // Expanded phone-camera monitor: covers the whole laptop window
-            // while the regular editor stays underneath.
-            if self.preview_expanded {
-                let mut close_preview = false;
-                let screen = ctx.screen_rect();
-                let preview_fresh = self.face_snap.preview.as_ref().is_some_and(|p| {
-                    p.received_at.elapsed() < Duration::from_millis(800)
-                });
-                let title = if let Some(latest) = self.face_snap.latest {
-                    let p = latest.packet;
-                    let mode = if p.face_valid() {
-                        "лицо"
-                    } else if p.face_measured() {
-                        "лицо · 3D отклонена"
-                    } else if p.body_valid() {
-                        if p.position_held() {
-                            if p.body_head_valid() {
-                                "тело · голова · удержание"
-                            } else {
-                                "тело · удержание"
-                            }
-                        } else if p.body_head_valid() {
-                            "тело · голова"
-                        } else {
-                            "тело · голова не определена"
-                        }
-                    } else {
-                        "нет лица"
-                    };
-                    format!(
-                        "Камера телефона · {:.1} FPS · {} · детект {:.1} мс",
-                        p.camera_fps(),
-                        mode,
-                        p.inference_ms()
-                    )
-                } else {
-                    "Камера телефона · нет данных".to_string()
-                };
-                let tex = self.face_preview_tex.as_ref();
-                let dims = self.face_preview_dims;
-                let debug = self.face_snap.matched_debug();
-                egui::Area::new(egui::Id::new("preview_expanded"))
-                    .order(egui::Order::Foreground)
-                    .fixed_pos(Pos2::ZERO)
-                    .show(ctx, |ui| {
-                        let (whole, _) = ui.allocate_exact_size(screen.size(), egui::Sense::click());
-                        let painter = ui.painter_at(whole);
-                        painter.rect_filled(whole, 0.0, Color32::from_rgb(8, 9, 11));
-                        let bar_h = 36.0;
-                        let bar = Rect::from_min_size(whole.min, EguiVec2::new(whole.width(), bar_h));
-                        painter.rect_filled(bar, 0.0, Color32::from_rgb(16, 18, 21));
-                        painter.text(
-                            Pos2::new(whole.min.x + 12.0, bar.center().y),
-                            egui::Align2::LEFT_CENTER,
-                            title,
-                            FontId::monospace(13.0),
-                            Color32::from_rgb(220, 230, 220),
-                        );
-                        let close_btn = Rect::from_min_size(
-                            Pos2::new(whole.max.x - 132.0, whole.min.y + 5.0),
-                            EguiVec2::new(122.0, 26.0),
-                        );
-                        if ui.put(close_btn, egui::Button::new("Свернуть [V]")).clicked() {
-                            close_preview = true;
-                        }
-                        let avail = Rect::from_min_max(
-                            Pos2::new(whole.min.x, whole.min.y + bar_h),
-                            whole.max,
-                        );
-                        let aspect = dims.map(|(w, h)| w as f32 / h.max(1) as f32).unwrap_or(0.5625);
-                        let mut w = avail.width().max(1.0);
-                        let mut h = w / aspect;
-                        if h > avail.height() {
-                            h = avail.height().max(1.0);
-                            w = h * aspect;
-                        }
-                        let img_rect = Rect::from_center_size(avail.center(), EguiVec2::new(w, h));
-                        paint_face_canvas(&painter, img_rect, tex, debug, preview_fresh, true);
-                    });
-                if close_preview {
-                    self.preview_expanded = false;
-                }
-            }
         });
 
         // Global hotkeys (Tab, WASD, Space, arrows, R, ...) are handled outside
@@ -3202,25 +2586,13 @@ impl WallPortalApp {
                 KeyCode::KeyH
                     | KeyCode::KeyM
                     | KeyCode::KeyG
-                    | KeyCode::KeyK
                     | KeyCode::KeyF
-                    | KeyCode::KeyV
                     | KeyCode::KeyR
             )
         {
             return;
         }
-        if code == KeyCode::Escape && self.preview_expanded {
-            self.preview_expanded = false;
-            return;
-        }
         match code {
-            KeyCode::KeyV => {
-                if from_projector {
-                    return;
-                }
-                self.preview_expanded = !self.preview_expanded;
-            }
             KeyCode::KeyH => {
                 self.panel_visible = !self.panel_visible;
             }
@@ -3229,9 +2601,6 @@ impl WallPortalApp {
             }
             KeyCode::KeyG => {
                 self.projector_grid = !self.projector_grid;
-            }
-            KeyCode::KeyK => {
-                self.render_state.show_markers = !self.render_state.show_markers;
             }
             KeyCode::KeyF => {
                 // F on the projector must not fullscreen the laptop window.
@@ -3330,18 +2699,16 @@ impl WallPortalApp {
                 s.width > 0 && s.height > 0 && !self.projector_occluded
             });
             if !control_drawable0 && !projector_drawable0 {
-                self.drain_tracker_events();
-                self.sync_android_face();
+                self.sync_kinect();
                 self.tick_simulation();
                 return;
             }
 
-            // Build the egui UI first, then drain the freshest phone pose and
+            // Build the egui UI first, then take the freshest Kinect pose and
             // tick the camera right before rendering: the pose-to-photon age
             // no longer includes UI layout time.
             let egui_out = self.build_egui_ui(event_loop);
-            self.drain_tracker_events();
-            self.sync_android_face();
+            self.sync_kinect();
             self.tick_simulation();
             self.apply_render_scale();
             let control_drawable = self.control_win.as_ref().is_some_and(|cw| {
@@ -3431,17 +2798,6 @@ impl WallPortalApp {
 }
 }
 
-const FACE_CONNECTIONS: &[&[usize]] = &[
-    &[10, 338, 297, 332, 284, 251, 389, 356, 454, 323, 361, 288, 397, 365, 379, 378, 400, 377, 152, 148, 176, 149, 150, 136, 172, 58, 132, 93, 234, 127, 162, 21, 54, 103, 67, 109, 10],
-    &[33, 7, 163, 144, 145, 153, 154, 155, 133, 33],
-    &[263, 249, 390, 373, 374, 380, 381, 382, 362, 263],
-    &[70, 63, 105, 66, 107, 55, 65, 52, 53, 46],
-    &[300, 293, 334, 296, 336, 285, 295, 282, 283, 276],
-    &[168, 6, 197, 195, 5, 4, 1, 19, 94, 2],
-    &[78, 191, 80, 81, 82, 13, 312, 311, 310, 415, 308, 324, 318, 402, 317, 14, 87, 178, 88, 95, 78],
-    &[61, 185, 40, 39, 37, 0, 267, 269, 270, 409, 291, 375, 321, 405, 314, 17, 84, 181, 91, 146, 61],
-];
-
 fn accumulate_fps_window(frames: &mut u32, accum: &mut f32, raw_dt: f32) -> Option<f32> {
     if !raw_dt.is_finite() || raw_dt <= 0.0 || raw_dt > 2.0 {
         *frames = 0;
@@ -3460,73 +2816,9 @@ fn accumulate_fps_window(frames: &mut u32, accum: &mut f32, raw_dt: f32) -> Opti
     }
 }
 
-/// Short confidence-limited extrapolation only while no face or validated body
-/// head is available. After 150 ms the prediction is fully back to the last
-/// measured position, so noisy mesh velocity cannot create a visible drift.
-fn short_term_predict_eye(last_eye: Vec3, velocity: Vec3, age_secs: f32) -> Vec3 {
-    if !last_eye.is_finite() || !velocity.is_finite() || !age_secs.is_finite() {
-        return last_eye;
-    }
-    let horizon = 0.15;
-    if age_secs <= 0.0 || age_secs >= horizon {
-        return last_eye;
-    }
-    let fade = 1.0 - age_secs / horizon;
-    let mut offset = velocity * age_secs * fade;
-    let max_offset = 0.04;
-    let len = offset.length();
-    if len > max_offset {
-        offset *= max_offset / len;
-    }
-    let p = last_eye + offset;
-    Vec3::new(
-        p.x.clamp(-5.0, 5.0),
-        p.y.clamp(-5.0, 5.0),
-        p.z.clamp(0.35, 10.0),
-    )
-}
-
-/// Coarse fallback aim from a validated body-pose head center. The image-space
-/// delta is converted to a small offset at the last measured eye depth; depth
-/// itself is never guessed from the body skeleton.
-fn approximate_eye_from_body_head(
-    last_eye: Vec3,
-    face_image_x: f32,
-    face_image_y: f32,
-    head_image_x: f32,
-    head_image_y: f32,
-) -> Vec3 {
-    if !last_eye.is_finite()
-        || ![face_image_x, face_image_y, head_image_x, head_image_y]
-            .iter()
-            .all(|v| v.is_finite())
-    {
-        return last_eye;
-    }
-    // Conservative portrait-camera FOV estimate: image right is wall -X and
-    // image down is wall -Y. Clamp the normalized delta so one erroneous pose
-    // head cannot throw the aim across the room.
-    let dx = (head_image_x - face_image_x).clamp(-0.30, 0.30);
-    let dy = (head_image_y - face_image_y).clamp(-0.35, 0.35);
-    let depth = last_eye.z.clamp(0.35, 10.0);
-    let span_x = depth * 2.0 * 0.4663; // tan(25 deg)
-    let span_y = depth * 2.0 * 0.6249; // tan(32 deg)
-    let mut x = last_eye.x - dx * span_x;
-    let mut y = last_eye.y - dy * span_y;
-    // Bound how far the fallback can move from the measured face position.
-    let max_offset = 1.5;
-    let off = Vec2::new(x - last_eye.x, y - last_eye.y);
-    if off.length() > max_offset {
-        let scaled = off.normalize() * max_offset;
-        x = last_eye.x + scaled.x;
-        y = last_eye.y + scaled.y;
-    }
-    Vec3::new(x.clamp(-5.0, 5.0), y.clamp(-5.0, 5.0), last_eye.z.clamp(0.35, 10.0))
-}
-
-/// Follow rate for phone-supplied eye positions. Slow/stationary targets get a
-/// lower rate to suppress mesh noise; real motion above a few cm/s opens the
-/// filter quickly (same fast rate used by marker poses at max speed).
+/// Follow rate for Kinect eye positions. Slow/stationary targets get a lower
+/// rate to suppress depth noise; real motion above a few cm/s opens the filter
+/// quickly.
 fn adaptive_follow_rate(base_rate: f32, speed_mps: f32) -> f32 {
     let idle_rate = (base_rate + 6.0).max(8.0);
     let fast_rate = base_rate * 6.0 + 25.0;
@@ -3536,270 +2828,6 @@ fn adaptive_follow_rate(base_rate: f32, speed_mps: f32) -> f32 {
         0.0
     };
     idle_rate + (fast_rate - idle_rate) * motion
-}
-
-fn debug_canvas_aspect(ui: &mut egui::Ui, aspect: Option<f32>) -> (Rect, egui::Painter) {
-    let avail = ui.available_width().max(120.0);
-    let aspect = aspect.unwrap_or(0.75).clamp(0.4, 2.5);
-    let mut width = avail;
-    let mut height = width / aspect;
-    if height > 260.0 {
-        height = 260.0;
-        width = height * aspect;
-    }
-    let (slot, _) = ui.allocate_exact_size(EguiVec2::new(avail, height), egui::Sense::hover());
-    let rect = Rect::from_center_size(slot.center(), EguiVec2::new(width, height));
-    let painter = ui.painter_at(slot);
-    painter.rect_filled(slot, 4.0, Color32::from_rgb(16, 17, 19));
-    (rect, painter)
-}
-
-// Outer face contour from MediaPipe's face-mesh topology; avoids one stray
-// landmark expanding the preview square to the whole frame.
-const FACE_SQUARE_INDICES: &[usize] = &[
-    10, 338, 297, 332, 284, 251, 389, 356, 454, 323, 361, 288,
-    397, 365, 379, 378, 400, 377, 152, 148, 176, 149, 150, 136,
-    172, 58, 132, 93, 234, 127, 162, 21, 54, 103, 67, 109,
-];
-const BODY_CONNECTIONS: &[(usize, usize)] = &[
-    (0, 2), (0, 5), (2, 7), (5, 8), (2, 5),
-    (7, 11), (8, 12), (11, 12),
-    (11, 13), (13, 15), (12, 14), (14, 16),
-    (11, 23), (12, 24), (23, 24),
-    (23, 25), (25, 27), (24, 26), (26, 28),
-    (27, 29), (29, 31), (28, 30), (30, 32),
-];
-
-fn paint_square_around_points(
-    painter: &egui::Painter,
-    rect: Rect,
-    points: &[u8],
-    count: usize,
-    indices: &[usize],
-    margin: f32,
-    stroke: Stroke,
-) {
-    let mut min_x = f32::INFINITY;
-    let mut min_y = f32::INFINITY;
-    let mut max_x = f32::NEG_INFINITY;
-    let mut max_y = f32::NEG_INFINITY;
-    for &i in indices {
-        if i >= count {
-            continue;
-        }
-        let x = points[i * 2] as f32 / 255.0;
-        let y = points[i * 2 + 1] as f32 / 255.0;
-        min_x = min_x.min(x);
-        min_y = min_y.min(y);
-        max_x = max_x.max(x);
-        max_y = max_y.max(y);
-    }
-    if !min_x.is_finite() || !max_x.is_finite() || !min_y.is_finite() || !max_y.is_finite() {
-        return;
-    }
-    let cx = ((min_x + max_x) * 0.5).clamp(0.0, 1.0);
-    let cy = ((min_y + max_y) * 0.5).clamp(0.0, 1.0);
-    let w = (max_x - min_x) * rect.width();
-    let h = (max_y - min_y) * rect.height();
-    let side = (w.max(h) * margin).max(18.0);
-    let center = Pos2::new(rect.min.x + cx * rect.width(), rect.min.y + cy * rect.height());
-    let square = Rect::from_center_size(center, EguiVec2::splat(side));
-    painter.rect_stroke(square, 2.0, stroke);
-}
-
-fn paint_face_canvas(
-    painter: &egui::Painter,
-    rect: Rect,
-    texture: Option<&egui::TextureHandle>,
-    debug: Option<&FaceDebugSnapshot>,
-    preview_fresh: bool,
-    large: bool,
-) {
-    let has_image = preview_fresh && texture.is_some();
-    if let (true, Some(tex)) = (has_image, texture) {
-        painter.image(
-            tex.id(),
-            rect,
-            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
-            Color32::WHITE,
-        );
-    } else {
-        painter.text(
-            rect.left_top() + EguiVec2::new(4.0, 4.0),
-            egui::Align2::LEFT_TOP,
-            "Камера телефона: нет данных",
-            FontId::monospace(if large { 14.0 } else { 10.0 }),
-            Color32::from_rgb(150, 160, 150),
-        );
-    }
-
-    let fresh_debug = debug.filter(|d| {
-        d.received_at.elapsed() <= Duration::from_millis(800)
-            && d.packet.count > 0
-            && d.packet.points.len() >= d.packet.count as usize * 2
-    });
-    if let Some(dbg) = fresh_debug {
-        let count = dbg.packet.count as usize;
-        let points = &dbg.packet.points;
-        let is_body = dbg.packet.flags & DEBUG_FLAG_BODY != 0;
-        let is_held = dbg.packet.flags & DEBUG_FLAG_HELD != 0;
-        let body_head_valid = dbg.packet.flags & DEBUG_FLAG_BODY_HEAD_VALID != 0;
-        let point = |i: usize| -> Option<Pos2> {
-            if i >= count {
-                return None;
-            }
-            let x = points[i * 2] as f32 / 255.0;
-            let y = points[i * 2 + 1] as f32 / 255.0;
-            Some(Pos2::new(rect.min.x + x * rect.width(), rect.min.y + y * rect.height()))
-        };
-        let (stroke, label, color) = if is_body {
-            let state = if is_held {
-                "удержание"
-            } else if body_head_valid {
-                "голова"
-            } else {
-                "голова не определена"
-            };
-            (
-                Stroke::new(if large { 2.2 } else { 1.4 }, Color32::from_rgb(245, 166, 70)),
-                format!("Тело · {} · {} точек", state, count),
-                Color32::from_rgb(245, 190, 120),
-            )
-        } else if is_held {
-            (
-                Stroke::new(if large { 1.8 } else { 1.2 }, Color32::from_rgb(170, 190, 190)),
-                format!("Лицо · удержание · {} точек", count),
-                Color32::from_rgb(190, 205, 200),
-            )
-        } else {
-            (
-                Stroke::new(if large { 1.8 } else { 1.2 }, Color32::from_rgb(108, 210, 235)),
-                format!("Лицо · {} точек", count),
-                Color32::from_rgb(220, 230, 220),
-            )
-        };
-        if is_body {
-            for &(a_idx, b_idx) in BODY_CONNECTIONS {
-                if let (Some(a), Some(b)) = (point(a_idx), point(b_idx)) {
-                    painter.line_segment([a, b], stroke);
-                }
-            }
-            for i in 0..count {
-                if let Some(p) = point(i) {
-                    painter.circle_filled(p, if large { 2.8 } else { 1.8 }, color);
-                }
-            }
-            // Only draw a head square for a pose head that passed Android's
-            // confidence and anatomy checks. A body skeleton alone must not
-            // put a marker on the chest or hips.
-            if body_head_valid {
-                if let (Some(a), Some(b)) = (point(2), point(5)) {
-                    let eye = Pos2::new((a.x + b.x) * 0.5, (a.y + b.y) * 0.5);
-                    painter.circle_filled(eye, if large { 7.0 } else { 4.0 }, Color32::from_rgb(255, 205, 110));
-                    painter.circle_stroke(
-                        eye,
-                        if large { 14.0 } else { 7.0 },
-                        Stroke::new(1.0, Color32::from_rgba_unmultiplied(245, 190, 120, 170)),
-                    );
-                }
-                let head_indices = [0usize, 2, 5, 7, 8];
-                paint_square_around_points(
-                    &painter,
-                    rect,
-                    points,
-                    count,
-                    &head_indices,
-                    1.9,
-                    Stroke::new(if large { 2.4 } else { 1.6 }, Color32::from_rgb(255, 170, 70)),
-                );
-            }
-        } else {
-            for chain in FACE_CONNECTIONS {
-                for pair in chain.windows(2) {
-                    if let (Some(a), Some(b)) = (point(pair[0]), point(pair[1])) {
-                        painter.line_segment([a, b], stroke);
-                    }
-                }
-            }
-            let mut eye_x = 0.0f32;
-            let mut eye_y = 0.0f32;
-            let mut eye_n = 0u32;
-            for idx in [33, 133, 362, 263] {
-                if let Some(p) = point(idx) {
-                    eye_x += p.x;
-                    eye_y += p.y;
-                    eye_n += 1;
-                }
-            }
-            if eye_n > 0 {
-                let eye = Pos2::new(eye_x / eye_n as f32, eye_y / eye_n as f32);
-                painter.circle_filled(eye, if large { 6.0 } else { 4.0 }, Color32::from_rgb(229, 160, 64));
-                painter.circle_stroke(
-                    eye,
-                    if large { 11.0 } else { 7.0 },
-                    Stroke::new(1.0, Color32::from_rgba_unmultiplied(229, 160, 64, 160)),
-                );
-            }
-            paint_square_around_points(
-                &painter,
-                rect,
-                points,
-                count,
-                FACE_SQUARE_INDICES,
-                1.25,
-                Stroke::new(if large { 2.4 } else { 1.6 }, Color32::from_rgb(255, 225, 100)),
-            );
-        }
-        painter.text(
-            rect.left_top() + EguiVec2::new(6.0, 6.0),
-            egui::Align2::LEFT_TOP,
-            label,
-            FontId::monospace(if large { 14.0 } else { 9.5 }),
-            color,
-        );
-    } else if !has_image {
-        painter.text(
-            rect.left_top() + EguiVec2::new(4.0, if large { 28.0 } else { 20.0 }),
-            egui::Align2::LEFT_TOP,
-            "Схема: нет свежих данных",
-            FontId::monospace(if large { 13.0 } else { 9.5 }),
-            Color32::from_rgb(229, 160, 64),
-        );
-    }
-}
-
-fn draw_face_monitor(
-    ui: &mut egui::Ui,
-    texture: Option<&egui::TextureHandle>,
-    dims: Option<(usize, usize)>,
-    debug: Option<&FaceDebugSnapshot>,
-    preview_fresh: bool,
-) {
-    let aspect = dims.map(|(w, h)| w as f32 / h.max(1) as f32);
-    let (rect, painter) = debug_canvas_aspect(ui, aspect);
-    paint_face_canvas(&painter, rect, texture, debug, preview_fresh, false);
-}
-
-fn draw_marker_squares(ui: &mut egui::Ui, markers: &[MarkerDebug], at: Option<Instant>) {
-    let (rect, painter) = debug_canvas_aspect(ui, Some(4.0 / 3.0));
-    let fresh = at.is_some_and(|t| t.elapsed() < Duration::from_millis(800));
-    if !fresh {
-        painter.text(rect.left_top(), egui::Align2::LEFT_TOP, "Схема меток: нет данных", FontId::monospace(10.0), Color32::from_rgb(120, 130, 120));
-        return;
-    }
-    for m in markers {
-        let mut pts = [Pos2::ZERO; 4];
-        for (i, c) in m.corners.iter().enumerate() {
-            pts[i] = Pos2::new(rect.min.x + c[0] * rect.width(), rect.min.y + c[1] * rect.height());
-        }
-        painter.add(egui::Shape::convex_polygon(
-            pts.to_vec(),
-            Color32::from_rgba_unmultiplied(76, 195, 138, 35),
-            Stroke::new(1.5, Color32::from_rgb(76, 195, 138)),
-        ));
-        painter.text(pts[0] + EguiVec2::new(3.0, 3.0), egui::Align2::LEFT_TOP, format!("#{}", m.id), FontId::monospace(11.0), Color32::from_rgb(229, 160, 64));
-    }
-    painter.text(rect.left_top() + EguiVec2::new(2.0, 2.0), egui::Align2::LEFT_TOP, format!("Метки · найдено {}/4", markers.len()), FontId::monospace(9.5), Color32::from_rgb(150, 165, 150));
 }
 
 /// Keeps an input crop rectangle inside the unit stage with a usable size.
@@ -4287,23 +3315,11 @@ impl ApplicationHandler for WallPortalApp {
                     && !consumed_by_egui
                     && preview_rect.contains(pos)
                 {
-                    let fresh_phone = match self.tracking_source {
-                        TrackingSource::Markers => {
-                            self.phone_count > 0
-                                && self
-                                    .last_phone_pose
-                                    .map(|t| t.elapsed().as_secs_f32() < 1.5)
-                                    .unwrap_or(false)
-                        }
-                        TrackingSource::AndroidFace => {
-                            self.face_snap.connected
-                                && self
-                                    .last_phone_pose
-                                    .map(|t| t.elapsed().as_secs_f32() < 1.5)
-                                    .unwrap_or(false)
-                        }
-                    };
-                    if !fresh_phone {
+                    let fresh_tracker = self
+                        .last_tracker_pose
+                        .map(|t| t.elapsed().as_secs_f32() < 1.5)
+                        .unwrap_or(false);
+                    if !fresh_tracker {
                         let nx = (pos.x - preview_rect.min.x) / preview_rect.width().max(1.0) - 0.5;
                         let ny = -((pos.y - preview_rect.min.y) / preview_rect.height().max(1.0) - 0.5);
                         self.last_mouse_eye = Some(Instant::now());
@@ -4533,32 +3549,6 @@ mod layout_sanitize_tests {
     }
 
     #[test]
-    fn decodes_preview_jpeg_off_render_thread() {
-        let mut jpeg = Vec::new();
-        let img = image::DynamicImage::new_rgb8(3, 2);
-        img.write_to(
-            &mut std::io::Cursor::new(&mut jpeg),
-            image::ImageFormat::Jpeg,
-        )
-        .unwrap();
-        let decoded = decode_face_preview(7, 11, &jpeg).unwrap();
-        assert_eq!((decoded.session, decoded.sequence), (7, 11));
-        assert_eq!((decoded.width, decoded.height), (3, 2));
-        assert_eq!(decoded.rgba.len(), 3 * 2 * 4);
-        assert!(decode_face_preview(7, 12, b"not a jpeg").is_none());
-    }
-
-    #[test]
-    fn face_square_indices_cover_contour_without_duplicates() {
-        assert_eq!(FACE_SQUARE_INDICES.len(), 36);
-        assert!(FACE_SQUARE_INDICES.iter().all(|&i| i < 478));
-        let mut unique = FACE_SQUARE_INDICES.to_vec();
-        unique.sort_unstable();
-        unique.dedup();
-        assert_eq!(unique.len(), FACE_SQUARE_INDICES.len());
-    }
-
-    #[test]
     fn sanitize_surfaces_repairs_corrupt_entries() {
         // Empty list falls back to one valid quad.
         let out = sanitize_surfaces(Vec::new());
@@ -4595,21 +3585,15 @@ mod layout_sanitize_tests {
     }
 
     #[test]
-    fn layout_tracking_source_defaults_to_markers_and_roundtrips() {
-        let old: SavedLayout = serde_json::from_str("{}").unwrap();
-        assert_eq!(old.tracking_source, TrackingSource::Markers);
-        let face: TrackingSource = serde_json::from_str("\"android_face\"").unwrap();
-        assert_eq!(face, TrackingSource::AndroidFace);
-        assert_eq!(
-            serde_json::to_string(&TrackingSource::AndroidFace).unwrap(),
-            "\"android_face\""
-        );
-        let mut saved = serde_json::to_value(SavedLayout {
+    fn layout_kinect_config_defaults_and_roundtrips() {
+        let old: SavedLayout =
+            serde_json::from_str("{\"legacy_field\":true}").unwrap();
+        assert!((old.kinect.fov_x_deg - 57.0).abs() < 1e-4);
+        let saved = serde_json::to_value(SavedLayout {
             surfaces: Vec::new(),
             portal_w: 1.6,
             portal_h: 0.9,
             show_virtual_frame: false,
-            tracker_gain: 1.0,
             smoothing: 0.28,
             bookmarks: Vec::new(),
             fly_offset: None,
@@ -4636,12 +3620,15 @@ mod layout_sanitize_tests {
             fov_scale: None,
             auto_day_cycle: None,
             day_cycle_phase: None,
-            tracking_source: TrackingSource::AndroidFace,
+            kinect: KinectConfig {
+                offset_x: 0.25,
+                ..KinectConfig::default()
+            },
         })
         .unwrap();
-        assert_eq!(saved["tracking_source"], "android_face");
-        saved["tracking_source"] = serde_json::Value::String("unknown".into());
-        assert!(serde_json::from_value::<SavedLayout>(saved).is_err());
+        assert_eq!(saved["kinect"]["offset_x"], 0.25);
+        let back: SavedLayout = serde_json::from_value(saved).unwrap();
+        assert!((back.kinect.offset_x - 0.25).abs() < 1e-4);
     }
 
     #[test]
@@ -4682,34 +3669,4 @@ mod follow_filter_tests {
         assert!((adaptive_follow_rate(base, f32::NAN) - still).abs() < 1e-4);
     }
 
-    #[test]
-    fn body_head_delta_moves_aim_in_image_direction_and_keeps_depth() {
-        let last = Vec3::new(0.0, 0.0, 2.0);
-        let center = approximate_eye_from_body_head(last, 0.5, 0.5, 0.5, 0.5);
-        assert!((center - last).length() < 1e-6);
-        let right = approximate_eye_from_body_head(last, 0.5, 0.5, 0.6, 0.5);
-        assert!(right.x < last.x); // image right = wall -X
-        assert_eq!(right.z, last.z);
-        let down = approximate_eye_from_body_head(last, 0.5, 0.5, 0.5, 0.6);
-        assert!(down.y < last.y);
-    }
-
-    #[test]
-    fn short_prediction_is_bounded_and_expires() {
-        let last = Vec3::new(0.0, 0.0, 2.0);
-        let early = short_term_predict_eye(last, Vec3::new(5.0, 0.0, 0.0), 0.05);
-        assert!((early - last).length() <= 0.0401);
-        assert_eq!(short_term_predict_eye(last, Vec3::new(1.0, 0.0, 0.0), 0.15), last);
-        assert_eq!(short_term_predict_eye(last, Vec3::new(1.0, 0.0, 0.0), 0.0), last);
-    }
-
-    #[test]
-    fn body_head_delta_is_bounded() {
-        let last = Vec3::new(0.0, 0.0, 2.0);
-        let huge = approximate_eye_from_body_head(last, 0.5, 0.5, 50.0, -50.0);
-        assert!((Vec2::new(huge.x - last.x, huge.y - last.y)).length() <= 1.501);
-        assert!(huge.is_finite());
-        let invalid = approximate_eye_from_body_head(last, 0.5, 0.5, f32::NAN, 0.5);
-        assert_eq!(invalid, last);
-    }
 }
