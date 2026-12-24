@@ -39,8 +39,11 @@ class ReacquisitionPolicyTest {
         assertTrue(ReacquisitionPolicy.shouldScanFullFrame(8))
         assertFalse(ReacquisitionPolicy.shouldScanFullFrame(1))
         assertEquals(0, ReacquisitionPolicy.bandIndex(1))
-        assertEquals(1, ReacquisitionPolicy.bandIndex(5))
-        assertEquals(2, ReacquisitionPolicy.bandIndex(9))
-        assertEquals(0, ReacquisitionPolicy.bandIndex(13))
+        assertEquals(1, ReacquisitionPolicy.bandIndex(2))
+        assertEquals(2, ReacquisitionPolicy.bandIndex(3))
+        assertEquals(0, ReacquisitionPolicy.bandIndex(5))
+        assertEquals(1, ReacquisitionPolicy.bandIndex(6))
+        assertEquals(2, ReacquisitionPolicy.bandIndex(7))
+        assertEquals(0, ReacquisitionPolicy.bandIndex(9))
     }
 }

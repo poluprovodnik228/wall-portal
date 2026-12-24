@@ -38,6 +38,9 @@ object ReacquisitionPolicy {
     /** Use a full-frame detector pass periodically during acquisition. */
     fun shouldScanFullFrame(attempt: Int): Boolean = attempt % 4 == 0
 
-    /** One of three overlapping square bands covering a tall portrait frame. */
-    fun bandIndex(attempt: Int): Int = ((attempt / 4) % 3 + 3) % 3
+    /** Cycle top, middle and bottom before the next full-frame scan. */
+    fun bandIndex(attempt: Int): Int {
+        val slot = if (attempt <= 0) 0 else (attempt - 1) % 4
+        return if (slot <= 2) slot else 0
+    }
 }
