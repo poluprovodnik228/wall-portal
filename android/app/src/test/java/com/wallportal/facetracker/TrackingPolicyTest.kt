@@ -22,7 +22,7 @@ class TrackingPolicyTest {
         assertEquals(0.5f * 1920 + 0.25f * 0.375f * 1920, candidate.box.top, 0.01f)
         assertEquals(180f, candidate.box.width, 0.01f)
         assertEquals(180f, candidate.box.height, 0.01f)
-        assertEquals(180f * 2.2f / 1440f, TrackingPolicy.cropForDetection(candidate.box, 1440, 1920).width, 0.002f)
+        assertEquals(180f * TrackingPolicy.CROP_MARGIN / 1440f, TrackingPolicy.cropForDetection(candidate.box, 1440, 1920).width, 0.002f)
 
         assertNull(
             TrackingPolicy.detectionCandidate(
@@ -104,14 +104,25 @@ class TrackingPolicyTest {
 
     @Test
     fun bodyHeadRoiIsClampedAndCentered() {
-        val roi = TrackingPolicy.bodyHeadRoi(720f, 600f, 120f, 1440, 1920)!!
+        // Nose/eye span can be much smaller than a face; the ROI keeps a wide
+        // minimum window so the face detector is not fed a clipped face.
+        val roi = TrackingPolicy.bodyHeadRoi(720f, 600f, 80f, 1440, 1920)!!
         val sidePx = roi.width * 1440f
-        assertEquals(120f * 2.6f, sidePx, 0.1f)
+        assertEquals(1440f * 0.28f, sidePx, 0.5f)
         assertEquals(720f / 1440f, roi.centerX, 0.001f)
         assertEquals(600f / 1920f, roi.centerY, 0.001f)
         assertNull(TrackingPolicy.bodyHeadRoi(Float.NaN, 10f, 100f, 1440, 1920))
         val huge = TrackingPolicy.bodyHeadRoi(720f, 960f, 1000f, 1440, 1920)!!
         assertTrue(huge.width * 1440f <= min(1440, 1920) * 0.5f + 1f)
+    }
+
+    @Test
+    fun failedLandmarkCropExpandsOnceAroundSameCenter() {
+        val base = TrackingPolicy.centeredCrop(700f, 800f, 200f, 1440, 1920)
+        val wider = TrackingPolicy.expandCrop(base, 1.3f, 1440, 1920)
+        assertEquals(260f, wider.width * 1440f, 0.1f)
+        assertEquals(700f / 1440f, wider.centerX, 0.001f)
+        assertEquals(800f / 1920f, wider.centerY, 0.001f)
     }
 
     @Test

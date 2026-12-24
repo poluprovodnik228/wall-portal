@@ -122,6 +122,7 @@ class TrackingEngine(
     private var frameW = 0
     private var frameH = 0
     private var crop: CropRect? = null
+    private var locked = false
     private var lmMisses = 2
     private var lastFace: FaceData? = null
     private var lastBody: BodyData? = null
@@ -183,6 +184,7 @@ class TrackingEngine(
             frameW = 0
             frameH = 0
             crop = null
+            locked = false
             lmMisses = 2
             lastFace = null
             lastBody = null
@@ -249,14 +251,14 @@ class TrackingEngine(
             context,
             FaceLandmarker.FaceLandmarkerOptions.builder()
                 .setBaseOptions(base)
-                // IMAGE mode: each crop is self-contained, so a moving crop can
-                // never desynchronise a temporal tracker and the face only needs
-                // to be detectable inside the 256 px square.
+                // IMAGE mode re-detects the face on every stable crop. Offline
+                // replay of the recorded sequences showed it is more tolerant
+                // of noisy/dim frames than VIDEO tracking across crop updates.
                 .setRunningMode(RunningMode.IMAGE)
                 .setNumFaces(1)
-                .setMinFaceDetectionConfidence(0.25f)
-                .setMinFacePresenceConfidence(0.25f)
-                .setMinTrackingConfidence(0.25f)
+                .setMinFaceDetectionConfidence(0.05f)
+                .setMinFacePresenceConfidence(0.05f)
+                .setMinTrackingConfidence(0.05f)
                 .setOutputFaceBlendshapes(false)
                 .setOutputFacialTransformationMatrixes(true)
                 .build(),
@@ -382,6 +384,7 @@ class TrackingEngine(
                 frameW = w
                 frameH = h
                 crop = null
+                locked = false
                 lmMisses = 2
                 lastFace = null
                 lastBody = null
@@ -419,7 +422,7 @@ class TrackingEngine(
         }
 
         // 2) Face detector while not freshly locked: magnified tiles / body ROI.
-        val needSearch = synchronized(stateLock) { crop == null || lmMisses > 0 || lastFace == null }
+        val needSearch = synchronized(stateLock) { !locked || crop == null }
         if (detReady && needSearch && detBusy.compareAndSet(false, true)) {
             val plan = synchronized(stateLock) { chooseSearchLocked(w, h, tsUs) }
             val bitmap = extractSafely(frame.extractor, plan.crop, DETECT_INPUT, DETECT_INPUT)
@@ -472,13 +475,23 @@ class TrackingEngine(
         detDispatchCount += 1
         val tiles = TrackingPolicy.searchTiles(w, h)
         val bodyRoi = bodyHeadRoi?.takeIf { val age = tsUs - bodyHeadTsUs; age in 0L..BODY_HEAD_TTL_US }
-        if (bodyRoi != null && detDispatchCount % 2 == 1) {
+        if (bodyRoi != null && detDispatchCount % 3 != 0) {
             return SearchPlan(bodyRoi, "body-roi")
         }
         if (tiles.isEmpty()) return SearchPlan(CropRect(0f, 0f, 1f, 1f), "full")
         val idx = tileCursor % tiles.size
         tileCursor = (tileCursor + 1) % tiles.size
         return SearchPlan(tiles[idx], "tile ${idx + 1}/${tiles.size}")
+    }
+
+    /** Called under stateLock: fresh body-head center in full-frame pixels, if usable. */
+    private fun freshBodyHeadCenterLocked(tsUs: Long, frameW: Int, frameH: Int): Pair<Float, Float>? {
+        val body = lastBody ?: return null
+        if (!body.headValid) return null
+        val roi = bodyHeadRoi ?: return null
+        val age = tsUs - bodyHeadTsUs
+        if (age !in 0L..BODY_HEAD_TTL_US) return null
+        return Pair(roi.centerX * frameW, roi.centerY * frameH)
     }
 
     // ---- Workers ----
@@ -515,6 +528,30 @@ class TrackingEngine(
                     pts[i * 2 + 1] = (fy * 255f).roundToInt().toByte()
                 }
                 val bounds = contourBounds(face, n, task.crop, task.frameW, task.frameH)
+                val bodyCenter = synchronized(stateLock) {
+                    freshBodyHeadCenterLocked(task.timestampUs, task.frameW, task.frameH)
+                }
+                val tooFarFromBody = bounds != null && bodyCenter != null && hypot(
+                    (bounds.centerX - bodyCenter.first).toDouble(),
+                    (bounds.centerY - bodyCenter.second).toDouble(),
+                ) > min(task.frameW, task.frameH) * BODY_FACE_MAX_OFFSET_FRACTION
+                if (tooFarFromBody) {
+                    // Face-like pattern far from the validated body head (e.g.
+                    // text on a T-shirt): drop the crop instead of publishing
+                    // a bogus 478-point face/pose.
+                    synchronized(stateLock) {
+                        if (!running.get() || task.session != sessionId) return
+                        locked = false
+                        lmMisses = 2
+                        crop = null
+                        lastLmMs = inferMs
+                        lmTasksCount += 1
+                        lmMissCount += 1
+                        detectorSummary = "rejected far face"
+                    }
+                    emit(task.timestampUs, faceFreshUs = null, bodyFreshUs = null, inferenceMs = inferMs)
+                    return
+                }
                 val matrix = if (mats.isPresent && mats.get().isNotEmpty()) {
                     mats.get()[0].copyOf()
                 } else {
@@ -544,6 +581,7 @@ class TrackingEngine(
                     if (!running.get() || task.session != sessionId) return
                     lastFace = data
                     lmMisses = 0
+                    locked = true
                     val newCrop = bounds?.let {
                         val box = PixelBox(it.left, it.top, it.right, it.bottom)
                         TrackingPolicy.updatedCropForFace(box, task.crop, task.frameW, task.frameH)
@@ -559,8 +597,17 @@ class TrackingEngine(
             } else {
                 synchronized(stateLock) {
                     if (!running.get() || task.session != sessionId) return
+                    locked = false
                     lmMisses += 1
-                    if (lmMisses >= 2) crop = null
+                    crop = when {
+                        // Let the temporal tracker retry the same crop once,
+                        // then widen it before falling back to a fresh scan.
+                        lmMisses == 1 -> task.crop
+                        lmMisses == 2 -> TrackingPolicy.expandCrop(
+                            task.crop, MISS_EXPAND_FACTOR, task.frameW, task.frameH,
+                        )
+                        else -> null
+                    }
                     lastLmMs = inferMs
                     lmTasksCount += 1
                     lmMissCount += 1
@@ -598,6 +645,7 @@ class TrackingEngine(
                 lmReady = true
                 synchronized(stateLock) {
                     crop = null
+                    locked = false
                     lmMisses = 2
                     lastFace = null
                 }
@@ -657,6 +705,10 @@ class TrackingEngine(
                 }
             }
             val inferMs = (SystemClock.elapsedRealtimeNanos() - startNs) / 1_000_000f
+            val bodyFilter = synchronized(stateLock) {
+                freshBodyHeadCenterLocked(task.timestampUs, task.frameW, task.frameH)
+            }
+            val maxBodyOffset = min(task.frameW, task.frameH) * BODY_FACE_MAX_OFFSET_FRACTION
             val detections = result.detections()
             var best: DetectionCandidate? = null
             for (d in detections) {
@@ -672,9 +724,16 @@ class TrackingEngine(
                     task.frameW,
                     task.frameH,
                 )
-                if (candidate != null && (best == null || candidate.score > best.score)) {
-                    best = candidate
+                if (candidate == null) continue
+                if (bodyFilter != null) {
+                    val dist = hypot(
+                        (candidate.box.centerX - bodyFilter.first).toDouble(),
+                        (candidate.box.centerY - bodyFilter.second).toDouble(),
+                    )
+                    // A face cannot be far from a freshly validated body head.
+                    if (dist > maxBodyOffset) continue
                 }
+                if (best == null || candidate.score > best.score) best = candidate
             }
             synchronized(stateLock) {
                 if (!running.get() || task.session != sessionId) return
@@ -701,6 +760,9 @@ class TrackingEngine(
                     if (apply) {
                         crop = TrackingPolicy.cropForDetection(best.box, task.frameW, task.frameH)
                         lastDetectorCropTsUs = task.timestampUs
+                        // A newly detected crop gets a fresh landmarker chance
+                        // (and one expanded retry on its first miss).
+                        lmMisses = 0
                     }
                     detectorSummary = "${task.source} box=" +
                         "${best.box.width.roundToInt()}x${best.box.height.roundToInt()}" +
@@ -807,7 +869,7 @@ class TrackingEngine(
     private fun emitBodyIfNeeded(nowUs: Long, bodyFreshUs: Long?, inferenceMs: Float) {
         val faceHealthy = synchronized(stateLock) {
             val face = lastFace
-            lmMisses == 0 && face != null && nowUs - face.timestampUs <= FACE_SKIP_BODY_US
+            locked && face != null && (nowUs - face.timestampUs) in 0L..FACE_SKIP_BODY_US
         }
         if (!faceHealthy) {
             emit(nowUs, faceFreshUs = null, bodyFreshUs = bodyFreshUs, inferenceMs = inferenceMs)
@@ -905,7 +967,7 @@ class TrackingEngine(
                     "@${(it.centerX * frameW).roundToInt()},${(it.centerY * frameH).roundToInt()}"
             } ?: "none"
             val text = "stage engine full=${frameW}x${frameH} crop=$cropText " +
-                "locked=${lmMisses == 0 && face != null} " +
+                "locked=${locked && face != null} " +
                 "det=$detTasks hit=$detHits lm=$lmTasksCount fresh=$lmFreshCount miss=$lmMissCount " +
                 "body=$bodyTasksCount hit=$bodyHitCount head=${body?.headValid == true} " +
                 "ms[det=${"%.1f".format(lastDetMs)} lm=${"%.1f".format(lastLmMs)} body=${"%.1f".format(lastBodyMs)}] " +
@@ -936,5 +998,7 @@ class TrackingEngine(
         private const val FACE_SKIP_BODY_US = 120_000L
         private const val BODY_HEAD_TTL_US = 1_000_000L
         private const val DETECT_CROP_HOLD_US = 600_000L
+        private const val MISS_EXPAND_FACTOR = 1.3f
+        private const val BODY_FACE_MAX_OFFSET_FRACTION = 0.12f
     }
 }

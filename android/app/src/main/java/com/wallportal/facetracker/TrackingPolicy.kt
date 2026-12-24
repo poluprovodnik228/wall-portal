@@ -46,7 +46,7 @@ data class DetectionCandidate(val box: PixelBox, val score: Float)
  * coordinates, because the upright stream is portrait.
  */
 object TrackingPolicy {
-    const val CROP_MARGIN = 2.2f
+    const val CROP_MARGIN = 3.2f
     const val MIN_CROP_PX = 48f
     const val MAX_CROP_FRACTION = 0.92f
     const val MIN_DETECTION_SCORE = 0.35f
@@ -177,7 +177,23 @@ object TrackingPolicy {
         }
     }
 
-    /** Detector seed around a validated body-pose head; about 2.6x head span. */
+    /**
+     * Expand a failed landmark crop before dropping it. Without this, a
+     * detector box that repeats with the same size would retry the same crop
+     * forever when a moving face is slightly clipped by its edge.
+     */
+    fun expandCrop(crop: CropRect, factor: Float, frameW: Int, frameH: Int): CropRect {
+        val minSide = min(frameW, frameH).toFloat()
+        val sidePx = (crop.width * frameW * factor)
+            .coerceIn(MIN_CROP_PX, minSide * MAX_CROP_FRACTION)
+        return centeredCrop(crop.centerX * frameW, crop.centerY * frameH, sidePx, frameW, frameH)
+    }
+
+    /**
+     * Detector seed around a validated body-pose head. BodyPoseHead's span
+     * covers only confident nose/eye/ear points and can be much smaller than
+     * the whole face, so keep a generous minimum window around the head.
+     */
     fun bodyHeadRoi(
         centerX: Float,
         centerY: Float,
@@ -190,8 +206,8 @@ object TrackingPolicy {
             return null
         }
         val minSide = min(frameW, frameH).toFloat()
-        val side = (headSpanPx * 2.6f)
-            .coerceIn(minSide * 0.10f, minSide * 0.50f)
+        val side = max(headSpanPx * 4.0f, minSide * 0.28f)
+            .coerceIn(minSide * 0.20f, minSide * 0.50f)
         return centeredCrop(centerX, centerY, side, frameW, frameH)
     }
 
