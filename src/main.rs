@@ -342,8 +342,7 @@ struct WallPortalApp {
     face_applied_session: u64,
     face_applied_sequence: Option<u32>,
     face_last_apply_ms: f32,
-    face_prev_eye: Vec3,
-    face_prev_at: Option<Instant>,
+    face_prev_capture_us: Option<u64>,
     face_last_valid_eye: Vec3,
     face_last_valid_at: Option<Instant>,
     face_last_image_x: f32,
@@ -750,8 +749,7 @@ impl WallPortalApp {
             face_applied_session: 0,
             face_applied_sequence: None,
             face_last_apply_ms: 0.0,
-            face_prev_eye: Vec3::new(0.0, 0.0, 2.0),
-            face_prev_at: None,
+            face_prev_capture_us: None,
             face_last_valid_eye: Vec3::new(0.0, 0.0, 2.0),
             face_last_valid_at: None,
             face_last_image_x: 0.5,
@@ -866,9 +864,8 @@ impl WallPortalApp {
         }
     }
 
-    /// Poll the localhost Android face tracker.  The server exposes only one
-    /// latest packet, so this can never replay a backlog; stale/invalid poses
-    /// are ignored and the view simply holds the last valid eye position.
+    /// Apply a new measurement before handling search status. In particular,
+    /// a newer miss must not hide a successful measurement from the renderer.
     fn sync_android_face(&mut self) {
         self.face_snap = self.android_face.snapshot();
         if self.tracking_source != TrackingSource::AndroidFace {
@@ -902,40 +899,29 @@ impl WallPortalApp {
         if self.face_applied_session != self.face_snap.session {
             self.face_applied_session = self.face_snap.session;
             self.face_applied_sequence = None;
-            self.face_prev_at = None;
+            self.face_last_apply_ms = 0.0;
+            self.face_prev_capture_us = None;
             self.face_last_valid_at = None;
             self.face_last_image_at = None;
             self.face_vel = Vec3::ZERO;
             self.face_body_prediction = false;
         }
-        let Some(latest) = self.face_snap.latest else {
-            return;
-        };
-        // The listener is local; 250 ms tolerates a couple of missed frames
-        // without freezing on a disconnect, while a fresh pose after a gap is
-        // accepted immediately (the fast follow filter is only ~10 ms).
-        if latest.received_at.elapsed() > Duration::from_millis(250) {
-            return;
-        }
-        let packet = latest.packet;
-        if self.face_applied_sequence == Some(packet.sequence) {
-            return;
-        }
-        if packet.pose_valid() {
+        let now = Instant::now();
+        if let Some(latest) = self.face_snap.unconsumed_pose(self.face_applied_sequence, now) {
+            let packet = latest.packet;
             self.face_applied_sequence = Some(packet.sequence);
-            self.face_last_apply_ms = latest.received_at.elapsed().as_secs_f32() * 1000.0;
-            self.last_phone_pose = Some(Instant::now());
+            self.face_last_apply_ms = now.duration_since(latest.received_at).as_secs_f32() * 1000.0;
+            self.last_phone_pose = Some(latest.received_at);
             // Face tracking is absolute metres in wall coordinates, already
             // smoothed on the phone only lightly; use the same fast follow path
             // as marker poses and never apply the relative-source sensitivity.
             self.pose_fast = true;
             self.poses_window = self.poses_window.saturating_add(1);
             let new_eye = Vec3::new(packet.x, packet.y, packet.z);
-            let now = Instant::now();
-            if let Some(prev_at) = self.face_prev_at {
-                let dt = now.duration_since(prev_at).as_secs_f32();
+            if let Some(prev_capture_us) = self.face_prev_capture_us {
+                let dt = packet.capture_ts_us.saturating_sub(prev_capture_us) as f32 * 0.000_001;
                 if (0.015..=0.6).contains(&dt) {
-                    let vel = (new_eye - self.face_prev_eye) / dt;
+                    let vel = (new_eye - self.face_last_valid_eye) / dt;
                     if vel.is_finite() {
                         let clamped = Vec3::new(
                             vel.x.clamp(-0.8, 0.8),
@@ -946,12 +932,13 @@ impl WallPortalApp {
                         // velocity and must not turn into a visible drift.
                         self.face_vel = self.face_vel.lerp(clamped, 0.2);
                     }
+                } else {
+                    self.face_vel = Vec3::ZERO;
                 }
             }
-            self.face_prev_eye = new_eye;
-            self.face_prev_at = Some(now);
+            self.face_prev_capture_us = Some(packet.capture_ts_us);
             self.face_last_valid_eye = new_eye;
-            self.face_last_valid_at = Some(now);
+            self.face_last_valid_at = Some(latest.received_at);
             if packet.yaw.is_finite()
                 && packet.pitch.is_finite()
                 && (0.0..=1.0).contains(&packet.yaw)
@@ -959,25 +946,44 @@ impl WallPortalApp {
             {
                 self.face_last_image_x = packet.yaw;
                 self.face_last_image_y = packet.pitch;
-                self.face_last_image_at = Some(now);
+                self.face_last_image_at = Some(latest.received_at);
+            } else {
+                self.face_last_image_at = None;
             }
             self.face_body_prediction = false;
             self.target_eye = new_eye;
-        } else if packet.body_valid() {
+            return;
+        }
+
+        let Some(latest) = self.face_snap.latest else {
+            if self.face_body_prediction {
+                self.face_body_prediction = false;
+                self.target_eye = self.face_last_valid_eye;
+            }
+            return;
+        };
+        let packet = latest.packet;
+        if self.face_applied_sequence == Some(packet.sequence) {
+            return;
+        }
+        if latest.is_fresh_at(now) && packet.body_valid() {
             // A validated pose head gives a coarse 2D head center. Move the
             // last eye ray by the image-space delta from the last face while
             // retaining its depth; never let hand/hip points steer the aim.
-            self.face_applied_sequence = Some(packet.sequence);
             let recent_face = self
                 .face_last_valid_at
                 .is_some_and(|t| t.elapsed() <= Duration::from_millis(2000));
             let recent_image = self
                 .face_last_image_at
                 .is_some_and(|t| t.elapsed() <= Duration::from_millis(2000));
-            if recent_face && recent_image && packet.body_head_valid()
-                && packet.roll >= 0.5
-                && packet.yaw.is_finite()
-                && packet.pitch.is_finite()
+            if recent_face
+                && recent_image
+                && packet.calibrated()
+                && packet.body_head_valid()
+                && self.face_prev_capture_us.is_some_and(|ts| packet.capture_ts_us >= ts)
+                && (0.5..=1.0).contains(&packet.roll)
+                && (0.0..=1.0).contains(&packet.yaw)
+                && (0.0..=1.0).contains(&packet.pitch)
             {
                 let approx = approximate_eye_from_body_head(
                     self.face_last_valid_eye,
@@ -1322,8 +1328,16 @@ impl WallPortalApp {
                         )
                     })
                     .unwrap_or((-1.0, -1.0, -1.0));
+                let (face_status, face_flags) = self.face_snap.latest.map_or(("no_packet", 0), |p| {
+                    let status = if !p.is_fresh_at(now) {
+                        "stale"
+                    } else {
+                        p.packet.pose_rejection().unwrap_or("usable")
+                    };
+                    (status, p.packet.flags)
+                });
                 eprintln!(
-                    "[diag] fps={} avg={:.1} scale={:.2} rt={}x{} radius={:.0} locked={} world={:?} phones={} poses={}/s eye=({:.2},{:.2},{:.2}) src={} face_conn={} face_age_ms={:.1} face_c2s_ms={:.1} face_inf_ms={:.1}",
+                    "[diag] fps={} avg={:.1} scale={:.2} rt={}x{} radius={:.0} locked={} world={:?} phones={} poses={}/s eye=({:.2},{:.2},{:.2}) src={} face_conn={} face_age_ms={:.1} face_c2s_ms={:.1} face_inf_ms={:.1} face_status={} face_flags={:#x} face_apply_ms={:.1} face_body_aim={}",
                     self.fps_display,
                     self.fps_avg,
                     self.render_scale,
@@ -1341,7 +1355,11 @@ impl WallPortalApp {
                     self.face_snap.connected,
                     face_age_ms,
                     face_c2s_ms,
-                    face_inf_ms
+                    face_inf_ms,
+                    face_status,
+                    face_flags,
+                    self.face_last_apply_ms,
+                    self.face_body_prediction
                 );
             }
         }
@@ -2571,8 +2589,9 @@ impl WallPortalApp {
                                         self.face_applied_sequence = None;
                                         self.face_applied_session = self.face_snap.session;
                                         self.face_last_apply_ms = 0.0;
-                                        self.face_prev_at = None;
+                                        self.face_prev_capture_us = None;
                                         self.face_last_valid_at = None;
+                                        self.face_last_image_at = None;
                                         self.face_vel = Vec3::ZERO;
                                         self.face_body_prediction = false;
                                     }
@@ -2661,6 +2680,8 @@ impl WallPortalApp {
                                             let age_ms = latest.received_at.elapsed().as_secs_f32() * 1000.0;
                                             let face_txt = if p.face_valid() {
                                                 "лицо найдено"
+                                            } else if p.face_measured() {
+                                                "лицо найдено · 3D отклонена"
                                             } else if p.body_valid() {
                                                 if p.position_held() {
                                                     if p.body_head_valid() {
@@ -2819,6 +2840,8 @@ impl WallPortalApp {
                     let p = latest.packet;
                     let mode = if p.face_valid() {
                         "лицо"
+                    } else if p.face_measured() {
+                        "лицо · 3D отклонена"
                     } else if p.body_valid() {
                         if p.position_held() {
                             if p.body_head_valid() {

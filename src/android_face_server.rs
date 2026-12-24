@@ -1,13 +1,12 @@
 //! Localhost transport for the native Android face tracker.
 //!
 //! The phone connects over `adb reverse tcp:3445 tcp:3445` and sends small
-//! versioned binary frames.  Poses are stored in a single latest-value slot:
-//! there is no per-pose queue, so a slow renderer can never replay a backlog
-//! of stale head positions.
+//! versioned binary frames. The latest status and latest usable measurement
+//! have separate slots; a slow renderer never replays a pose backlog.
 
 use std::fmt;
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -155,14 +154,32 @@ impl FacePosePacket {
     /// calibrated and all values are finite and inside Wall Portal's physical
     /// eye bounds.
     pub fn pose_valid(&self) -> bool {
-        self.face_valid()
-            && self.calibrated()
-            && self.x.is_finite()
-            && self.y.is_finite()
-            && self.z.is_finite()
-            && (-5.0..=5.0).contains(&self.x)
-            && (-5.0..=5.0).contains(&self.y)
-            && (0.35..=10.0).contains(&self.z)
+        self.pose_rejection().is_none()
+    }
+
+    pub fn pose_rejection(&self) -> Option<&'static str> {
+        if self.position_held() {
+            Some("held")
+        } else if self.position_predicted() {
+            Some("predicted")
+        } else if !self.face_valid() {
+            Some(if self.face_measured() {
+                "android_geometry"
+            } else {
+                "no_face"
+            })
+        } else if !self.calibrated() {
+            Some("uncalibrated")
+        } else if ![self.x, self.y, self.z].iter().all(|v| v.is_finite()) {
+            Some("nonfinite")
+        } else if !(-5.0..=5.0).contains(&self.x)
+            || !(-5.0..=5.0).contains(&self.y)
+            || !(0.35..=10.0).contains(&self.z)
+        {
+            Some("outside_bounds")
+        } else {
+            None
+        }
     }
 
     pub fn capture_to_send_ms(&self) -> Option<f32> {
@@ -497,6 +514,12 @@ pub struct FacePoseSnapshot {
     pub received_at: Instant,
 }
 
+impl FacePoseSnapshot {
+    pub fn is_fresh_at(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.received_at) <= Duration::from_millis(250)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct FaceDebugSnapshot {
     pub packet: FaceDebugPacket,
@@ -518,6 +541,7 @@ pub struct FaceSnapshot {
     /// tracking after the Android app reconnects or restarts.
     pub session: u64,
     pub latest: Option<FacePoseSnapshot>,
+    latest_valid: Option<FacePoseSnapshot>,
     /// Latest face-mesh skeleton, sent at ~12 Hz for the laptop debug overlay.
     pub debug: Option<FaceDebugSnapshot>,
     /// Recent debug packets so the preview can pick the skeleton captured at
@@ -533,6 +557,11 @@ pub struct FaceSnapshot {
 }
 
 impl FaceSnapshot {
+    pub fn unconsumed_pose(&self, applied: Option<u32>, now: Instant) -> Option<FacePoseSnapshot> {
+        self.latest_valid
+            .filter(|p| applied != Some(p.packet.sequence) && p.is_fresh_at(now))
+    }
+
     /// Debug overlay captured at the same timestamp as the displayed preview
     /// frame. If no preview is available, keep the latest overlay so the
     /// standalone debug monitor still works.
@@ -565,7 +594,9 @@ fn select_debug_for_capture<'a>(
 struct FaceState {
     connections: usize,
     session: u64,
+    active_connection: bool,
     latest: Option<FacePoseSnapshot>,
+    latest_valid: Option<FacePoseSnapshot>,
     debug: Option<FaceDebugSnapshot>,
     debug_history: Vec<FaceDebugSnapshot>,
     preview: Option<FacePreviewSnapshot>,
@@ -573,6 +604,16 @@ struct FaceState {
     rejected: u64,
     duplicates: u64,
     listener_error: Option<String>,
+}
+
+impl FaceState {
+    fn clear_samples(&mut self) {
+        self.latest = None;
+        self.latest_valid = None;
+        self.debug = None;
+        self.debug_history.clear();
+        self.preview = None;
+    }
 }
 
 struct FaceShared {
@@ -597,9 +638,10 @@ impl FaceShared {
         FaceSnapshot {
             port: self.port,
             connections: st.connections,
-            connected: st.connections > 0,
+            connected: st.active_connection,
             session: st.session,
             latest: st.latest,
+            latest_valid: st.latest_valid,
             debug: st.debug.clone(),
             debug_history: st.debug_history.clone(),
             preview: st.preview.clone(),
@@ -694,32 +736,29 @@ fn run_server(std_listener: std::net::TcpListener, shared: Arc<FaceShared>) {
         loop {
             match listener.accept().await {
                 Ok((stream, _peer)) => {
-                    let accepted = {
+                    let session = {
                         let mut st = shared.lock();
                         if st.connections >= MAX_CONNECTIONS {
-                            false
+                            None
                         } else {
                             st.connections += 1;
                             st.session = st.session.wrapping_add(1);
-                            // Keep the latest slot clear at session boundary;
-                            // a reconnect must not briefly apply a stale pose.
-                            st.latest = None;
-                            st.debug = None;
-                            st.debug_history.clear();
-                            st.preview = None;
-                            true
+                            st.active_connection = true;
+                            st.clear_samples();
+                            Some(st.session)
                         }
                     };
-                    if !accepted {
+                    let Some(session) = session else {
                         drop(stream);
                         continue;
-                    }
+                    };
                     let conn_shared = shared.clone();
                     tokio::spawn(async move {
                         let _guard = ConnectionGuard {
                             shared: conn_shared.clone(),
+                            session,
                         };
-                        handle_connection(stream, conn_shared).await;
+                        handle_connection(stream, conn_shared, session).await;
                     });
                 }
                 Err(e) => {
@@ -734,24 +773,21 @@ fn run_server(std_listener: std::net::TcpListener, shared: Arc<FaceShared>) {
 
 struct ConnectionGuard {
     shared: Arc<FaceShared>,
+    session: u64,
 }
 
 impl Drop for ConnectionGuard {
     fn drop(&mut self) {
         let mut st = self.shared.lock();
         st.connections = st.connections.saturating_sub(1);
-        if st.connections == 0 {
-            // A disconnected phone has no current head pose; the app holds
-            // the view instead of using the last packet forever.
-            st.latest = None;
-            st.debug = None;
-            st.debug_history.clear();
-            st.preview = None;
+        if st.session == self.session {
+            st.active_connection = false;
+            st.clear_samples();
         }
     }
 }
 
-async fn handle_connection(mut stream: TcpStream, shared: Arc<FaceShared>) {
+async fn handle_connection(mut stream: TcpStream, shared: Arc<FaceShared>, session: u64) {
     if let Err(e) = stream.set_nodelay(true) {
         eprintln!("[android-face] set_nodelay failed: {e}");
     }
@@ -814,11 +850,16 @@ async fn handle_connection(mut stream: TcpStream, shared: Arc<FaceShared>) {
                 last_sequence = Some(packet.sequence);
                 let received_at = Instant::now();
                 let mut st = shared.lock();
+                // A reconnect may overlap the old socket's final packets.
+                if st.session != session {
+                    continue;
+                }
                 st.packets_received += 1;
-                st.latest = Some(FacePoseSnapshot {
-                    packet,
-                    received_at,
-                });
+                let sample = FacePoseSnapshot { packet, received_at };
+                st.latest = Some(sample);
+                if packet.pose_valid() {
+                    st.latest_valid = Some(sample);
+                }
             }
             FaceFrame::Ping {
                 sequence,
@@ -843,6 +884,9 @@ async fn handle_connection(mut stream: TcpStream, shared: Arc<FaceShared>) {
                 last_debug_sequence = Some(packet.sequence);
                 let received_at = Instant::now();
                 let mut st = shared.lock();
+                if st.session != session {
+                    continue;
+                }
                 let snapshot = FaceDebugSnapshot {
                     packet,
                     received_at,
@@ -863,6 +907,9 @@ async fn handle_connection(mut stream: TcpStream, shared: Arc<FaceShared>) {
                 last_preview_sequence = Some(packet.sequence);
                 let received_at = Instant::now();
                 let mut st = shared.lock();
+                if st.session != session {
+                    continue;
+                }
                 st.preview = Some(FacePreviewSnapshot {
                     packet,
                     received_at,
@@ -1015,19 +1062,25 @@ mod tests {
 
         let mut lost = good;
         lost.flags = FLAG_CALIBRATED;
-        assert!(!lost.pose_valid());
+        assert_eq!(lost.pose_rejection(), Some("no_face"));
+        lost.flags |= FLAG_FACE_MEASURED;
+        assert_eq!(lost.pose_rejection(), Some("android_geometry"));
+        lost.flags = good.flags | FLAG_POSITION_HELD;
+        assert_eq!(lost.pose_rejection(), Some("held"));
+        lost.flags = good.flags | FLAG_POSITION_PREDICTED;
+        assert_eq!(lost.pose_rejection(), Some("predicted"));
 
         let mut uncalibrated = good;
         uncalibrated.flags = FLAG_FACE_VALID;
-        assert!(!uncalibrated.pose_valid());
+        assert_eq!(uncalibrated.pose_rejection(), Some("uncalibrated"));
 
         let mut nan = good;
         nan.z = f32::NAN;
-        assert!(!nan.pose_valid());
+        assert_eq!(nan.pose_rejection(), Some("nonfinite"));
 
         let mut far = good;
         far.z = 20.0;
-        assert!(!far.pose_valid());
+        assert_eq!(far.pose_rejection(), Some("outside_bounds"));
 
         let mut bad_clock = good;
         bad_clock.send_ts_us = bad_clock.capture_ts_us - 1;
@@ -1081,7 +1134,7 @@ mod tests {
     }
 
     #[test]
-    fn server_keeps_only_latest_pose_and_handles_reconnect() {
+    fn server_retains_valid_measurement_across_misses_and_clears_on_reconnect() {
         let server = AndroidFaceServer::spawn(0);
         assert!(server.port() > 0);
         let addr = format!("127.0.0.1:{}", server.port());
@@ -1100,23 +1153,14 @@ mod tests {
         old.sequence = 2;
         old.x = 4.0;
         stream.write_all(&encode_pose(&old)).unwrap();
+        let miss = FacePosePacket {
+            sequence: 4,
+            flags: FLAG_CALIBRATED,
+            ..sample_pose()
+        };
+        stream.write_all(&encode_pose(&miss)).unwrap();
 
-        let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            let snap = server.snapshot();
-            if let Some(latest) = snap.latest {
-                if latest.packet.sequence == 3 {
-                    assert_eq!(latest.packet.x, 0.3);
-                    assert_eq!(snap.duplicates, 1);
-                    assert!(snap.connected);
-                    break;
-                }
-            }
-            assert!(Instant::now() < deadline, "server did not receive latest pose");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-
-        // Ping must get a binary pong echoing our timestamps.
+        // Ping also puts a barrier after all previous packets on the socket.
         stream.write_all(&encode_ping(11, 555_000)).unwrap();
         let mut reply = [0u8; 28];
         stream.read_exact(&mut reply).unwrap();
@@ -1133,34 +1177,49 @@ mod tests {
             }
             _ => panic!("expected pong"),
         }
+        let snap = server.snapshot();
+        assert_eq!(snap.latest.unwrap().packet, miss);
+        assert_eq!(snap.duplicates, 1);
+        assert!(snap.connected);
+        let valid = snap.latest_valid.unwrap();
+        assert_eq!(valid.packet.sequence, 3);
+        assert_eq!(valid.packet.x, 0.3);
+        assert!(snap.unconsumed_pose(None, valid.received_at).is_some());
+        assert!(snap.unconsumed_pose(Some(3), valid.received_at).is_none());
+        assert!(snap
+            .unconsumed_pose(None, valid.received_at + Duration::from_millis(251))
+            .is_none());
 
-        drop(stream);
+        // A reconnect while the old socket is still open must not mix sessions.
+        let mut stream2 = std::net::TcpStream::connect(&addr).unwrap();
+        stream2.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let pose = FacePosePacket { sequence: 1, ..miss };
+        stream2.write_all(&encode_pose(&pose)).unwrap();
+        stream2.write_all(&encode_ping(12, 0)).unwrap();
+        stream2.read_exact(&mut reply).unwrap();
+        let reconnected = server.snapshot();
+        assert_ne!(reconnected.session, snap.session);
+        assert_eq!(reconnected.latest.unwrap().packet, pose);
+        assert!(reconnected.latest_valid.is_none());
+
+        let late = FacePosePacket { sequence: 5, ..sample_pose() };
+        stream.write_all(&encode_pose(&late)).unwrap();
+        stream.write_all(&encode_ping(13, 0)).unwrap();
+        stream.read_exact(&mut reply).unwrap();
+        let after_late = server.snapshot();
+        assert_eq!(after_late.latest.unwrap().packet, pose);
+        assert!(after_late.latest_valid.is_none());
+
+        drop(stream2);
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
             let snap = server.snapshot();
-            if !snap.connected && snap.latest.is_none() {
+            if !snap.connected {
+                assert!(snap.latest.is_none());
+                assert!(snap.latest_valid.is_none());
                 break;
             }
             assert!(Instant::now() < deadline, "disconnect was not observed");
-            std::thread::sleep(Duration::from_millis(10));
-        }
-
-        // A reconnect starts a new session and accepts sequence 1 again.
-        let mut stream2 = std::net::TcpStream::connect(&addr).unwrap();
-        let mut pose = sample_pose();
-        pose.sequence = 1;
-        pose.x = -0.4;
-        stream2.write_all(&encode_pose(&pose)).unwrap();
-        let deadline = Instant::now() + Duration::from_secs(2);
-        loop {
-            let snap = server.snapshot();
-            if let Some(latest) = snap.latest {
-                if latest.packet.sequence == 1 {
-                    assert_eq!(latest.packet.x, -0.4);
-                    break;
-                }
-            }
-            assert!(Instant::now() < deadline, "reconnect pose was not received");
             std::thread::sleep(Duration::from_millis(10));
         }
     }
