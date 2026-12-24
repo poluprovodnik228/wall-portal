@@ -104,6 +104,8 @@ object RoiMath {
     /**
      * Square crop around [bounds] with a margin multiplier. The side is kept
      * inside the frame and never below [minCropFraction] of the short side.
+     * When [previousSide] is supplied, limit sudden crop resizes so a tighter
+     * mesh bound cannot collapse the input and reset temporal tracking.
      */
     fun roiFromBounds(
         bounds: FaceBoundsPx,
@@ -111,13 +113,19 @@ object RoiMath {
         fullH: Int,
         margin: Float,
         minCropFraction: Float,
+        previousSide: Int? = null,
     ): FaceRoi? {
         if (fullW < 16 || fullH < 16) return null
         val minSide = minOf(fullW, fullH)
         val minCrop = max(minSide * minCropFraction, 32f)
         val wanted = max(bounds.width, bounds.height) * margin
-        val side = wanted.coerceAtLeast(minCrop).coerceAtMost(minSide.toFloat())
+        var side = wanted.coerceAtLeast(minCrop).coerceAtMost(minSide.toFloat())
             .roundToInt().coerceAtLeast(16).coerceAtMost(minSide)
+        if (previousSide != null && previousSide > 0) {
+            val lower = (previousSide * 0.65f).roundToInt().coerceAtLeast(16)
+            val upper = (previousSide * 1.35f).roundToInt().coerceAtMost(minSide)
+            side = side.coerceIn(lower, upper.coerceAtLeast(lower))
+        }
         if (side > fullW || side > fullH) return null
         val cx = bounds.centerX.coerceIn(0f, fullW.toFloat())
         val cy = bounds.centerY.coerceIn(0f, fullH.toFloat())

@@ -53,6 +53,19 @@ class RoiMathTest {
     }
 
     @Test
+    fun cropResizeIsLimitedBetweenConsecutiveMeshResults() {
+        val tiny = FaceBoundsPx(left = 240f, top = 630f, right = 281f, bottom = 670f)
+        val shrunk = RoiMath.roiFromBounds(tiny, 720, 1280, 1.7f, 0.18f, previousSide = 267)!!
+        assertEquals(174, shrunk.side)
+
+        val large = FaceBoundsPx(left = 60f, top = 250f, right = 660f, bottom = 850f)
+        val grown = RoiMath.roiFromBounds(large, 720, 1280, 2.0f, 0.18f, previousSide = 200)!!
+        assertEquals(270, grown.side)
+        val capped = RoiMath.roiFromBounds(large, 720, 1280, 2.0f, 0.18f, previousSide = 700)!!
+        assertEquals(720, capped.side)
+    }
+
+    @Test
     fun marginGrowsWithFaceMotionAndMisses() {
         val slow = RoiMath.adaptiveMargin(speedPxPerSec = 0f, faceSize = 100f)
         val medium = RoiMath.adaptiveMargin(speedPxPerSec = 250f, faceSize = 100f)

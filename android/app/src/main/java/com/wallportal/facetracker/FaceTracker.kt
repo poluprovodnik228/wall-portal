@@ -827,6 +827,7 @@ class FaceTracker(
                             fullH,
                             roiMargin,
                             MIN_CROP_FRACTION,
+                            previousSide = crop?.side,
                         )
                     }
                     if (nextCrop != null) {
