@@ -386,6 +386,7 @@ class FaceTracker(
         roi: DetRoi,
         margin: Float,
         nowMs: Long,
+        ignoreReference: Boolean = false,
     ): DetectionOutcome {
         val scaleX = roi.width.toFloat() / detWidth.coerceAtLeast(1)
         val scaleY = roi.height.toFloat() / detHeight.coerceAtLeast(1)
@@ -414,7 +415,7 @@ class FaceTracker(
             return DetectionOutcome(null, summary, rejectedByDistance = false)
         }
 
-        val ref = if (!ReacquisitionPolicy.isGlobalSearch(consecutiveMisses)) {
+        val ref = if (!ignoreReference && !ReacquisitionPolicy.isGlobalSearch(consecutiveMisses)) {
             lastGood?.takeIf { nowMs - lastGoodMs <= FACE_REFERENCE_MS }
                 ?: activeCrop?.let { c -> HeldFace(ByteArray(0), null, 1f, c.centerX, c.centerY) }
         } else {
@@ -658,16 +659,27 @@ class FaceTracker(
                 ReacquisitionPolicy.shouldTryBodyCrop(
                     consecutiveMisses, frame.timestampUs, bodyUs, lastBodyCropAttemptUs, previousCropWasBody,
                 )
-            previousCropWasBody = useBodyCrop
-            val needDetection = !useBodyCrop && inputMode != FaceInputMode.FULL_VIDEO && (crop == null ||
-                lastDetectMs == 0L || nowMs - lastDetectMs >= ReacquisitionPolicy.detectorIntervalMs(consecutiveMisses))
-            if (useBodyCrop && headCrop != null) {
-                crop = headCrop
+            val bodyRoi = if (useBodyCrop && headCrop != null) {
                 lastBodyCropAttemptUs = bodyUs
-                stageBox = "body-roi=${headCrop.side}@${headCrop.x0},${headCrop.y0}"
-            } else if (needDetection) {
+                RoiMath.roiFromCenter(
+                    headCrop.centerX,
+                    headCrop.centerY,
+                    headCrop.side.toFloat(),
+                    fullW,
+                    fullH,
+                    margin = 1.35f,
+                    minCropFraction = 0f,
+                )
+            } else {
+                null
+            }
+            previousCropWasBody = bodyRoi != null
+            val needDetection = inputMode != FaceInputMode.FULL_VIDEO && (bodyRoi != null || crop == null ||
+                lastDetectMs == 0L || nowMs - lastDetectMs >= ReacquisitionPolicy.detectorIntervalMs(consecutiveMisses))
+            if (needDetection) {
                 val detStart = SystemClock.elapsedRealtimeNanos()
-                val roi = chooseDetectorRoi(fullW, fullH, crop, nowMs)
+                val roi = bodyRoi?.let { DetRoi(it.x0, it.y0, it.side, it.side) }
+                    ?: chooseDetectorRoi(fullW, fullH, crop, nowMs)
                 val roiBitmap = if (roi.x == 0 && roi.y == 0 && roi.width == fullW && roi.height == fullH) {
                     bitmap
                 } else {
@@ -698,24 +710,27 @@ class FaceTracker(
                 }
                 detMs = (SystemClock.elapsedRealtimeNanos() - detStart) / 1_000_000f
                 lastDetectMs = nowMs
-                val outcome = chooseDetection(detections, detW, detH, roi, roiMargin, nowMs)
+                val outcome = chooseDetection(
+                    detections, detW, detH, roi, roiMargin, nowMs, ignoreReference = bodyRoi != null,
+                )
                 val choice = outcome.choice
                 if (outcome.rejectedByDistance) {
                     diagnostics.record(TrackingLossReason.DETECTION_REJECTED_BY_DISTANCE)
                 } else if (detections.isEmpty()) {
                     diagnostics.record(TrackingLossReason.NO_DETECTION)
                 }
+                val source = if (bodyRoi != null) "body-" else ""
                 if (choice != null) {
                     crop = choice.crop
                     activeCrop = crop
-                    stageBox = "roi=${roi.x},${roi.y},${roi.width} det=${detW}x$detH " +
+                    stageBox = "${source}roi=${roi.x},${roi.y},${roi.width} det=${detW}x$detH " +
                         "sel=${choice.crop.centerX.toInt()},${choice.crop.centerY.toInt()} " +
                         "s=${"%.2f".format(choice.crop.score)} side=${choice.crop.side} all=[${choice.summary}]"
                 } else if (crop == null) {
-                    stageBox = "roi=${roi.x},${roi.y},${roi.width} det=${detW}x$detH " +
+                    stageBox = "${source}roi=${roi.x},${roi.y},${roi.width} det=${detW}x$detH " +
                         "dets=${detections.size} no-face [${outcome.summary}]"
                 } else {
-                    stageBox = "roi=${roi.x},${roi.y},${roi.width} det=${detW}x$detH " +
+                    stageBox = "${source}roi=${roi.x},${roi.y},${roi.width} det=${detW}x$detH " +
                         "dets=${detections.size} keep-crop [${outcome.summary}]"
                 }
             } else {
