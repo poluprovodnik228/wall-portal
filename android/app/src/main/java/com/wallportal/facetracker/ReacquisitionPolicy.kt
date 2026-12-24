@@ -35,12 +35,22 @@ object ReacquisitionPolicy {
         else -> 0L
     }
 
-    /** Use a full-frame detector pass periodically during acquisition. */
-    fun shouldScanFullFrame(attempt: Int): Boolean = attempt % 4 == 0
+    /** Six overlapping squares plus one full-frame pass per global search cycle. */
+    const val SEARCH_COLUMNS = 2
+    const val SEARCH_ROWS = 3
+    const val SEARCH_TILES = SEARCH_COLUMNS * SEARCH_ROWS
 
-    /** Cycle top, middle and bottom before the next full-frame scan. */
-    fun bandIndex(attempt: Int): Int {
-        val slot = if (attempt <= 0) 0 else (attempt - 1) % 4
-        return if (slot <= 2) slot else 0
+    /** Use a full-frame detector pass periodically during acquisition. */
+    fun shouldScanFullFrame(attempt: Int): Boolean =
+        attempt <= 0 || attempt % (SEARCH_TILES + 1) == 0
+
+    /** Order tiles row by row: upper, middle, lower, then repeat. */
+    fun tileIndex(attempt: Int): Int {
+        if (attempt <= 0) return 0
+        return ((attempt - 1) % (SEARCH_TILES + 1)).coerceAtMost(SEARCH_TILES - 1)
     }
+
+    fun tileColumn(attempt: Int): Int = tileIndex(attempt) % SEARCH_COLUMNS
+
+    fun tileRow(attempt: Int): Int = tileIndex(attempt) / SEARCH_COLUMNS
 }

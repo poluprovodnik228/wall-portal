@@ -545,21 +545,24 @@ class FaceTracker(
             }
         }
         if (fullW == fullH) return DetRoi(0, 0, fullW, fullH)
-        // Global acquisition alternates the full frame with three overlapping
-        // square bands so a small distant face is not crushed by downscaling a
-        // tall portrait frame to the detector's max input side.
+        // Global acquisition cycles overlapping 62% tiles so a distant face
+        // occupies more of the fixed-size detector input, plus a full frame.
         acquisitionAttempts += 1
         if (ReacquisitionPolicy.shouldScanFullFrame(acquisitionAttempts)) {
             return DetRoi(0, 0, fullW, fullH)
         }
-        val band = ReacquisitionPolicy.bandIndex(acquisitionAttempts)
-        val maxY = (fullH - minSide).coerceAtLeast(0)
-        val y0 = when (band) {
+        val tileSide = (minSide * 0.62f).roundToInt().coerceAtLeast(64).coerceAtMost(minSide)
+        val maxX = (fullW - tileSide).coerceAtLeast(0)
+        val maxY = (fullH - tileSide).coerceAtLeast(0)
+        val col = ReacquisitionPolicy.tileColumn(acquisitionAttempts)
+        val row = ReacquisitionPolicy.tileRow(acquisitionAttempts)
+        val x0 = if (maxX == 0) 0 else col * maxX
+        val y0 = when (row) {
             0 -> 0
             1 -> maxY / 2
             else -> maxY
         }
-        return DetRoi(0, y0, minSide, minSide)
+        return DetRoi(x0, y0, tileSide, tileSide)
     }
 
     private fun processNext() {

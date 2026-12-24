@@ -34,16 +34,24 @@ class ReacquisitionPolicyTest {
     }
 
     @Test
-    fun acquisitionAlternatesFullFrameAndOverlappingBands() {
+    fun acquisitionCyclesOverlappingTilesThenFullFrame() {
         assertTrue(ReacquisitionPolicy.shouldScanFullFrame(0))
-        assertTrue(ReacquisitionPolicy.shouldScanFullFrame(8))
         assertFalse(ReacquisitionPolicy.shouldScanFullFrame(1))
-        assertEquals(0, ReacquisitionPolicy.bandIndex(1))
-        assertEquals(1, ReacquisitionPolicy.bandIndex(2))
-        assertEquals(2, ReacquisitionPolicy.bandIndex(3))
-        assertEquals(0, ReacquisitionPolicy.bandIndex(5))
-        assertEquals(1, ReacquisitionPolicy.bandIndex(6))
-        assertEquals(2, ReacquisitionPolicy.bandIndex(7))
-        assertEquals(0, ReacquisitionPolicy.bandIndex(9))
+        assertTrue(ReacquisitionPolicy.shouldScanFullFrame(7))
+        assertTrue(ReacquisitionPolicy.shouldScanFullFrame(14))
+        assertEquals(0, ReacquisitionPolicy.tileColumn(1))
+        assertEquals(0, ReacquisitionPolicy.tileRow(1))
+        assertEquals(1, ReacquisitionPolicy.tileColumn(2))
+        assertEquals(0, ReacquisitionPolicy.tileRow(2))
+        assertEquals(0, ReacquisitionPolicy.tileColumn(3))
+        assertEquals(1, ReacquisitionPolicy.tileRow(3))
+        assertEquals(1, ReacquisitionPolicy.tileColumn(4))
+        assertEquals(1, ReacquisitionPolicy.tileRow(4))
+        assertEquals(0, ReacquisitionPolicy.tileColumn(5))
+        assertEquals(2, ReacquisitionPolicy.tileRow(5))
+        assertEquals(1, ReacquisitionPolicy.tileColumn(6))
+        assertEquals(2, ReacquisitionPolicy.tileRow(6))
+        assertEquals(0, ReacquisitionPolicy.tileColumn(8))
+        assertEquals(0, ReacquisitionPolicy.tileRow(8))
     }
 }
