@@ -32,6 +32,9 @@ fn default_foreground_margin_m() -> f32 {
 fn default_min_head_px() -> u32 {
     80
 }
+fn default_auto_tilt() -> bool {
+    true
+}
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct KinectConfig {
@@ -71,6 +74,8 @@ pub struct KinectConfig {
     pub led_mode: u8,
     #[serde(default)]
     pub tilt_deg: Option<f32>,
+    #[serde(default = "default_auto_tilt")]
+    pub auto_tilt: bool,
 }
 
 impl Default for KinectConfig {
@@ -94,6 +99,7 @@ impl Default for KinectConfig {
             preview_rgb: false,
             led_mode: 0,
             tilt_deg: None,
+            auto_tilt: true,
         }
     }
 }
@@ -137,6 +143,7 @@ impl KinectConfig {
                 .tilt_deg
                 .filter(|v| v.is_finite())
                 .map(|v| v.clamp(-31.0, 31.0)),
+            auto_tilt: self.auto_tilt,
         }
     }
 }
@@ -716,6 +723,9 @@ fn capture_loop(
         let mut last_tilt: Option<f32> = None;
         let mut current_tilt: Option<f32> = None;
         let mut current_accel: Option<[f32; 3]> = None;
+        let mut last_head_err: Option<f32> = None;
+        let mut last_head_at: Option<Instant> = None;
+        let mut auto_target: Option<f32> = None;
         while !stop.load(Ordering::Relaxed) {
             let rc = unsafe { (api.process_events)(fctx) };
             if rc < 0 {
@@ -733,15 +743,6 @@ fn capture_loop(
                         let _ = unsafe { (api.set_led)(dev, cfg.led_mode as c_int) };
                         last_led = Some(cfg.led_mode);
                     }
-                    if let Some(t) = cfg.tilt_deg {
-                        if last_tilt
-                            .map(|prev| (prev - t).abs() > 0.05)
-                            .unwrap_or(true)
-                        {
-                            let _ = unsafe { (api.set_tilt_degs)(dev, t as f64) };
-                            last_tilt = Some(t);
-                        }
-                    }
                     if unsafe { (api.update_tilt_state)(dev) } >= 0 {
                         let st_ptr = unsafe { (api.get_tilt_state)(dev) };
                         if !st_ptr.is_null() {
@@ -756,6 +757,43 @@ fn capture_loop(
                             if ax.is_finite() && ay.is_finite() && az.is_finite() {
                                 current_accel = Some([ax as f32, ay as f32, az as f32]);
                             }
+                        }
+                    }
+                    let tilt_command = if cfg.auto_tilt {
+                        match (last_head_err, last_head_at) {
+                            (Some(err), Some(at))
+                                if at.elapsed() <= Duration::from_millis(800) =>
+                            {
+                                let delta = auto_tilt_delta(err);
+                                if delta.abs() > 0.001 {
+                                    let base = current_tilt
+                                        .or(auto_target)
+                                        .or(last_tilt)
+                                        .unwrap_or(0.0);
+                                    let target = (base + delta).clamp(-30.0, 30.0);
+                                    auto_target = Some(target);
+                                    Some(target)
+                                } else {
+                                    None
+                                }
+                            }
+                            _ => None,
+                        }
+                    } else {
+                        auto_target = None;
+                        cfg.tilt_deg
+                    };
+                    if let Some(t) = tilt_command {
+                        let send = if cfg.auto_tilt {
+                            true
+                        } else {
+                            last_tilt
+                                .map(|prev| (prev - t).abs() > 0.08)
+                                .unwrap_or(true)
+                        };
+                        if send {
+                            let _ = unsafe { (api.set_tilt_degs)(dev, t as f64) };
+                            last_tilt = Some(t);
                         }
                     }
                     let mut st = state.lock().unwrap();
@@ -775,6 +813,12 @@ fn capture_loop(
             let cfg = *config.lock().unwrap();
             if has_depth {
                 let detection = detect_head(&callback_ctx.frame, &cfg, &mut scratch);
+                if let Some(det) = detection {
+                    let cy = (det.head_box[1] + det.head_box[3]) * 0.5;
+                    let half_h = KINECT_H as f32 * 0.5;
+                    last_head_err = Some((cy - half_h) / half_h);
+                    last_head_at = Some(Instant::now());
+                }
                 build_preview(&callback_ctx.frame, &cfg, &mut preview.rgba);
                 preview_seq = preview_seq.wrapping_add(1);
                 frame_count += 1;
@@ -879,6 +923,19 @@ fn median_u16(values: &mut [u16]) -> u16 {
     let mid = values.len() / 2;
     let (_, nth, _) = values.select_nth_unstable(mid);
     *nth
+}
+
+fn auto_tilt_delta(err: f32) -> f32 {
+    const DEADZONE: f32 = 0.07;
+    if !err.is_finite() {
+        return 0.0;
+    }
+    let excess = err.abs() - DEADZONE;
+    if excess <= 0.0 {
+        0.0
+    } else {
+        (-err.signum() * excess * 3.5).clamp(-1.0, 1.0)
+    }
 }
 
 fn detect_head(
@@ -1219,6 +1276,17 @@ mod tests {
         assert!((moved.eye.x - (base.eye.x + 0.2)).abs() < 0.12);
         assert!((moved.eye.y - (base.eye.y - 0.1)).abs() < 1e-3);
         assert!((moved.eye.z - (base.eye.z + 0.3)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn auto_tilt_moves_motor_toward_head_center() {
+        assert_eq!(auto_tilt_delta(0.0), 0.0);
+        assert_eq!(auto_tilt_delta(0.05), 0.0);
+        assert!(auto_tilt_delta(-0.5) > 0.0);
+        assert!(auto_tilt_delta(0.5) < 0.0);
+        assert_eq!(auto_tilt_delta(f32::NAN), 0.0);
+        assert!(auto_tilt_delta(5.0).abs() <= 1.0);
+        assert!(KinectConfig::default().auto_tilt);
     }
 
     #[test]

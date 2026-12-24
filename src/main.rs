@@ -2345,11 +2345,21 @@ impl WallPortalApp {
                                                 .size(10.5),
                                             );
                                         }
+                                        if ui
+                                            .checkbox(
+                                                &mut self.kinect_config.auto_tilt,
+                                                "Авто-наклон по голове",
+                                            )
+                                            .changed()
+                                        {
+                                            cfg_changed = true;
+                                        }
                                         let mut tilt = self.kinect_config.tilt_deg.unwrap_or_else(|| {
                                             self.kinect_state.tilt_deg.unwrap_or(0.0)
                                         });
                                         if ui
-                                            .add(
+                                            .add_enabled(
+                                                !self.kinect_config.auto_tilt,
                                                 egui::Slider::new(&mut tilt, -31.0..=31.0)
                                                     .text("Наклон мотора, °"),
                                             )

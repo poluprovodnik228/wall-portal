@@ -145,6 +145,8 @@
     "head_band_m": 0.22,
     "foreground_margin_m": 0.45,
     "min_head_px": 80,
-    "preview_rgb": true
+    "preview_rgb": true,
+    "led_mode": 1,
+    "tilt_deg": 1.0
   }
 }
