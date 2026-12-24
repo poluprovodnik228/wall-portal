@@ -33,7 +33,7 @@ fn default_min_head_px() -> u32 {
     80
 }
 fn default_auto_tilt() -> bool {
-    true
+    false
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -99,7 +99,7 @@ impl Default for KinectConfig {
             preview_rgb: false,
             led_mode: 0,
             tilt_deg: None,
-            auto_tilt: true,
+            auto_tilt: false,
         }
     }
 }
@@ -1015,7 +1015,7 @@ fn detect_head(
     if valid_count < KINECT_W * KINECT_H / 50 {
         return None;
     }
-    let seed_threshold = (valid_count / 100).max(200) as u32;
+    let seed_threshold = (valid_count / 300).max(150) as u32;
     let mut seed_bin = None;
     for i in 0..n_bins {
         let sum: u32 = hist[i..(i + 5).min(n_bins)].iter().sum();
@@ -1037,7 +1037,7 @@ fn detect_head(
             fg_count += 1;
         }
     }
-    if fg_count < 400 || fg_count * 10 > valid_count * 9 {
+    if fg_count < 300 {
         return None;
     }
 
@@ -1061,22 +1061,32 @@ fn detect_head(
         scratch.stack.push(start as u32);
         scratch.labels[start] = id;
         let mut count = 0usize;
+        let mut depth_sum = 0u64;
         let (mut x0, mut y0, mut x1, mut y1) =
             (KINECT_W, KINECT_H, 0usize, 0usize);
+        // Require depth continuity between neighbouring pixels so a far wall
+        // close behind a person (even inside the global margin) cannot merge
+        // into the person's silhouette and swallow the whole frame.
+        const FG_STEP_MM: i32 = 150;
         while let Some(idx) = scratch.stack.pop() {
             let idx = idx as usize;
             let x = idx % KINECT_W;
             let y = idx / KINECT_W;
+            let d = depth[idx];
             count += 1;
+            depth_sum += d as u64;
             x0 = x0.min(x);
             x1 = x1.max(x);
             y0 = y0.min(y);
             y1 = y1.max(y);
             let visit = |nx: usize, ny: usize, stack: &mut Vec<u32>, labels: &mut [u16]| {
                 let ni = ny * KINECT_W + nx;
-                if labels[ni] == 0 && is_fg(depth[ni]) {
-                    labels[ni] = id;
-                    stack.push(ni as u32);
+                if labels[ni] == 0 {
+                    let nd = depth[ni];
+                    if is_fg(nd) && (nd as i32 - d as i32).abs() <= FG_STEP_MM {
+                        labels[ni] = id;
+                        stack.push(ni as u32);
+                    }
                 }
             };
             if x > 0 {
@@ -1092,10 +1102,15 @@ fn detect_head(
                 visit(x, y + 1, &mut scratch.stack, &mut scratch.labels);
             }
         }
-        // The head is the topmost substantial foreground component. A dark
-        // collar/neck can split the head from the larger torso component, so
-        // choosing only the largest component would lock onto shoulders.
-        if count >= 400 && (y0 < best_top || (y0 == best_top && count > best_count)) {
+        // The head is the topmost substantial component near the nearest
+        // depth cluster. Background walls (even within the foreground margin)
+        // are filtered out by their larger average depth.
+        let avg_depth = depth_sum as f32 / count.max(1) as f32;
+        let near_seed = avg_depth <= seed_mm as f32 + 180.0;
+        if count >= 250
+            && near_seed
+            && (y0 < best_top || (y0 == best_top && count > best_count))
+        {
             best_count = count;
             best_top = y0;
             best_label = id;
@@ -1331,7 +1346,7 @@ mod tests {
         assert!(auto_tilt_delta(0.5) < 0.0);
         assert_eq!(auto_tilt_delta(f32::NAN), 0.0);
         assert!(auto_tilt_delta(5.0).abs() <= 8.0);
-        assert!(KinectConfig::default().auto_tilt);
+        assert!(!KinectConfig::default().auto_tilt);
     }
 
     #[test]
@@ -1357,6 +1372,26 @@ mod tests {
         let mut out = vec![0u8; PREVIEW_W * PREVIEW_H * 4];
         build_video_preview(&video, &mut out);
         assert_eq!(&out[0..4], &[10, 20, 30, 255]);
+    }
+
+    #[test]
+    fn detects_far_head_with_wall_close_behind() {
+        let mut frame = vec![3300u16; KINECT_W * KINECT_H];
+        for y in 205..250 {
+            for x in 304..336 {
+                frame[y * KINECT_W + x] = 3000;
+            }
+        }
+        for y in 250..450 {
+            for x in 280..360 {
+                frame[y * KINECT_W + x] = 3000;
+            }
+        }
+        let mut scratch = DepthScratch::new();
+        let det = detect_head(&frame, &KinectConfig::default(), &mut scratch).expect("far head");
+        assert!((det.eye.x).abs() < 0.08, "x={}", det.eye.x);
+        assert!(det.eye.y.abs() < 0.16, "y={}", det.eye.y);
+        assert!((det.eye.z - 3.0).abs() < 0.08, "z={}", det.eye.z);
     }
 
     #[test]

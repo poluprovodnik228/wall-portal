@@ -2348,7 +2348,7 @@ impl WallPortalApp {
                                         if ui
                                             .checkbox(
                                                 &mut self.kinect_config.auto_tilt,
-                                                "Авто-наклон по голове",
+                                                "Авто-наклон по голове (эксперимент)",
                                             )
                                             .changed()
                                         {
