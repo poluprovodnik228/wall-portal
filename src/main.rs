@@ -3482,6 +3482,13 @@ fn debug_canvas_aspect(ui: &mut egui::Ui, aspect: Option<f32>) -> (Rect, egui::P
     (rect, painter)
 }
 
+// Outer face contour from MediaPipe's face-mesh topology; avoids one stray
+// landmark expanding the preview square to the whole frame.
+const FACE_SQUARE_INDICES: &[usize] = &[
+    10, 338, 297, 332, 284, 251, 389, 356, 454, 323, 361, 288,
+    397, 365, 379, 378, 400, 377, 152, 148, 176, 149, 150, 136,
+    172, 58, 132, 93, 234, 127, 162, 21, 54, 103, 67, 109,
+];
 const BODY_CONNECTIONS: &[(usize, usize)] = &[
     (0, 2), (0, 5), (2, 7), (5, 8), (2, 5),
     (7, 11), (8, 12), (11, 12),
@@ -3661,13 +3668,12 @@ fn paint_face_canvas(
                     Stroke::new(1.0, Color32::from_rgba_unmultiplied(229, 160, 64, 160)),
                 );
             }
-            let all_indices: Vec<usize> = (0..count).collect();
             paint_square_around_points(
                 &painter,
                 rect,
                 points,
                 count,
-                &all_indices,
+                FACE_SQUARE_INDICES,
                 1.25,
                 Stroke::new(if large { 2.4 } else { 1.6 }, Color32::from_rgb(255, 225, 100)),
             );
@@ -4443,6 +4449,16 @@ fn main() {
 #[cfg(test)]
 mod layout_sanitize_tests {
     use super::*;
+
+    #[test]
+    fn face_square_indices_cover_contour_without_duplicates() {
+        assert_eq!(FACE_SQUARE_INDICES.len(), 36);
+        assert!(FACE_SQUARE_INDICES.iter().all(|&i| i < 478));
+        let mut unique = FACE_SQUARE_INDICES.to_vec();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), FACE_SQUARE_INDICES.len());
+    }
 
     #[test]
     fn sanitize_surfaces_repairs_corrupt_entries() {
