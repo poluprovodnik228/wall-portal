@@ -136,7 +136,7 @@
     "fov_x_deg": 57.0,
     "fov_y_deg": 43.0,
     "min_depth_m": 0.6,
-    "max_depth_m": 3.5,
+    "max_depth_m": 3.3,
     "invert_x": false,
     "invert_y": false,
     "roll_deg": 0.0,
@@ -147,7 +147,7 @@
     "min_head_px": 80,
     "preview_rgb": false,
     "led_mode": 1,
-    "tilt_deg": 6.0,
+    "tilt_deg": 7.0,
     "auto_tilt": false
   }
 }
