@@ -67,11 +67,7 @@ object CoordinateCalibration {
         return rowMag > 1.0 && rowMag > colMag * 2.0
     }
 
-    fun toWall(faceMatrix: FloatArray, config: CalibrationConfig): Vec3 {
-        val cam = transformPoint(
-            faceMatrix,
-            Vec3(0f, CANONICAL_EYE_Y_CM, CANONICAL_EYE_Z_CM),
-        )
+    fun wallFromCameraPoint(cam: Vec3, config: CalibrationConfig): Vec3 {
         // Camera looks from the wall into the room (+Z wall): image right is
         // wall -X, image up is wall +Y, camera +Z (backwards) is wall -Z.
         val signX = if (config.invertX) 1f else -1f
@@ -84,11 +80,44 @@ object CoordinateCalibration {
         )
     }
 
+    fun toWall(faceMatrix: FloatArray, config: CalibrationConfig): Vec3 =
+        wallFromCameraPoint(
+            transformPoint(
+                faceMatrix,
+                Vec3(0f, CANONICAL_EYE_Y_CM, CANONICAL_EYE_Z_CM),
+            ),
+            config,
+        )
+
     fun measureFace(observation: FaceObservation, config: CalibrationConfig): Vec3? {
         if (!observation.faceFound || observation.landmarks == null || observation.landmarks.isEmpty()) return null
         val matrix = observation.matrix ?: return null
         val zoom = observation.poseScale.takeIf { it.isFinite() && it > 0f } ?: 1f
         return toWall(matrix, config.copy(scale = config.scale * zoom))
+    }
+
+    /**
+     * Calibrated metric pose from the full-frame landmarks and the upright
+     * camera intrinsics. Independent of the face crop size, unlike the
+     * matrix+poseScale path kept for replay compatibility.
+     */
+    fun measureFacePnp(
+        observation: FaceObservation,
+        config: CalibrationConfig,
+        intrinsics: CameraIntrinsics?,
+    ): Vec3? {
+        if (!observation.faceFound || observation.landmarks == null || observation.landmarks.isEmpty()) return null
+        val matrix = observation.matrix ?: return null
+        val points = observation.faceLandmarksFull ?: return null
+        val intr = intrinsics ?: return null
+        if (observation.frameWidth <= 0 || observation.frameHeight <= 0) return null
+        val eye = FacePnp.estimateEyeCameraMeters(
+            matrix, points, observation.frameWidth, observation.frameHeight, intr,
+        ) ?: return null
+        // OpenCV camera (x right, y down, z forward) -> the MediaPipe-like
+        // axes expected by wallFromCameraPoint (x right, y up, z to camera).
+        val camCm = Vec3(eye.xMeters * 100f, -eye.yMeters * 100f, -eye.zMeters * 100f)
+        return wallFromCameraPoint(camCm, config)
     }
 
     fun inWallBounds(pose: Vec3): Boolean =
@@ -100,4 +129,35 @@ object CoordinateCalibration {
             config.cameraX, config.cameraY, config.cameraZ,
             config.offsetX, config.offsetY, config.offsetZ, config.scale,
         ).all { it.isFinite() && abs(it) < 1000f }
+}
+
+/** Light EMA smoothing before the jump gate; resets after a tracking gap. */
+class PoseSmoother(
+    private val alpha: Float = 0.6f,
+    private val resetGapMs: Long = 500L,
+) {
+    private var last: Vec3? = null
+    private var lastAtMs = 0L
+
+    fun reset() {
+        last = null
+        lastAtMs = 0L
+    }
+
+    fun update(pose: Vec3, nowMs: Long): Vec3 {
+        val previous = last
+        val gap = nowMs - lastAtMs
+        val out = if (previous == null || gap !in 1L..resetGapMs) {
+            pose
+        } else {
+            Vec3(
+                previous.x + (pose.x - previous.x) * alpha,
+                previous.y + (pose.y - previous.y) * alpha,
+                previous.z + (pose.z - previous.z) * alpha,
+            )
+        }
+        last = out
+        lastAtMs = nowMs
+        return out
+    }
 }

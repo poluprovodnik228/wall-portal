@@ -76,6 +76,7 @@ class MainActivity : Activity() {
     @Volatile private var latestPose = Vec3(0f, 0f, 2f)
     private var lastAcceptedFacePose: Vec3? = null
     private val poseGate = PoseGate()
+    private val eyeSmoother = PoseSmoother()
     private var poseRejectedJump = 0
     private var poseRejectedRange = 0
     private var poseMatrixMissing = 0
@@ -125,7 +126,9 @@ class MainActivity : Activity() {
             val pose = if (hasLandmarks && hasMatrix) {
                 convertStartNs = SystemClock.elapsedRealtimeNanos()
                 try {
-                    CoordinateCalibration.measureFace(observation, cfg)
+                    val intrinsics = camera?.currentIntrinsics()
+                    CoordinateCalibration.measureFacePnp(observation, cfg, intrinsics)
+                        ?: CoordinateCalibration.measureFace(observation, cfg)
                 } catch (_: Throwable) {
                     poseMatrixInvalid += 1
                     null
@@ -139,14 +142,15 @@ class MainActivity : Activity() {
             } else {
                 0f
             }
-            val candidatePose = pose?.takeIf(CoordinateCalibration::inWallBounds)
-            if (pose != null && candidatePose == null) poseRejectedRange += 1
             val poseNowMs = observation.timestampMs
+            val rangeCandidate = pose?.takeIf(CoordinateCalibration::inWallBounds)
+            if (pose != null && rangeCandidate == null) poseRejectedRange += 1
+            val candidatePose = rangeCandidate?.let { eyeSmoother.update(it, poseNowMs) }
             val gateDecision = poseGate.evaluate(candidatePose, poseNowMs)
             val validPose = gateDecision.accepted
             if (gateDecision.rejectedJump) poseRejectedJump += 1
             val geometryValid = validPose != null
-            recording?.observe(observation, pose, validPose, gateDecision.rejectedJump, isCalibrated)
+            recording?.observe(observation, candidatePose, validPose, gateDecision.rejectedJump, isCalibrated)
             if (validPose != null) {
                 latestPose = validPose
                 lastAcceptedFacePose = validPose
@@ -648,6 +652,8 @@ class MainActivity : Activity() {
         }
         if (!trackerRunning.compareAndSet(false, true)) return
         latestError = null
+        eyeSmoother.reset()
+        poseGate.reset()
         val tracker = engine ?: TrackingEngine(this, faceCallback).also { engine = it }
         tracker.start()
         tcp.start()
@@ -662,6 +668,8 @@ class MainActivity : Activity() {
     private fun stopAll() {
         recording?.stop()
         if (!trackerRunning.getAndSet(false)) return
+        eyeSmoother.reset()
+        poseGate.reset()
         camera?.stop()
         engine?.stop()
         tcp.stop()
@@ -678,6 +686,8 @@ class MainActivity : Activity() {
             CameraController.Lens.MAIN
         }
         cameraButton.text = if (next == CameraController.Lens.MAIN) "Камера: основная" else "Камера: фронтальная"
+        eyeSmoother.reset()
+        poseGate.reset()
         if (trackerRunning.get()) {
             cam.start(next)
         } else {

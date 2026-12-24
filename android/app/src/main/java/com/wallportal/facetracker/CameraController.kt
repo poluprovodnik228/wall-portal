@@ -63,9 +63,9 @@ class CameraController(
     private var session: CameraCaptureSession? = null
     private var glReader: GlPreviewReader? = null
     private var requestedCameraId: String? = null
-    private var streamSize: Size? = null
-    private var frameRotationDegrees = 0
-    private var sensorCrop: Rect? = null
+    @Volatile private var streamSize: Size? = null
+    @Volatile private var frameRotationDegrees = 0
+    @Volatile private var sensorCrop: Rect? = null
 
     @Volatile private var captureProfile = CaptureProfile.AUTO
     @Volatile private var stableFocus = false
@@ -73,7 +73,7 @@ class CameraController(
     private data class FaceMotion(val speedPxPerSec: Float, val sizePx: Float, val captureUs: Long)
     @Volatile private var faceMotion: FaceMotion? = null
 
-    private var activeChars: CameraCharacteristics? = null
+    @Volatile private var activeChars: CameraCharacteristics? = null
     private var activeFpsRange: android.util.Range<Int>? = null
     private var repeatingBuilder: CaptureRequest.Builder? = null
 
@@ -178,6 +178,9 @@ class CameraController(
     fun updateFaceMotion(speedPxPerSec: Float, sizePx: Float, captureUs: Long) {
         faceMotion = FaceMotion(speedPxPerSec, sizePx, captureUs)
     }
+
+    /** Upright-stream intrinsics for metric face PnP; safe to call from worker threads. */
+    fun currentIntrinsics(): CameraIntrinsics? = currentUprightIntrinsics()
 
     @SuppressLint("MissingPermission")
     private fun openCamera(lens: Lens) {
