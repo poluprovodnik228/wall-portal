@@ -24,6 +24,7 @@ import android.util.Size
 import android.view.Surface
 import android.view.WindowManager
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.roundToInt
 
 /**
  * Camera2 + ImageReader YUV_420_888 capture for the native face tracker.
@@ -57,6 +58,10 @@ class CameraController(
     private var imageReader: ImageReader? = null
     private var requestedCameraId: String? = null
     private var activeSize: Size? = null
+    private var cropLeft = 0
+    private var cropTop = 0
+    private var cropRight = 0
+    private var cropBottom = 0
     private var lastFrameTsNs = 0L
     private var pixelBuffer = IntArray(0)
     private var frameRotationDegrees = 0
@@ -595,6 +600,38 @@ class CameraController(
         openCamera(lens, allowGl = false)
     }
 
+    private fun currentUprightIntrinsics(): CameraIntrinsics? {
+        val chars = activeChars ?: return null
+        val size = activeSize ?: return null
+        fun rectArray(r: android.graphics.Rect?): IntArray? =
+            r?.let { intArrayOf(it.left, it.top, it.right, it.bottom) }
+        val active = chars.get(CameraCharacteristics.SENSOR_INFO_ACTIVE_ARRAY_SIZE)
+        val pre = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            chars.get(CameraCharacteristics.SENSOR_INFO_PRE_CORRECTION_ACTIVE_ARRAY_SIZE)
+        } else {
+            null
+        }
+        val crop = if (cropRight > cropLeft && cropBottom > cropTop) {
+            intArrayOf(cropLeft, cropTop, cropRight, cropBottom)
+        } else {
+            null
+        }
+        val physical = chars.get(CameraCharacteristics.SENSOR_INFO_PHYSICAL_SIZE)
+        val focal = chars.get(CameraCharacteristics.LENS_INFO_AVAILABLE_FOCAL_LENGTHS)?.firstOrNull()
+        return CameraIntrinsicsMath.fromUprightFrame(
+            calibration = chars.get(CameraCharacteristics.LENS_INTRINSIC_CALIBRATION),
+            activeArray = rectArray(active),
+            preCorrectionArray = rectArray(pre),
+            cropRegion = crop,
+            focalLengthMm = focal,
+            physicalWidthMm = physical?.width,
+            physicalHeightMm = physical?.height,
+            streamWidth = size.width,
+            streamHeight = size.height,
+            rotationDegrees = frameRotationDegrees,
+        )
+    }
+
     private fun deliverFrame(
         timestampNs: Long,
         bitmap: Bitmap,
@@ -623,6 +660,11 @@ class CameraController(
         diagFrames += 1
         val diagElapsed = arrivalNs - diagWindowStartNs
         if (diagElapsed >= 1_000_000_000L) {
+            val intr = currentUprightIntrinsics()
+            val intrText = intr?.let {
+                "${it.fx.roundToInt()}x${it.fy.roundToInt()}@${it.cx.roundToInt()},${it.cy.roundToInt()}" +
+                    " ${it.width}x${it.height}"
+            } ?: "-"
             Log.i(
                 TAG,
                 "cam fps=${"%.1f".format(diagFrames * 1_000_000_000f / diagElapsed)} " +
@@ -631,6 +673,7 @@ class CameraController(
                     "exposure=${"%.1f".format(exposureMs())}ms iso=$iso " +
                     "size=${upright.width}x${upright.height} " +
                     "mode=${if (glReader != null) "normal-gl" else "normal-yuv"} " +
+                    "intr=$intrText crop=$cropLeft,$cropTop,$cropRight,$cropBottom " +
                     "gl=${"%.1f".format(glReader?.lastGlMs() ?: 0f)}ms " +
                     "readPixels=${"%.1f".format(glReader?.lastReadPixelsMs() ?: 0f)}ms " +
                     "copy=${"%.1f".format(glReader?.lastCopyMs() ?: 0f)}ms " +
@@ -702,6 +745,12 @@ class CameraController(
             if (e != null) exposureNs = e
             val s = result.get(CaptureResult.SENSOR_SENSITIVITY)
             if (s != null) iso = s
+            result.get(CaptureResult.SCALER_CROP_REGION)?.let {
+                cropLeft = it.left
+                cropTop = it.top
+                cropRight = it.right
+                cropBottom = it.bottom
+            }
             result.get(CaptureResult.SENSOR_TIMESTAMP)?.let { ts ->
                 val metadata = FrameCaptureMetadata(
                     e ?: -1L, s ?: -1,
@@ -820,6 +869,10 @@ class CameraController(
         }
         glReader = null
         activeSize = null
+        cropLeft = 0
+        cropTop = 0
+        cropRight = 0
+        cropBottom = 0
         requestedCameraId = null
         lastFrameTsNs = 0L
         smoothedCameraFps = 0f
