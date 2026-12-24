@@ -22,6 +22,12 @@ object ReacquisitionPolicy {
     fun isGlobalSearch(consecutiveMisses: Int): Boolean =
         consecutiveMisses >= GLOBAL_SEARCH_MISSES
 
+    /** One mesh attempt per validated head; failed body attempts cannot starve the detector. */
+    fun shouldTryBodyCrop(consecutiveMisses: Int, captureUs: Long, bodyUs: Long, triedUs: Long, previousWasBody: Boolean): Boolean =
+        consecutiveMisses > 0 && !previousWasBody && bodyUs > triedUs &&
+            captureUs - bodyUs in 1L..250_000L
+
+
     /** Detector cadence: cheap while face landmarks are healthy, fast on misses. */
     fun detectorIntervalMs(consecutiveMisses: Int): Long = when {
         consecutiveMisses <= 0 -> 600L

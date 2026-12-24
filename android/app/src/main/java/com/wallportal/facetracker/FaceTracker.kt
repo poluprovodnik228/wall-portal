@@ -154,6 +154,9 @@ class FaceTracker(
     private var lastPoseRunMs = 0L
     private var lastBodyPose: BodyPoseResult? = null
     private var lastBodyAtMs = 0L
+    private var bodyHeadCrop: CropSpec? = null
+    private var lastBodyCropAttemptUs = 0L
+    private var previousCropWasBody = false
     private var lastBodyHeadValid = false
     private var lastBodyHeadNormX = 0f
     private var lastBodyHeadNormY = 0f
@@ -269,6 +272,9 @@ class FaceTracker(
         lastPoseRunMs = 0L
         lastBodyPose = null
         lastBodyAtMs = 0L
+        bodyHeadCrop = null
+        lastBodyCropAttemptUs = 0L
+        previousCropWasBody = false
         lastBodyHeadValid = false
         lastBodyHeadNormX = 0f
         lastBodyHeadNormY = 0f
@@ -643,9 +649,20 @@ class FaceTracker(
                 }
             }
             val nowMs = captureMs
-            val needDetection = inputMode != FaceInputMode.FULL_VIDEO && (crop == null ||
+            val headCrop = bodyHeadCrop
+            val bodyUs = lastBodyPose?.timestampUs ?: 0L
+            val useBodyCrop = inputMode != FaceInputMode.FULL_VIDEO && headCrop != null &&
+                ReacquisitionPolicy.shouldTryBodyCrop(
+                    consecutiveMisses, frame.timestampUs, bodyUs, lastBodyCropAttemptUs, previousCropWasBody,
+                )
+            previousCropWasBody = useBodyCrop
+            val needDetection = !useBodyCrop && inputMode != FaceInputMode.FULL_VIDEO && (crop == null ||
                 lastDetectMs == 0L || nowMs - lastDetectMs >= ReacquisitionPolicy.detectorIntervalMs(consecutiveMisses))
-            if (needDetection) {
+            if (useBodyCrop && headCrop != null) {
+                crop = headCrop
+                lastBodyCropAttemptUs = bodyUs
+                stageBox = "body-roi=${headCrop.side}@${headCrop.x0},${headCrop.y0}"
+            } else if (needDetection) {
                 val detStart = SystemClock.elapsedRealtimeNanos()
                 val roi = chooseDetectorRoi(fullW, fullH, crop, nowMs)
                 val roiBitmap = if (roi.x == 0 && roi.y == 0 && roi.width == fullW && roi.height == fullH) {
@@ -787,6 +804,7 @@ class FaceTracker(
                     )
                     lastGoodMs = captureMs
                     if (bounds != null) {
+                        if (useBodyCrop) roiMotion.reset()
                         roiMotion.update(
                             bounds.centerX,
                             bounds.centerY,
@@ -836,14 +854,6 @@ class FaceTracker(
                         diagnostics.recordHeldFace()
                         landmarks = last.landmarks
                         measurementTimestampUs = last.measurementTimestampUs
-                    } else {
-                        // Drop the crop after repeated misses or when the face
-                        // has been gone for too long, so we re-detect fresh.
-                        if (consecutiveMisses >= 2) {
-                            activeCrop = null
-                            roiMotion.reset()
-                            lastDetectMs = 0L
-                        }
                     }
                 }
             } else {
@@ -860,13 +870,13 @@ class FaceTracker(
                     measurementTimestampUs = last.measurementTimestampUs
                 }
                 consecutiveMisses += 1
-                if (consecutiveMisses >= 2) {
-                    activeCrop = null
-                    roiMotion.reset()
-                    lastDetectMs = 0L
-                }
             }
             if (!found) {
+                // Holding an overlay must not keep a failed acquisition crop alive.
+                if (ReacquisitionPolicy.isGlobalSearch(consecutiveMisses)) {
+                    activeCrop = null
+                    roiMotion.reset()
+                }
                 val poseNow = captureMs
                 val pose = poseLandmarker
                 var bodyMeasuredThisFrame = false
@@ -879,6 +889,8 @@ class FaceTracker(
                         lastBodyPose = detected
                         lastBodyAtMs = captureMs
                         bodyMeasuredThisFrame = true
+                    } else {
+                        bodyHeadCrop = null
                     }
                 }
                 val heldBody = lastBodyPose
@@ -887,11 +899,9 @@ class FaceTracker(
                     bodyMeasured = bodyMeasuredThisFrame
                     bodyMeasurementTimestampUs = heldBody.timestampUs
                     bodyLandmarks = heldBody.encoded
-                    // Only a fresh pose measurement may steer the face ROI.
-                    // Replaying the same held landmarks must not overwrite the
-                    // detector's search state every frame.
                     if (bodyMeasuredThisFrame) {
                         val predictedCrop = bodyCrop(heldBody, fullW, fullH)
+                        bodyHeadCrop = predictedCrop
                         lastBodyHeadValid = predictedCrop != null
                         bodyHeadValid = lastBodyHeadValid
                         if (predictedCrop != null) {
@@ -907,9 +917,6 @@ class FaceTracker(
                             diagnostics.record(TrackingLossReason.BODY_HEAD_INVALID)
                         }
                         if (predictedCrop != null) {
-                            activeCrop = predictedCrop
-                            roiMotion.reset()
-                            lastDetectMs = 0L
                             stageBody = "body=${heldBody.points.size} fresh crop=${predictedCrop.side}@${predictedCrop.x0},${predictedCrop.y0}"
                         } else {
                             stageBody = "body=${heldBody.points.size} head-invalid"

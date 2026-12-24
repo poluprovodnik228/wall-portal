@@ -25,6 +25,15 @@ class ReacquisitionPolicyTest {
     }
 
     @Test
+    fun validatedBodyCropGetsATurnButCannotStarveFaceSearch() {
+        assertTrue(ReacquisitionPolicy.shouldTryBodyCrop(2, 1_100_000, 1_000_000, 0, false))
+        assertFalse(ReacquisitionPolicy.shouldTryBodyCrop(0, 1_100_000, 1_000_000, 0, false))
+        assertFalse(ReacquisitionPolicy.shouldTryBodyCrop(2, 1_300_000, 1_000_000, 0, false))
+        assertFalse(ReacquisitionPolicy.shouldTryBodyCrop(2, 1_100_000, 1_000_000, 1_000_000, false))
+        assertFalse(ReacquisitionPolicy.shouldTryBodyCrop(2, 1_100_000, 1_000_000, 0, true))
+    }
+
+    @Test
     fun acquisitionAlternatesFullFrameAndOverlappingBands() {
         assertTrue(ReacquisitionPolicy.shouldScanFullFrame(0))
         assertTrue(ReacquisitionPolicy.shouldScanFullFrame(8))
