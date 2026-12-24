@@ -717,7 +717,7 @@ fn motor_control_loop(
                 .unwrap_or(true);
             let cooldown_ok = !cfg.auto_tilt
                 || last_tilt_cmd
-                    .map(|at| at.elapsed() >= Duration::from_millis(800))
+                    .map(|at| at.elapsed() >= Duration::from_millis(2000))
                     .unwrap_or(true);
             if wanted && cooldown_ok {
                 let _ = unsafe { (api.set_tilt_degs)(dev, t as f64) };
@@ -971,7 +971,7 @@ fn median_u16(values: &mut [u16]) -> u16 {
 }
 
 fn auto_tilt_delta(err: f32) -> f32 {
-    const DEADZONE: f32 = 0.07;
+    const DEADZONE: f32 = 0.08;
     if !err.is_finite() {
         return 0.0;
     }
@@ -979,7 +979,7 @@ fn auto_tilt_delta(err: f32) -> f32 {
     if excess <= 0.0 {
         0.0
     } else {
-        (-err.signum() * excess * 10.0).clamp(-6.0, 6.0)
+        (-err.signum() * excess * 12.0).clamp(-8.0, 8.0)
     }
 }
 
@@ -1330,7 +1330,7 @@ mod tests {
         assert!(auto_tilt_delta(-0.5) > 0.0);
         assert!(auto_tilt_delta(0.5) < 0.0);
         assert_eq!(auto_tilt_delta(f32::NAN), 0.0);
-        assert!(auto_tilt_delta(5.0).abs() <= 6.0);
+        assert!(auto_tilt_delta(5.0).abs() <= 8.0);
         assert!(KinectConfig::default().auto_tilt);
     }
 
