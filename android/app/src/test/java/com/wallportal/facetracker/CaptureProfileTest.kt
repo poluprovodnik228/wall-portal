@@ -77,9 +77,11 @@ class CaptureProfileTest {
     }
 
     @Test
-    fun profileCyclesAndUnknownNameFallsBackToAdaptive() {
+    fun profileCyclesAndUnknownNameFallsBackToAuto() {
         assertEquals(CaptureProfile.MOTION.next(), CaptureProfile.AUTO)
-        assertEquals(CaptureProfile.ADAPTIVE, CaptureProfile.fromName("missing"))
+        assertEquals(CaptureProfile.AUTO, CaptureProfile.fromName("missing"))
+        assertEquals(CaptureProfile.AUTO, CaptureProfile.fromName(null))
+        assertEquals(CaptureProfile.ADAPTIVE, CaptureProfile.fromName("ADAPTIVE"))
         assertEquals(CaptureProfile.MOTION, CaptureProfile.fromName("MOTION"))
     }
 }

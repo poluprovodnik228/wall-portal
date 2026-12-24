@@ -63,7 +63,7 @@ class CameraController(
     private var allowGl = true
     private var glReader: GlPreviewReader? = null
 
-    @Volatile private var captureProfile = CaptureProfile.ADAPTIVE
+    @Volatile private var captureProfile = CaptureProfile.AUTO
     @Volatile private var stableFocus = false
     @Volatile private var faceSpeedPxPerSec = 0f
     @Volatile private var faceSizePx = 0f
@@ -127,7 +127,7 @@ class CameraController(
 
     fun manualAeSupported(): Boolean = manualHardwareSupported
 
-    fun manualAeActive(): Boolean = manualAeEnabled
+    fun manualAeActive(): Boolean = manualAeEnabled && captureProfile.usesManualControl
 
     fun setProfile(profile: CaptureProfile) {
         if (captureProfile == profile) return
@@ -154,8 +154,8 @@ class CameraController(
     }
 
     fun updateFaceMotion(speedPxPerSec: Float, sizePx: Float) {
-        if (speedPxPerSec.isFinite()) faceSpeedPxPerSec = speedPxPerSec.coerceAtLeast(0f)
-        if (sizePx.isFinite() && sizePx > 0f) faceSizePx = sizePx
+        faceSpeedPxPerSec = speedPxPerSec.takeIf { it.isFinite() && it >= 0f } ?: 0f
+        faceSizePx = sizePx.takeIf { it.isFinite() && it > 0f } ?: 0f
     }
 
     @SuppressLint("MissingPermission")

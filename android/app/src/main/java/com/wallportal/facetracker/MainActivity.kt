@@ -36,7 +36,7 @@ class MainActivity : Activity() {
     private lateinit var startButton: Button
     private lateinit var cameraButton: Button
     private lateinit var exposureButton: Button
-    @Volatile private var preferredProfile = CaptureProfile.ADAPTIVE
+    @Volatile private var preferredProfile = CaptureProfile.AUTO
 
     private lateinit var camXField: EditText
     private lateinit var camYField: EditText
@@ -555,6 +555,13 @@ class MainActivity : Activity() {
         calibration = readCalibration(prefs)
         calibrated = prefs.getBoolean("calibrated", false)
         preferredProfile = CaptureProfile.fromName(prefs.getString("captureProfile", null))
+        // The previous adaptive default could pin ISO at the sensor limit.
+        // Recover once on upgrade; subsequent explicit selections are kept.
+        if (!prefs.getBoolean("exposureRecoveryApplied", false)) {
+            if (preferredProfile == CaptureProfile.ADAPTIVE) preferredProfile = CaptureProfile.AUTO
+            prefs.edit().putString("captureProfile", preferredProfile.name)
+                .putBoolean("exposureRecoveryApplied", true).apply()
+        }
         preferredStableFocus = prefs.getBoolean("stableFocus", false)
     }
 
@@ -730,7 +737,7 @@ class MainActivity : Activity() {
         val text = buildString {
             append("Камера: ").append(if (trackerRunning.get()) "работает" else "остановлена")
             append(" · выд. режим ").append(cam?.captureProfile()?.label ?: preferredProfile.label)
-            if (cam != null && cam.captureProfile().exposureNs != null && !cam.manualAeActive()) {
+            if (cam != null && cam.captureProfile().usesManualControl && !cam.manualAeActive()) {
                 append(" (авто)")
             }
             append(" · ").append(cam?.resolution() ?: "-")

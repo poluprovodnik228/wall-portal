@@ -24,7 +24,7 @@ enum class CaptureProfile(
 
     companion object {
         fun fromName(name: String?): CaptureProfile =
-            entries.firstOrNull { it.name == name } ?: ADAPTIVE
+            entries.firstOrNull { it.name == name } ?: AUTO
     }
 }
 
