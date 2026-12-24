@@ -23,6 +23,8 @@ class CaptureProfileTest {
         assertTrue(brighter >= 3200) // capped at 0.8x per update
         assertEquals(100, ManualAePolicy.adjustIso(100, rawLuma = 1f, targetLuma = 78f, 100, 6400))
         assertEquals(5120, ManualAePolicy.adjustIso(6400, rawLuma = 200f, targetLuma = 78f, 100, 6400))
+        assertEquals(3000, ManualAePolicy.adjustIso(6000, 78f, 78f, 100, 6400, exposureRatio = 0.5))
+        assertEquals(3750, ManualAePolicy.adjustIso(6000, 30f, 78f, 100, 6400, exposureRatio = 0.5))
     }
 
     @Test
@@ -31,6 +33,7 @@ class CaptureProfileTest {
             faceSpeedPxPerSec = 20f,
             faceSizePx = 100f,
             rawLuma = 80f,
+            measuredExposureNs = 8_333_333L,
             currentIso = 1600,
             maxIso = 6400,
             minSensorNs = 100_000L,
@@ -41,6 +44,7 @@ class CaptureProfileTest {
             faceSpeedPxPerSec = 900f,
             faceSizePx = 100f,
             rawLuma = 80f,
+            measuredExposureNs = 8_333_333L,
             currentIso = 1600,
             maxIso = 6400,
             minSensorNs = 100_000L,
@@ -52,28 +56,31 @@ class CaptureProfileTest {
     }
 
     @Test
-    fun adaptiveExposureLengthensWhenIsoIsSaturatedAndDark() {
-        val dark = AdaptiveExposurePolicy.chooseExposureNs(
+    fun highIsoRelaxesShutterWithoutRequiringDarkImage() {
+        val noisy = AdaptiveExposurePolicy.chooseExposureNs(
             faceSpeedPxPerSec = 500f,
             faceSizePx = 100f,
-            rawLuma = 20f,
-            currentIso = 6400,
+            rawLuma = 78f,
+            measuredExposureNs = 8_333_333L,
+            currentIso = 6068,
             maxIso = 6400,
             minSensorNs = 100_000L,
             maxSensorNs = 50_000_000L,
             frameDurationNs = 33_333_333L,
         )
-        val bright = AdaptiveExposurePolicy.chooseExposureNs(
+        val wellLit = AdaptiveExposurePolicy.chooseExposureNs(
             faceSpeedPxPerSec = 500f,
             faceSizePx = 100f,
-            rawLuma = 80f,
-            currentIso = 6400,
+            rawLuma = 78f,
+            measuredExposureNs = 8_333_333L,
+            currentIso = 1600,
             maxIso = 6400,
             minSensorNs = 100_000L,
             maxSensorNs = 50_000_000L,
             frameDurationNs = 33_333_333L,
         )
-        assertTrue(dark > bright)
+        assertEquals(8_000_000L, wellLit)
+        assertTrue(noisy in 12_000_000L..16_000_000L)
     }
 
     @Test

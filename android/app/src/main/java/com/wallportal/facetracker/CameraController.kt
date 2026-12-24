@@ -65,8 +65,8 @@ class CameraController(
 
     @Volatile private var captureProfile = CaptureProfile.AUTO
     @Volatile private var stableFocus = false
-    @Volatile private var faceSpeedPxPerSec = 0f
-    @Volatile private var faceSizePx = 0f
+    private data class FaceMotion(val speedPxPerSec: Float, val sizePx: Float, val captureUs: Long)
+    @Volatile private var faceMotion: FaceMotion? = null
     private var activeExposureTargetNs = 0L
     private var manualHardwareSupported = false
     private var manualAeEnabled = false
@@ -89,6 +89,8 @@ class CameraController(
     private var diagWindowStartNs = 0L
     // Both the capture callback and frame delivery run on the camera handler.
     private val captureMetadata = LinkedHashMap<Long, FrameCaptureMetadata>()
+    private var pendingLumaTimestampNs = 0L
+    private var pendingRawLuma = 0f
 
     fun selectLens(lens: Lens) {
         desiredLens = lens
@@ -136,6 +138,7 @@ class CameraController(
             if (manualAeEnabled) {
                 desiredIso = ManualAePolicy.initialIso(profile, manualIsoMin, manualIsoMax)
                 lastManualAeNs = 0L
+                activeExposureTargetNs = 0L
             }
             rebuildRepeatingRequest()
             reportStatus("Камера: режим ${profileStatusText()}")
@@ -153,9 +156,8 @@ class CameraController(
         }
     }
 
-    fun updateFaceMotion(speedPxPerSec: Float, sizePx: Float) {
-        faceSpeedPxPerSec = speedPxPerSec.takeIf { it.isFinite() && it >= 0f } ?: 0f
-        faceSizePx = sizePx.takeIf { it.isFinite() && it > 0f } ?: 0f
+    fun updateFaceMotion(speedPxPerSec: Float, sizePx: Float, captureUs: Long) {
+        faceMotion = FaceMotion(speedPxPerSec, sizePx, captureUs)
     }
 
     @SuppressLint("MissingPermission")
@@ -319,18 +321,9 @@ class CameraController(
 
     private fun requestedExposureNs(frameDurationNs: Long): Long? {
         val profile = captureProfile
-        val rawLuma = glReader?.lastRawLuma() ?: 0f
         val target = when {
-            profile.adaptive -> AdaptiveExposurePolicy.chooseExposureNs(
-                faceSpeedPxPerSec = faceSpeedPxPerSec,
-                faceSizePx = faceSizePx,
-                rawLuma = rawLuma,
-                currentIso = desiredIso,
-                maxIso = manualIsoMax,
-                minSensorNs = manualExposureMinNs,
-                maxSensorNs = manualExposureMaxNs,
-                frameDurationNs = frameDurationNs,
-            )
+            profile.adaptive -> activeExposureTargetNs.takeIf { it > 0L }
+                ?: AdaptiveExposurePolicy.REST_EXPOSURE_NS
             else -> profile.exposureNs ?: return null
         }
         return ManualAePolicy.clampExposureNs(
@@ -647,8 +640,55 @@ class CameraController(
             diagFrames = 0
             diagWindowStartNs = arrivalNs
         }
-        listener.onCameraFrame(upright, timestampNs / 1000L, fps, 0,
-            captureMetadata.remove(timestampNs) ?: FrameCaptureMetadata())
+        val metadata = captureMetadata.remove(timestampNs)
+        if (manualAeEnabled && captureProfile.usesManualControl) {
+            val rawLuma = glReader?.lastRawLuma() ?: 0f
+            if (metadata != null) {
+                pendingLumaTimestampNs = 0L
+                updateManualExposure(timestampNs, metadata, rawLuma)
+            } else {
+                pendingLumaTimestampNs = timestampNs
+                pendingRawLuma = rawLuma
+            }
+        }
+        listener.onCameraFrame(upright, timestampNs / 1000L, fps, 0, metadata ?: FrameCaptureMetadata())
+    }
+
+    private fun updateManualExposure(timestampNs: Long, metadata: FrameCaptureMetadata, rawLuma: Float) {
+        val profile = captureProfile
+        if (!manualAeEnabled || !profile.usesManualControl ||
+            metadata.aeMode != CaptureRequest.CONTROL_AE_MODE_OFF ||
+            metadata.exposureNs <= 0L || metadata.iso <= 0 || !rawLuma.isFinite() || rawLuma <= 1f
+        ) return
+        val nowNs = SystemClock.elapsedRealtimeNanos()
+        if (nowNs - lastManualAeNs < 120_000_000L) return
+        lastManualAeNs = nowNs
+        val frameNs = 1_000_000_000L / (activeFpsRange?.upper?.coerceAtLeast(1) ?: 30)
+        val motion = faceMotion?.takeIf { timestampNs / 1000L - it.captureUs in 0L..250_000L }
+        val requestedNs = if (profile.adaptive) {
+            AdaptiveExposurePolicy.chooseExposureNs(
+                motion?.speedPxPerSec ?: 0f, motion?.sizePx ?: 0f, rawLuma,
+                metadata.exposureNs, metadata.iso, manualIsoMax,
+                manualExposureMinNs, manualExposureMaxNs, frameNs,
+            )
+        } else {
+            requestedExposureNs(frameNs) ?: return
+        }
+        val nextExposure = if (kotlin.math.abs(requestedNs - activeExposureTargetNs) >
+            maxOf(500_000L, activeExposureTargetNs / 20L)
+        ) requestedNs else activeExposureTargetNs
+        if (nextExposure <= 0L) return
+        val nextIso = ManualAePolicy.adjustIso(
+            metadata.iso, rawLuma, ManualAePolicy.TARGET_LUMA, manualIsoMin, manualIsoMax,
+            exposureRatio = metadata.exposureNs.toDouble() / nextExposure,
+        )
+        if (nextExposure != activeExposureTargetNs ||
+            kotlin.math.abs(nextIso - desiredIso) > maxOf(10, desiredIso / 20)
+        ) {
+            desiredIso = nextIso
+            activeExposureTargetNs = nextExposure
+            rebuildRepeatingRequest()
+        }
     }
 
     private val captureCallback = object : CameraCaptureSession.CaptureCallback() {
@@ -657,49 +697,25 @@ class CameraController(
             request: CaptureRequest,
             result: TotalCaptureResult,
         ) {
+            if (session !== this@CameraController.session) return
             val e = result.get(CaptureResult.SENSOR_EXPOSURE_TIME)
             if (e != null) exposureNs = e
             val s = result.get(CaptureResult.SENSOR_SENSITIVITY)
             if (s != null) iso = s
             result.get(CaptureResult.SENSOR_TIMESTAMP)?.let { ts ->
-                captureMetadata[ts] = FrameCaptureMetadata(
+                val metadata = FrameCaptureMetadata(
                     e ?: -1L, s ?: -1,
                     result.get(CaptureResult.LENS_FOCUS_DISTANCE) ?: -1f,
                     result.get(CaptureResult.CONTROL_AF_STATE) ?: -1,
                     result.get(CaptureResult.CONTROL_AE_MODE) ?: -1,
                 )
-                if (captureMetadata.size > 32) captureMetadata.remove(captureMetadata.keys.first())
-            }
-            if (manualAeEnabled && captureProfile.usesManualControl) {
-                val nowNs = SystemClock.elapsedRealtimeNanos()
-                if (nowNs - lastManualAeNs >= 120_000_000L) {
-                    lastManualAeNs = nowNs
-                    val rawLuma = glReader?.lastRawLuma() ?: 0f
-                    if (rawLuma > 1f) {
-                        var mustRebuild = false
-                        val nextIso = ManualAePolicy.adjustIso(
-                            desiredIso,
-                            rawLuma,
-                            78f,
-                            manualIsoMin,
-                            manualIsoMax,
-                        )
-                        if (nextIso != desiredIso) {
-                            desiredIso = nextIso
-                            mustRebuild = true
-                        }
-                        if (captureProfile.adaptive) {
-                            val frameNs = 1_000_000_000L /
-                                (activeFpsRange?.upper?.coerceAtLeast(1) ?: 30)
-                            val nextExposure = requestedExposureNs(frameNs)
-                            if (nextExposure != null) {
-                                val delta = kotlin.math.abs(nextExposure - activeExposureTargetNs)
-                                val threshold = maxOf(500_000L, activeExposureTargetNs / 20L)
-                                if (delta > threshold) mustRebuild = true
-                            }
-                        }
-                        if (mustRebuild) rebuildRepeatingRequest()
-                    }
+                // Camera2 can return the result before or after GL delivers its frame.
+                if (ts == pendingLumaTimestampNs) {
+                    pendingLumaTimestampNs = 0L
+                    updateManualExposure(ts, metadata, pendingRawLuma)
+                } else {
+                    captureMetadata[ts] = metadata
+                    if (captureMetadata.size > 32) captureMetadata.remove(captureMetadata.keys.first())
                 }
             }
         }
@@ -811,6 +827,9 @@ class CameraController(
         activeFpsRange = null
         repeatingBuilder = null
         manualAeEnabled = false
+        activeExposureTargetNs = 0L
+        faceMotion = null
+        pendingLumaTimestampNs = 0L
         lastManualAeNs = 0L
         frameIntervalMs = -1f
         captureMetadata.clear()

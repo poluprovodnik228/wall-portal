@@ -101,7 +101,11 @@ class MainActivity : Activity() {
     private val faceCallback = object : FaceTracker.Callback {
         override fun onObservation(observation: FaceObservation) {
             if (!trackerRunning.get()) return
-            camera?.updateFaceMotion(observation.faceSpeedPxPerSec, observation.faceSizePx)
+            if (observation.faceFound) {
+                camera?.updateFaceMotion(
+                    observation.faceSpeedPxPerSec, observation.faceSizePx, observation.captureTimestampUs,
+                )
+            }
             val cfg = calibration
             val isCalibrated = calibrated
             val hasLandmarks = observation.faceFound &&
@@ -555,13 +559,6 @@ class MainActivity : Activity() {
         calibration = readCalibration(prefs)
         calibrated = prefs.getBoolean("calibrated", false)
         preferredProfile = CaptureProfile.fromName(prefs.getString("captureProfile", null))
-        // The previous adaptive default could pin ISO at the sensor limit.
-        // Recover once on upgrade; subsequent explicit selections are kept.
-        if (!prefs.getBoolean("exposureRecoveryApplied", false)) {
-            if (preferredProfile == CaptureProfile.ADAPTIVE) preferredProfile = CaptureProfile.AUTO
-            prefs.edit().putString("captureProfile", preferredProfile.name)
-                .putBoolean("exposureRecoveryApplied", true).apply()
-        }
         preferredStableFocus = prefs.getBoolean("stableFocus", false)
     }
 

@@ -2,17 +2,18 @@ package com.wallportal.facetracker
 
 /**
  * Chooses a sensor exposure for the adaptive tracking profile. Fast facial
- * motion shortens exposure to limit blur; when ISO is already near its ceiling
- * and the image is still dark, exposure is allowed to grow back to preserve a
- * usable face signal.
+ * motion shortens exposure to limit blur. Use the same frame's luma and
+ * sensor settings to estimate how much ISO that shutter speed would need.
  */
 object AdaptiveExposurePolicy {
     private const val MIN_EXPOSURE_NS = 2_000_000L
+    const val REST_EXPOSURE_NS = 16_666_667L
 
     fun chooseExposureNs(
         faceSpeedPxPerSec: Float,
         faceSizePx: Float,
         rawLuma: Float,
+        measuredExposureNs: Long,
         currentIso: Int,
         maxIso: Int,
         minSensorNs: Long,
@@ -22,21 +23,19 @@ object AdaptiveExposurePolicy {
         val speed = if (faceSpeedPxPerSec.isFinite()) faceSpeedPxPerSec.coerceAtLeast(0f) else 0f
         val size = if (faceSizePx.isFinite() && faceSizePx > 1f) faceSizePx else 90f
         val allowedBlurPx = (size * 0.04f).coerceIn(2.5f, 5.0f)
-        // Even at rest stay at 1/120 s or shorter so a sudden movement does not
-        // start with a full-frame-duration blurred image. Low light may extend
-        // this below when ISO is already saturated.
-        val restExposureNs = minOf(frameDurationNs, 8_333_333L)
-        val motionExposureNs = if (speed > 20f) {
+        val restExposureNs = minOf(frameDurationNs, REST_EXPOSURE_NS)
+        val motionExposureNs = (if (speed > 20f) {
             (allowedBlurPx / speed * 1_000_000_000f).toLong()
         } else {
             restExposureNs
-        }
-        var targetNs = motionExposureNs.coerceIn(MIN_EXPOSURE_NS, frameDurationNs)
-        if (rawLuma.isFinite() && rawLuma > 1f && rawLuma < 45f &&
-            maxIso > 0 && currentIso >= (maxIso * 0.95f).toInt()
+        }).coerceIn(minOf(MIN_EXPOSURE_NS, restExposureNs), restExposureNs)
+        var targetNs = motionExposureNs
+        if (rawLuma.isFinite() && rawLuma > 1f && measuredExposureNs > 0L &&
+            maxIso > 0 && currentIso > 0
         ) {
-            val boost = (70f / rawLuma).coerceIn(1f, 2f)
-            targetNs = (targetNs * boost).toLong()
+            val load = measuredExposureNs.toDouble() * currentIso * (ManualAePolicy.TARGET_LUMA / rawLuma)
+            val noiseLimitedNs = (load / (maxIso * 0.65)).toLong()
+            targetNs = maxOf(targetNs, minOf(noiseLimitedNs, motionExposureNs * 2, restExposureNs))
         }
         return ManualAePolicy.clampExposureNs(targetNs, minSensorNs, maxSensorNs, frameDurationNs)
     }

@@ -29,6 +29,8 @@ enum class CaptureProfile(
 }
 
 object ManualAePolicy {
+    const val TARGET_LUMA = 78f
+
     fun clampExposureNs(
         targetNs: Long,
         minNs: Long,
@@ -47,17 +49,18 @@ object ManualAePolicy {
         targetLuma: Float,
         minIso: Int,
         maxIso: Int,
+        exposureRatio: Double = 1.0,
     ): Int {
         if (!rawLuma.isFinite() || rawLuma <= 1f || minIso <= 0) return currentIso
         val safeMax = maxIso.coerceAtLeast(minIso)
         val scale = (targetLuma / rawLuma).coerceIn(0.80f, 1.25f)
-        return (currentIso * scale).roundToInt().coerceIn(minIso, safeMax)
+        return (currentIso * scale * exposureRatio).roundToInt().coerceIn(minIso, safeMax)
     }
 
     fun initialIso(profile: CaptureProfile, minIso: Int, maxIso: Int): Int {
         val preferred = when (profile) {
             CaptureProfile.AUTO -> 1600
-            CaptureProfile.ADAPTIVE -> 3200
+            CaptureProfile.ADAPTIVE -> 1600
             CaptureProfile.LOW_LIGHT -> 1600
             CaptureProfile.BALANCED -> 3200
             CaptureProfile.MOTION -> 5000
