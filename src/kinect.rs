@@ -278,6 +278,7 @@ struct FreenectApi {
 }
 
 unsafe impl Send for FreenectApi {}
+unsafe impl Sync for FreenectApi {}
 
 impl FreenectApi {
     fn load() -> Result<Self, String> {
@@ -651,6 +652,88 @@ fn close_depth_stream(api: &FreenectApi, fctx: *mut c_void, dev: *mut c_void, mo
     }
 }
 
+fn motor_control_loop(
+    api: &FreenectApi,
+    dev_addr: usize,
+    config: &Mutex<KinectConfig>,
+    state: &Mutex<SharedState>,
+    stop: &AtomicBool,
+    open: &AtomicBool,
+    head_aim: &Mutex<Option<(f32, Instant)>>,
+) {
+    let dev = dev_addr as *mut c_void;
+    let mut last_led: Option<u8> = None;
+    let mut last_tilt: Option<f32> = None;
+    let mut current_tilt: Option<f32> = None;
+    let mut current_accel: Option<[f32; 3]> = None;
+    let mut auto_target: Option<f32> = None;
+    while open.load(Ordering::Relaxed) && !stop.load(Ordering::Relaxed) {
+        let cfg = *config.lock().unwrap();
+        if last_led != Some(cfg.led_mode) {
+            let _ = unsafe { (api.set_led)(dev, cfg.led_mode as c_int) };
+            last_led = Some(cfg.led_mode);
+        }
+        if unsafe { (api.update_tilt_state)(dev) } >= 0 {
+            let st_ptr = unsafe { (api.get_tilt_state)(dev) };
+            if !st_ptr.is_null() {
+                let degs = unsafe { (api.get_tilt_degs)(st_ptr) };
+                if degs.is_finite() {
+                    current_tilt = Some(degs as f32);
+                }
+                let (mut ax, mut ay, mut az) = (0.0f64, 0.0f64, 0.0f64);
+                unsafe { (api.get_mks_accel)(st_ptr, &mut ax, &mut ay, &mut az) };
+                if ax.is_finite() && ay.is_finite() && az.is_finite() {
+                    current_accel = Some([ax as f32, ay as f32, az as f32]);
+                }
+            }
+        }
+        let tilt_command = if cfg.auto_tilt {
+            let aim = *head_aim.lock().unwrap();
+            match aim {
+                Some((err, at)) if at.elapsed() <= Duration::from_millis(800) => {
+                    let delta = auto_tilt_delta(err);
+                    if delta.abs() > 0.001 {
+                        let base = current_tilt
+                            .or(auto_target)
+                            .or(last_tilt)
+                            .unwrap_or(0.0);
+                        let target = (base + delta).clamp(-30.0, 30.0);
+                        auto_target = Some(target);
+                        Some(target)
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        } else {
+            auto_target = None;
+            cfg.tilt_deg
+        };
+        if let Some(t) = tilt_command {
+            if last_tilt
+                .map(|prev| (prev - t).abs() > 0.08)
+                .unwrap_or(true)
+            {
+                let _ = unsafe { (api.set_tilt_degs)(dev, t as f64) };
+                last_tilt = Some(t);
+            }
+        }
+        {
+            let mut st = state.lock().unwrap();
+            st.snapshot.motor_available = true;
+            st.snapshot.tilt_deg = current_tilt;
+            st.snapshot.accel = current_accel;
+        }
+        for _ in 0..25 {
+            if !open.load(Ordering::Relaxed) || stop.load(Ordering::Relaxed) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
 fn capture_loop(
     api: FreenectApi,
     config: Arc<Mutex<KinectConfig>>,
@@ -718,160 +801,116 @@ fn capture_loop(
         fps_started = Instant::now();
         video_fps_frames = 0;
         video_fps_started = Instant::now();
-        let mut last_control: Option<Instant> = None;
-        let mut last_led: Option<u8> = None;
-        let mut last_tilt: Option<f32> = None;
-        let mut current_tilt: Option<f32> = None;
-        let mut current_accel: Option<[f32; 3]> = None;
-        let mut last_head_err: Option<f32> = None;
-        let mut last_head_at: Option<Instant> = None;
-        let mut auto_target: Option<f32> = None;
-        while !stop.load(Ordering::Relaxed) {
-            let rc = unsafe { (api.process_events)(fctx) };
-            if rc < 0 {
-                break;
-            }
-            if motor {
-                let now = Instant::now();
-                let due = last_control
-                    .map(|t| now.duration_since(t) >= Duration::from_millis(250))
-                    .unwrap_or(true);
-                if due {
-                    last_control = Some(now);
-                    let cfg = *config.lock().unwrap();
-                    if last_led != Some(cfg.led_mode) {
-                        let _ = unsafe { (api.set_led)(dev, cfg.led_mode as c_int) };
-                        last_led = Some(cfg.led_mode);
-                    }
-                    if unsafe { (api.update_tilt_state)(dev) } >= 0 {
-                        let st_ptr = unsafe { (api.get_tilt_state)(dev) };
-                        if !st_ptr.is_null() {
-                            let degs = unsafe { (api.get_tilt_degs)(st_ptr) };
-                            if degs.is_finite() {
-                                current_tilt = Some(degs as f32);
-                            }
-                            let (mut ax, mut ay, mut az) = (0.0f64, 0.0f64, 0.0f64);
-                            unsafe {
-                                (api.get_mks_accel)(st_ptr, &mut ax, &mut ay, &mut az)
-                            };
-                            if ax.is_finite() && ay.is_finite() && az.is_finite() {
-                                current_accel = Some([ax as f32, ay as f32, az as f32]);
-                            }
-                        }
-                    }
-                    let tilt_command = if cfg.auto_tilt {
-                        match (last_head_err, last_head_at) {
-                            (Some(err), Some(at))
-                                if at.elapsed() <= Duration::from_millis(800) =>
-                            {
-                                let delta = auto_tilt_delta(err);
-                                if delta.abs() > 0.001 {
-                                    let base = current_tilt
-                                        .or(auto_target)
-                                        .or(last_tilt)
-                                        .unwrap_or(0.0);
-                                    let target = (base + delta).clamp(-30.0, 30.0);
-                                    auto_target = Some(target);
-                                    Some(target)
-                                } else {
-                                    None
-                                }
-                            }
-                            _ => None,
-                        }
-                    } else {
-                        auto_target = None;
-                        cfg.tilt_deg
-                    };
-                    if let Some(t) = tilt_command {
-                        let send = if cfg.auto_tilt {
-                            true
-                        } else {
-                            last_tilt
-                                .map(|prev| (prev - t).abs() > 0.08)
-                                .unwrap_or(true)
-                        };
-                        if send {
-                            let _ = unsafe { (api.set_tilt_degs)(dev, t as f64) };
-                            last_tilt = Some(t);
-                        }
-                    }
-                    let mut st = state.lock().unwrap();
-                    st.snapshot.motor_available = true;
-                    st.snapshot.tilt_deg = current_tilt;
-                    st.snapshot.accel = current_accel;
-                }
-            }
-            let has_depth = callback_ctx.received;
-            let has_video = callback_ctx.video_received;
-            if !has_depth && !has_video {
-                std::thread::sleep(Duration::from_millis(1));
-                continue;
-            }
-            callback_ctx.received = false;
-            callback_ctx.video_received = false;
-            let cfg = *config.lock().unwrap();
-            if has_depth {
-                let detection = detect_head(&callback_ctx.frame, &cfg, &mut scratch);
-                if let Some(det) = detection {
-                    let cy = (det.head_box[1] + det.head_box[3]) * 0.5;
-                    let half_h = KINECT_H as f32 * 0.5;
-                    last_head_err = Some((cy - half_h) / half_h);
-                    last_head_at = Some(Instant::now());
-                }
-                build_preview(&callback_ctx.frame, &cfg, &mut preview.rgba);
-                preview_seq = preview_seq.wrapping_add(1);
-                frame_count += 1;
-                fps_frames += 1;
-                let elapsed = fps_started.elapsed().as_secs_f32();
-                if elapsed >= 0.5 {
-                    fps = fps_frames as f32 / elapsed;
-                    fps_frames = 0;
-                    fps_started = Instant::now();
-                }
-                let mut st = state.lock().unwrap();
-                st.snapshot.connected = true;
-                st.snapshot.error = None;
-                st.snapshot.motor_available = motor;
-                st.snapshot.tilt_deg = current_tilt;
-                st.snapshot.accel = current_accel;
-                st.snapshot.fps = fps;
-                st.snapshot.frames = frame_count;
-                st.snapshot.last_frame_at = Some(Instant::now());
-                st.snapshot.preview_seq = preview_seq;
-                st.snapshot.preview = Some(Arc::new(PreviewFrame {
-                    width: preview.width,
-                    height: preview.height,
-                    rgba: preview.rgba.clone(),
-                }));
-                st.snapshot.head = detection;
-            }
-            if has_video {
-                build_video_preview(&callback_ctx.video, &mut video_preview.rgba);
-                video_seq = video_seq.wrapping_add(1);
-                video_frames += 1;
-                video_fps_frames += 1;
-                let elapsed = video_fps_started.elapsed().as_secs_f32();
-                if elapsed >= 0.5 {
-                    video_fps = video_fps_frames as f32 / elapsed;
-                    video_fps_frames = 0;
-                    video_fps_started = Instant::now();
-                }
-                let mut st = state.lock().unwrap();
-                st.snapshot.connected = true;
-                st.snapshot.error = None;
-                st.snapshot.motor_available = motor;
-                st.snapshot.last_frame_at = Some(Instant::now());
-                st.snapshot.video_seq = video_seq;
-                st.snapshot.video_fps = video_fps;
-                st.snapshot.video_frames = video_frames;
-                st.snapshot.video_preview = Some(Arc::new(PreviewFrame {
-                    width: video_preview.width,
-                    height: video_preview.height,
-                    rgba: video_preview.rgba.clone(),
-                }));
+        {
+            let mut st = state.lock().unwrap();
+            st.snapshot.motor_available = motor;
+            if !motor {
+                st.snapshot.tilt_deg = None;
+                st.snapshot.accel = None;
             }
         }
+        let open_flag = AtomicBool::new(true);
+        let head_aim: Mutex<Option<(f32, Instant)>> = Mutex::new(None);
+        std::thread::scope(|scope| {
+            let motor_handle = if motor {
+                let api_ref = &api;
+                let config_ref = &config;
+                let state_ref = &state;
+                let stop_ref = &stop;
+                let open_ref = &open_flag;
+                let aim_ref = &head_aim;
+                let dev_addr = dev as usize;
+                Some(scope.spawn(move || {
+                    motor_control_loop(
+                        api_ref,
+                        dev_addr,
+                        config_ref,
+                        state_ref,
+                        stop_ref,
+                        open_ref,
+                        aim_ref,
+                    )
+                }))
+            } else {
+                None
+            };
+            while !stop.load(Ordering::Relaxed) {
+                let rc = unsafe { (api.process_events)(fctx) };
+                if rc < 0 {
+                    break;
+                }
+                let has_depth = callback_ctx.received;
+                let has_video = callback_ctx.video_received;
+                if !has_depth && !has_video {
+                    std::thread::sleep(Duration::from_millis(1));
+                    continue;
+                }
+                callback_ctx.received = false;
+                callback_ctx.video_received = false;
+                let cfg = *config.lock().unwrap();
+                if has_depth {
+                    let detection = detect_head(&callback_ctx.frame, &cfg, &mut scratch);
+                    if let Some(det) = detection {
+                        let cy = (det.head_box[1] + det.head_box[3]) * 0.5;
+                        let half_h = KINECT_H as f32 * 0.5;
+                        *head_aim.lock().unwrap() = Some(((cy - half_h) / half_h, Instant::now()));
+                    }
+                    build_preview(&callback_ctx.frame, &cfg, &mut preview.rgba);
+                    preview_seq = preview_seq.wrapping_add(1);
+                    frame_count += 1;
+                    fps_frames += 1;
+                    let elapsed = fps_started.elapsed().as_secs_f32();
+                    if elapsed >= 0.5 {
+                        fps = fps_frames as f32 / elapsed;
+                        fps_frames = 0;
+                        fps_started = Instant::now();
+                    }
+                    let mut st = state.lock().unwrap();
+                    st.snapshot.connected = true;
+                    st.snapshot.error = None;
+                    st.snapshot.motor_available = motor;
+                    st.snapshot.fps = fps;
+                    st.snapshot.frames = frame_count;
+                    st.snapshot.last_frame_at = Some(Instant::now());
+                    st.snapshot.preview_seq = preview_seq;
+                    st.snapshot.preview = Some(Arc::new(PreviewFrame {
+                        width: preview.width,
+                        height: preview.height,
+                        rgba: preview.rgba.clone(),
+                    }));
+                    st.snapshot.head = detection;
+                }
+                if has_video {
+                    build_video_preview(&callback_ctx.video, &mut video_preview.rgba);
+                    video_seq = video_seq.wrapping_add(1);
+                    video_frames += 1;
+                    video_fps_frames += 1;
+                    let elapsed = video_fps_started.elapsed().as_secs_f32();
+                    if elapsed >= 0.5 {
+                        video_fps = video_fps_frames as f32 / elapsed;
+                        video_fps_frames = 0;
+                        video_fps_started = Instant::now();
+                    }
+                    let mut st = state.lock().unwrap();
+                    st.snapshot.connected = true;
+                    st.snapshot.error = None;
+                    st.snapshot.motor_available = motor;
+                    st.snapshot.last_frame_at = Some(Instant::now());
+                    st.snapshot.video_seq = video_seq;
+                    st.snapshot.video_fps = video_fps;
+                    st.snapshot.video_frames = video_frames;
+                    st.snapshot.video_preview = Some(Arc::new(PreviewFrame {
+                        width: video_preview.width,
+                        height: video_preview.height,
+                        rgba: video_preview.rgba.clone(),
+                    }));
+                }
+            }
+            open_flag.store(false, Ordering::Relaxed);
+            if let Some(handle) = motor_handle {
+                let _ = handle.join();
+            }
+        });
         close_depth_stream(&api, fctx, dev, motor);
         if stop.load(Ordering::Relaxed) {
             break;
