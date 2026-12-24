@@ -128,5 +128,23 @@
   "village_scale": 0.25,
   "fov_scale": 1.15,
   "auto_day_cycle": false,
-  "day_cycle_phase": 0.0
+  "day_cycle_phase": 0.0,
+  "kinect": {
+    "offset_x": 0.0,
+    "offset_y": 0.0,
+    "offset_z": 0.0,
+    "fov_x_deg": 57.0,
+    "fov_y_deg": 43.0,
+    "min_depth_m": 0.6,
+    "max_depth_m": 3.5,
+    "invert_x": false,
+    "invert_y": false,
+    "roll_deg": 0.0,
+    "pitch_deg": 0.0,
+    "yaw_deg": 0.0,
+    "head_band_m": 0.22,
+    "foreground_margin_m": 0.45,
+    "min_head_px": 80,
+    "preview_rgb": true
+  }
 }

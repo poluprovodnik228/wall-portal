@@ -298,6 +298,8 @@ struct WallPortalApp {
     kinect_state: KinectSnapshot,
     kinect_preview_seq: u64,
     kinect_preview_tex: Option<egui::TextureHandle>,
+    kinect_video_seq: u64,
+    kinect_video_tex: Option<egui::TextureHandle>,
 
     held_keys: HashSet<KeyCode>,
     drag: Option<DragState>,
@@ -647,6 +649,8 @@ impl WallPortalApp {
             kinect_state,
             kinect_preview_seq: 0,
             kinect_preview_tex: None,
+            kinect_video_seq: 0,
+            kinect_video_tex: None,
             held_keys: HashSet::new(),
             drag: None,
             selected_point: None,
@@ -760,6 +764,24 @@ impl WallPortalApp {
                 } else {
                     self.kinect_preview_tex = Some(self.egui_ctx.load_texture(
                         "kinect-depth",
+                        color,
+                        egui::TextureOptions::LINEAR,
+                    ));
+                }
+            }
+        }
+        if let Some(preview) = snap.video_preview.as_ref() {
+            if snap.video_seq != self.kinect_video_seq {
+                self.kinect_video_seq = snap.video_seq;
+                let color = egui::ColorImage::from_rgba_unmultiplied(
+                    [preview.width, preview.height],
+                    &preview.rgba,
+                );
+                if let Some(tex) = self.kinect_video_tex.as_mut() {
+                    tex.set(color, egui::TextureOptions::LINEAR);
+                } else {
+                    self.kinect_video_tex = Some(self.egui_ctx.load_texture(
+                        "kinect-rgb",
                         color,
                         egui::TextureOptions::LINEAR,
                     ));
@@ -942,7 +964,7 @@ impl WallPortalApp {
                     .map(|h| (h.pixels, h.depth_m))
                     .unwrap_or((0, 0.0));
                 eprintln!(
-                    "[diag] fps={} avg={:.1} scale={:.2} rt={}x{} radius={:.0} locked={} world={:?} kinect_conn={} kinect_fps={:.1} kinect_age_ms={:.1} kinect_head_px={} kinect_z={:.2} eye=({:.2},{:.2},{:.2})",
+                    "[diag] fps={} avg={:.1} scale={:.2} rt={}x{} radius={:.0} locked={} world={:?} kinect_conn={} kinect_fps={:.1} kinect_rgb_fps={:.1} kinect_age_ms={:.1} kinect_head_px={} kinect_z={:.2} eye=({:.2},{:.2},{:.2})",
                     self.fps_display,
                     self.fps_avg,
                     self.render_scale,
@@ -953,6 +975,7 @@ impl WallPortalApp {
                     self.render_state.world,
                     self.kinect_state.connected,
                     self.kinect_state.fps,
+                    self.kinect_state.video_fps,
                     kinect_age_ms,
                     head_px,
                     head_z,
@@ -2167,6 +2190,7 @@ impl WallPortalApp {
                                 .show(ui, |ui| {
                                     let connected = self.kinect_state.connected;
                                     let has_head = self.kinect_state.head.is_some();
+                                    let mut cfg_changed = false;
                                     let status_col = if !connected {
                                         Color32::from_rgb(229, 72, 77)
                                     } else if has_head {
@@ -2181,11 +2205,11 @@ impl WallPortalApp {
                                         );
                                         ui.painter().circle_filled(dot.center(), 5.0, status_col);
                                         let txt = if !connected {
-                                            "Нет устройства"
-                                        } else if has_head {
-                                            "Голова найдена"
+                                            "Нет устройства".to_string()
+                                        } else if let Some(head) = self.kinect_state.head {
+                                            format!("Голова найдена · {} точек", head.pixels)
                                         } else {
-                                            "Подключён, ищу голову"
+                                            "Подключён, ищу голову".to_string()
                                         };
                                         ui.label(egui::RichText::new(txt).size(11.5));
                                     });
@@ -2199,8 +2223,10 @@ impl WallPortalApp {
                                     if connected {
                                         ui.label(
                                             egui::RichText::new(format!(
-                                                "{:.0} FPS · кадров {}",
-                                                self.kinect_state.fps, self.kinect_state.frames
+                                                "Глубина {:.0} FPS · RGB {:.0} FPS · кадров {}",
+                                                self.kinect_state.fps,
+                                                self.kinect_state.video_fps,
+                                                self.kinect_state.frames
                                             ))
                                             .monospace()
                                             .size(10.5)
@@ -2208,7 +2234,30 @@ impl WallPortalApp {
                                         );
                                     }
 
-                                    if let Some(tex) = self.kinect_preview_tex.as_ref() {
+                                    ui.horizontal(|ui| {
+                                        if ui
+                                            .selectable_label(!self.kinect_config.preview_rgb, "Глубина")
+                                            .clicked()
+                                            && self.kinect_config.preview_rgb
+                                        {
+                                            self.kinect_config.preview_rgb = false;
+                                            cfg_changed = true;
+                                        }
+                                        if ui
+                                            .selectable_label(self.kinect_config.preview_rgb, "RGB-камера")
+                                            .clicked()
+                                            && !self.kinect_config.preview_rgb
+                                        {
+                                            self.kinect_config.preview_rgb = true;
+                                            cfg_changed = true;
+                                        }
+                                    });
+                                    let preview_tex = if self.kinect_config.preview_rgb {
+                                        self.kinect_video_tex.as_ref()
+                                    } else {
+                                        self.kinect_preview_tex.as_ref()
+                                    };
+                                    if let Some(tex) = preview_tex {
                                         let width = ui.available_width().max(120.0);
                                         let height = width * 3.0 / 4.0;
                                         let (slot, _) = ui.allocate_exact_size(
@@ -2223,31 +2272,45 @@ impl WallPortalApp {
                                             Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
                                             Color32::WHITE,
                                         );
-                                        if let Some(head) = self.kinect_state.head {
-                                            let px = |x: f32, y: f32| {
-                                                Pos2::new(
-                                                    slot.min.x + x / kinect::KINECT_W as f32 * slot.width(),
-                                                    slot.min.y + y / kinect::KINECT_H as f32 * slot.height(),
-                                                )
-                                            };
-                                            let r = Rect::from_min_max(
-                                                px(head.head_box[0], head.head_box[1]),
-                                                px(head.head_box[2], head.head_box[3]),
-                                            );
-                                            painter.rect_stroke(
-                                                r,
-                                                2.0,
-                                                Stroke::new(1.5_f32, Color32::from_rgb(76, 195, 138)),
-                                            );
-                                            painter.circle_filled(
-                                                r.center(),
-                                                3.0,
-                                                Color32::from_rgb(229, 160, 64),
-                                            );
+                                        if !self.kinect_config.preview_rgb {
+                                            if let Some(head) = self.kinect_state.head {
+                                                let px = |x: f32, y: f32| {
+                                                    Pos2::new(
+                                                        slot.min.x
+                                                            + x / kinect::KINECT_W as f32
+                                                                * slot.width(),
+                                                        slot.min.y
+                                                            + y / kinect::KINECT_H as f32
+                                                                * slot.height(),
+                                                    )
+                                                };
+                                                let r = Rect::from_min_max(
+                                                    px(head.head_box[0], head.head_box[1]),
+                                                    px(head.head_box[2], head.head_box[3]),
+                                                );
+                                                painter.rect_stroke(
+                                                    r,
+                                                    2.0,
+                                                    Stroke::new(
+                                                        1.5_f32,
+                                                        Color32::from_rgb(76, 195, 138),
+                                                    ),
+                                                );
+                                                painter.circle_filled(
+                                                    r.center(),
+                                                    3.0,
+                                                    Color32::from_rgb(229, 160, 64),
+                                                );
+                                            }
                                         }
                                     } else {
+                                        let msg = if self.kinect_config.preview_rgb {
+                                            "RGB-превью пока недоступно"
+                                        } else {
+                                            "Превью глубины пока недоступно"
+                                        };
                                         ui.label(
-                                            egui::RichText::new("Превью глубины пока недоступно")
+                                            egui::RichText::new(msg)
                                                 .size(10.0)
                                                 .color(Color32::from_rgb(133, 133, 139)),
                                         );
@@ -2268,7 +2331,6 @@ impl WallPortalApp {
                                             .size(10.0)
                                             .color(Color32::from_rgb(133, 133, 139)),
                                     );
-                                    let mut cfg_changed = false;
                                     ui.horizontal(|ui| {
                                         cfg_changed |= ui
                                             .add(
@@ -2327,6 +2389,49 @@ impl WallPortalApp {
                                             .checkbox(&mut self.kinect_config.invert_y, "Инверсия Y")
                                             .changed();
                                     });
+                                    ui.separator();
+                                    ui.label(egui::RichText::new("Ориентация камеры").size(12.0));
+                                    cfg_changed |= ui
+                                        .add(
+                                            egui::Slider::new(&mut self.kinect_config.roll_deg, -180.0..=180.0)
+                                                .text("Крен"),
+                                        )
+                                        .changed();
+                                    cfg_changed |= ui
+                                        .add(
+                                            egui::Slider::new(&mut self.kinect_config.pitch_deg, -60.0..=60.0)
+                                                .text("Наклон"),
+                                        )
+                                        .changed();
+                                    cfg_changed |= ui
+                                        .add(
+                                            egui::Slider::new(&mut self.kinect_config.yaw_deg, -60.0..=60.0)
+                                                .text("Рыскание"),
+                                        )
+                                        .changed();
+                                    ui.separator();
+                                    ui.label(egui::RichText::new("Захват").size(12.0));
+                                    cfg_changed |= ui
+                                        .add(
+                                            egui::Slider::new(&mut self.kinect_config.head_band_m, 0.12..=0.40)
+                                                .text("Высота головы, м"),
+                                        )
+                                        .changed();
+                                    cfg_changed |= ui
+                                        .add(
+                                            egui::Slider::new(
+                                                &mut self.kinect_config.foreground_margin_m,
+                                                0.15..=1.0,
+                                            )
+                                            .text("Запас плана, м"),
+                                        )
+                                        .changed();
+                                    cfg_changed |= ui
+                                        .add(
+                                            egui::Slider::new(&mut self.kinect_config.min_head_px, 20..=400)
+                                                .text("Мин. точек"),
+                                        )
+                                        .changed();
                                     if ui.button("Сбросить калибровку").clicked() {
                                         self.kinect_config = KinectConfig::default();
                                         cfg_changed = true;

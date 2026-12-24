@@ -1,4 +1,4 @@
-use glam::Vec3;
+use glam::{Mat3, Vec3};
 use serde::{Deserialize, Serialize};
 use std::ffi::CString;
 use std::os::raw::{c_char, c_int, c_void};
@@ -23,6 +23,15 @@ fn default_min_depth() -> f32 {
 fn default_max_depth() -> f32 {
     3.5
 }
+fn default_head_band_m() -> f32 {
+    0.22
+}
+fn default_foreground_margin_m() -> f32 {
+    0.45
+}
+fn default_min_head_px() -> u32 {
+    80
+}
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct KinectConfig {
@@ -44,6 +53,20 @@ pub struct KinectConfig {
     pub invert_x: bool,
     #[serde(default)]
     pub invert_y: bool,
+    #[serde(default)]
+    pub roll_deg: f32,
+    #[serde(default)]
+    pub pitch_deg: f32,
+    #[serde(default)]
+    pub yaw_deg: f32,
+    #[serde(default = "default_head_band_m")]
+    pub head_band_m: f32,
+    #[serde(default = "default_foreground_margin_m")]
+    pub foreground_margin_m: f32,
+    #[serde(default = "default_min_head_px")]
+    pub min_head_px: u32,
+    #[serde(default)]
+    pub preview_rgb: bool,
 }
 
 impl Default for KinectConfig {
@@ -58,6 +81,13 @@ impl Default for KinectConfig {
             max_depth_m: default_max_depth(),
             invert_x: false,
             invert_y: false,
+            roll_deg: 0.0,
+            pitch_deg: 0.0,
+            yaw_deg: 0.0,
+            head_band_m: default_head_band_m(),
+            foreground_margin_m: default_foreground_margin_m(),
+            min_head_px: default_min_head_px(),
+            preview_rgb: false,
         }
     }
 }
@@ -78,6 +108,21 @@ impl KinectConfig {
             max_depth_m,
             invert_x: self.invert_x,
             invert_y: self.invert_y,
+            roll_deg: finite(self.roll_deg, 0.0).clamp(-180.0, 180.0),
+            pitch_deg: finite(self.pitch_deg, 0.0).clamp(-60.0, 60.0),
+            yaw_deg: finite(self.yaw_deg, 0.0).clamp(-60.0, 60.0),
+            head_band_m: finite(self.head_band_m, default_head_band_m()).clamp(0.08, 0.5),
+            foreground_margin_m: finite(
+                self.foreground_margin_m,
+                default_foreground_margin_m(),
+            )
+            .clamp(0.15, 2.0),
+            min_head_px: if self.min_head_px == 0 {
+                default_min_head_px()
+            } else {
+                self.min_head_px.clamp(10, 5000)
+            },
+            preview_rgb: self.preview_rgb,
         }
     }
 }
@@ -106,6 +151,10 @@ pub struct KinectSnapshot {
     pub last_frame_at: Option<Instant>,
     pub preview_seq: u64,
     pub preview: Option<Arc<PreviewFrame>>,
+    pub video_seq: u64,
+    pub video_preview: Option<Arc<PreviewFrame>>,
+    pub video_fps: f32,
+    pub video_frames: u64,
     pub head: Option<KinectDetection>,
 }
 
@@ -119,6 +168,10 @@ impl Default for KinectSnapshot {
             last_frame_at: None,
             preview_seq: 0,
             preview: None,
+            video_seq: 0,
+            video_preview: None,
+            video_fps: 0.0,
+            video_frames: 0,
             head: None,
         }
     }
@@ -168,6 +221,11 @@ struct FreenectApi {
     set_depth_callback: SetDepthCallbackFn,
     start_depth: StartDepthFn,
     stop_depth: StopDepthFn,
+    find_video_mode: FindDepthModeFn,
+    set_video_mode: SetDepthModeFn,
+    set_video_callback: SetDepthCallbackFn,
+    start_video: StartDepthFn,
+    stop_video: StopDepthFn,
     process_events: ProcessEventsFn,
 }
 
@@ -249,6 +307,22 @@ impl FreenectApi {
                         stop_depth: std::mem::transmute::<*mut c_void, StopDepthFn>(load(
                             "freenect_stop_depth",
                         )?),
+                        find_video_mode: std::mem::transmute::<*mut c_void, FindDepthModeFn>(
+                            load("freenect_find_video_mode")?,
+                        ),
+                        set_video_mode: std::mem::transmute::<*mut c_void, SetDepthModeFn>(
+                            load("freenect_set_video_mode")?,
+                        ),
+                        set_video_callback: std::mem::transmute::<
+                            *mut c_void,
+                            SetDepthCallbackFn,
+                        >(load("freenect_set_video_callback")?),
+                        start_video: std::mem::transmute::<*mut c_void, StartDepthFn>(load(
+                            "freenect_start_video",
+                        )?),
+                        stop_video: std::mem::transmute::<*mut c_void, StopDepthFn>(load(
+                            "freenect_stop_video",
+                        )?),
                         process_events: std::mem::transmute::<*mut c_void, ProcessEventsFn>(
                             load("freenect_process_events")?,
                         ),
@@ -284,6 +358,7 @@ const RTLD_LOCAL: c_int = 0;
 const FREENECT_DEVICE_CAMERA: c_int = 0x02;
 const FREENECT_RESOLUTION_MEDIUM: c_int = 1;
 const FREENECT_DEPTH_MM: c_int = 5;
+const FREENECT_VIDEO_RGB: c_int = 0;
 
 extern "C" {
     fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
@@ -306,6 +381,8 @@ fn dl_error() -> String {
 struct CallbackCtx {
     frame: Vec<u16>,
     received: bool,
+    video: Vec<u8>,
+    video_received: bool,
 }
 
 static CALLBACK_CTX: AtomicPtr<CallbackCtx> = AtomicPtr::new(std::ptr::null_mut());
@@ -329,6 +406,24 @@ unsafe extern "C" fn depth_callback(
         KINECT_W * KINECT_H,
     );
     ctx.received = true;
+}
+
+unsafe extern "C" fn video_callback(
+    _dev: *mut c_void,
+    video: *mut c_void,
+    _timestamp: u32,
+) {
+    if video.is_null() {
+        return;
+    }
+    let ptr = CALLBACK_CTX.load(Ordering::Acquire);
+    if ptr.is_null() {
+        return;
+    }
+    let ctx = &mut *ptr;
+    let len = ctx.video.len();
+    std::ptr::copy_nonoverlapping(video as *const u8, ctx.video.as_mut_ptr(), len);
+    ctx.video_received = true;
 }
 
 pub struct KinectDevice {
@@ -391,8 +486,8 @@ fn open_depth_stream(
         if (api.init)(&mut fctx, std::ptr::null_mut()) < 0 {
             return Err("freenect_init failed".into());
         }
-        // Open only the depth camera: the audio subdevice rejects open on
-        // many DIY setups and makes libfreenect fail the whole device.
+        // Open only the camera subdevice: the audio/motor path on 1473
+        // devices rejects open on many DIY setups and aborts the whole device.
         (api.select_subdevices)(fctx, FREENECT_DEVICE_CAMERA);
         if (api.open_device)(fctx, &mut dev, 0) < 0 {
             (api.shutdown)(fctx);
@@ -409,14 +504,21 @@ fn open_depth_stream(
             (api.shutdown)(fctx);
             return Err("Не удалось включить режим глубины".into());
         }
+        let vmode = (api.find_video_mode)(FREENECT_RESOLUTION_MEDIUM, FREENECT_VIDEO_RGB);
+        let video_ok = vmode.is_valid != 0 && (api.set_video_mode)(dev, vmode) >= 0;
         CALLBACK_CTX.store(callback_ctx as *mut CallbackCtx, Ordering::Release);
         (api.set_depth_callback)(dev, Some(depth_callback));
+        (api.set_video_callback)(dev, Some(video_callback));
         if (api.start_depth)(dev) < 0 {
             CALLBACK_CTX.store(std::ptr::null_mut(), Ordering::Release);
             (api.set_depth_callback)(dev, None);
+            (api.set_video_callback)(dev, None);
             (api.close_device)(dev);
             (api.shutdown)(fctx);
             return Err("Не удалось запустить поток глубины".into());
+        }
+        if video_ok {
+            let _ = (api.start_video)(dev);
         }
     }
     Ok((fctx, dev))
@@ -426,6 +528,8 @@ fn close_depth_stream(api: &FreenectApi, fctx: *mut c_void, dev: *mut c_void) {
     unsafe {
         CALLBACK_CTX.store(std::ptr::null_mut(), Ordering::Release);
         (api.set_depth_callback)(dev, None);
+        (api.set_video_callback)(dev, None);
+        (api.stop_video)(dev);
         (api.stop_depth)(dev);
         (api.close_device)(dev);
         (api.shutdown)(fctx);
@@ -442,8 +546,15 @@ fn capture_loop(
     let mut callback_ctx = CallbackCtx {
         frame: vec![0; KINECT_W * KINECT_H],
         received: false,
+        video: vec![0; KINECT_W * KINECT_H * 3],
+        video_received: false,
     };
     let mut preview = PreviewFrame {
+        width: PREVIEW_W,
+        height: PREVIEW_H,
+        rgba: vec![0; PREVIEW_W * PREVIEW_H * 4],
+    };
+    let mut video_preview = PreviewFrame {
         width: PREVIEW_W,
         height: PREVIEW_H,
         rgba: vec![0; PREVIEW_W * PREVIEW_H * 4],
@@ -453,6 +564,11 @@ fn capture_loop(
     let mut fps_started: Instant;
     let mut fps = 0.0f32;
     let mut preview_seq = 0u64;
+    let mut video_frames = 0u64;
+    let mut video_fps_frames: u32;
+    let mut video_fps_started: Instant;
+    let mut video_fps = 0.0f32;
+    let mut video_seq = 0u64;
 
     while !stop.load(Ordering::Relaxed) {
         let (fctx, dev) = match open_depth_stream(&api, &mut callback_ctx) {
@@ -461,6 +577,8 @@ fn capture_loop(
                 let mut st = state.lock().unwrap();
                 st.snapshot.connected = false;
                 st.snapshot.head = None;
+                st.snapshot.preview = None;
+                st.snapshot.video_preview = None;
                 st.snapshot.error = Some(err);
                 drop(st);
                 std::thread::sleep(Duration::from_millis(500));
@@ -469,44 +587,72 @@ fn capture_loop(
         };
         fps_frames = 0;
         fps_started = Instant::now();
-        let mut open = true;
-        while open && !stop.load(Ordering::Relaxed) {
+        video_fps_frames = 0;
+        video_fps_started = Instant::now();
+        while !stop.load(Ordering::Relaxed) {
             let rc = unsafe { (api.process_events)(fctx) };
             if rc < 0 {
                 break;
             }
-            if !callback_ctx.received {
+            let has_depth = callback_ctx.received;
+            let has_video = callback_ctx.video_received;
+            if !has_depth && !has_video {
                 std::thread::sleep(Duration::from_millis(1));
                 continue;
             }
             callback_ctx.received = false;
+            callback_ctx.video_received = false;
             let cfg = *config.lock().unwrap();
-            let detection = detect_head(&callback_ctx.frame, &cfg, &mut scratch);
-            build_preview(&callback_ctx.frame, &cfg, &mut preview.rgba);
-            preview_seq = preview_seq.wrapping_add(1);
-            frame_count += 1;
-            fps_frames += 1;
-            let elapsed = fps_started.elapsed().as_secs_f32();
-            if elapsed >= 0.5 {
-                fps = fps_frames as f32 / elapsed;
-                fps_frames = 0;
-                fps_started = Instant::now();
+            if has_depth {
+                let detection = detect_head(&callback_ctx.frame, &cfg, &mut scratch);
+                build_preview(&callback_ctx.frame, &cfg, &mut preview.rgba);
+                preview_seq = preview_seq.wrapping_add(1);
+                frame_count += 1;
+                fps_frames += 1;
+                let elapsed = fps_started.elapsed().as_secs_f32();
+                if elapsed >= 0.5 {
+                    fps = fps_frames as f32 / elapsed;
+                    fps_frames = 0;
+                    fps_started = Instant::now();
+                }
+                let mut st = state.lock().unwrap();
+                st.snapshot.connected = true;
+                st.snapshot.error = None;
+                st.snapshot.fps = fps;
+                st.snapshot.frames = frame_count;
+                st.snapshot.last_frame_at = Some(Instant::now());
+                st.snapshot.preview_seq = preview_seq;
+                st.snapshot.preview = Some(Arc::new(PreviewFrame {
+                    width: preview.width,
+                    height: preview.height,
+                    rgba: preview.rgba.clone(),
+                }));
+                st.snapshot.head = detection;
             }
-            let mut st = state.lock().unwrap();
-            st.snapshot.connected = true;
-            st.snapshot.error = None;
-            st.snapshot.fps = fps;
-            st.snapshot.frames = frame_count;
-            st.snapshot.last_frame_at = Some(Instant::now());
-            st.snapshot.preview_seq = preview_seq;
-            st.snapshot.preview = Some(Arc::new(PreviewFrame {
-                width: preview.width,
-                height: preview.height,
-                rgba: preview.rgba.clone(),
-            }));
-            st.snapshot.head = detection;
-            drop(st);
-            open = true;
+            if has_video {
+                build_video_preview(&callback_ctx.video, &mut video_preview.rgba);
+                video_seq = video_seq.wrapping_add(1);
+                video_frames += 1;
+                video_fps_frames += 1;
+                let elapsed = video_fps_started.elapsed().as_secs_f32();
+                if elapsed >= 0.5 {
+                    video_fps = video_fps_frames as f32 / elapsed;
+                    video_fps_frames = 0;
+                    video_fps_started = Instant::now();
+                }
+                let mut st = state.lock().unwrap();
+                st.snapshot.connected = true;
+                st.snapshot.error = None;
+                st.snapshot.last_frame_at = Some(Instant::now());
+                st.snapshot.video_seq = video_seq;
+                st.snapshot.video_fps = video_fps;
+                st.snapshot.video_frames = video_frames;
+                st.snapshot.video_preview = Some(Arc::new(PreviewFrame {
+                    width: video_preview.width,
+                    height: video_preview.height,
+                    rgba: video_preview.rgba.clone(),
+                }));
+            }
         }
         close_depth_stream(&api, fctx, dev);
         if stop.load(Ordering::Relaxed) {
@@ -515,6 +661,8 @@ fn capture_loop(
         let mut st = state.lock().unwrap();
         st.snapshot.connected = false;
         st.snapshot.head = None;
+        st.snapshot.preview = None;
+        st.snapshot.video_preview = None;
         st.snapshot.error = Some("Камера Kinect отключена".into());
         drop(st);
         std::thread::sleep(Duration::from_millis(500));
@@ -599,7 +747,8 @@ fn detect_head(
     }
     let seed_bin = seed_bin?;
     let seed_mm = min_mm + (seed_bin as u16) * bin_mm + bin_mm / 2;
-    let fg_max_mm = seed_mm.saturating_add(450).min(max_mm);
+    let margin_mm = (cfg.foreground_margin_m * 1000.0).round() as u16;
+    let fg_max_mm = seed_mm.saturating_add(margin_mm).min(max_mm);
     let fg_min_mm = min_mm;
 
     let is_fg = |d: u16| d >= fg_min_mm && d <= fg_max_mm;
@@ -712,7 +861,7 @@ fn detect_head(
     let z_m = z_med_mm as f32 / 1000.0;
     let fy = (KINECT_H as f32 * 0.5) / (cfg.fov_y_deg.to_radians() * 0.5).tan();
     let fx = (KINECT_W as f32 * 0.5) / (cfg.fov_x_deg.to_radians() * 0.5).tan();
-    let band_h = (0.22 * fy / z_m).clamp(18.0, (bh as f32).max(18.0));
+    let band_h = (cfg.head_band_m * fy / z_m).clamp(18.0, (bh as f32).max(18.0));
     let band_bottom = (by0 as f32 + band_h).min((by1 + 1) as f32);
 
     let mut head_n = 0usize;
@@ -736,7 +885,7 @@ fn detect_head(
         hy1 = hy1.max(y);
         scratch.head_depths.push(depth[idx]);
     }
-    if head_n < 80 {
+    if head_n < cfg.min_head_px as usize {
         return None;
     }
     let head_span = (hx1 - hx0 + 1) as f32;
@@ -760,10 +909,14 @@ fn detect_head(
     if cfg.invert_y {
         ey = -ey;
     }
+    let rot = Mat3::from_rotation_y(cfg.yaw_deg.to_radians())
+        * Mat3::from_rotation_x(cfg.pitch_deg.to_radians())
+        * Mat3::from_rotation_z(cfg.roll_deg.to_radians());
+    let p = rot * Vec3::new(ex, ey, head_z_m);
     let eye = Vec3::new(
-        ex + cfg.offset_x,
-        ey + cfg.offset_y,
-        head_z_m + cfg.offset_z,
+        p.x + cfg.offset_x,
+        p.y + cfg.offset_y,
+        p.z + cfg.offset_z,
     );
     Some(KinectDetection {
         eye,
@@ -776,6 +929,24 @@ fn detect_head(
         depth_m: head_z_m,
         pixels: head_n,
     })
+}
+
+fn build_video_preview(video: &[u8], out: &mut [u8]) {
+    if video.len() < KINECT_W * KINECT_H * 3 {
+        return;
+    }
+    for py in 0..PREVIEW_H {
+        let sy = (py * 4 + 2).min(KINECT_H - 1);
+        for px in 0..PREVIEW_W {
+            let sx = (px * 4 + 2).min(KINECT_W - 1);
+            let src = (sy * KINECT_W + sx) * 3;
+            let o = (py * PREVIEW_W + px) * 4;
+            out[o] = video[src];
+            out[o + 1] = video[src + 1];
+            out[o + 2] = video[src + 2];
+            out[o + 3] = 255;
+        }
+    }
 }
 
 fn build_preview(depth: &[u16], cfg: &KinectConfig, out: &mut [u8]) {
@@ -871,6 +1042,31 @@ mod tests {
         assert!((moved.eye.x - (base.eye.x + 0.2)).abs() < 0.12);
         assert!((moved.eye.y - (base.eye.y - 0.1)).abs() < 1e-3);
         assert!((moved.eye.z - (base.eye.z + 0.3)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn orientation_rotation_moves_eye() {
+        let frame = synthetic_frame();
+        let mut scratch = DepthScratch::new();
+        let base = detect_head(&frame, &KinectConfig::default(), &mut scratch).unwrap();
+        let mut cfg = KinectConfig::default();
+        cfg.roll_deg = 90.0;
+        let rotated = detect_head(&frame, &cfg, &mut scratch).unwrap();
+        assert!((rotated.eye.x + base.eye.y).abs() < 0.03);
+        assert!(rotated.eye.y.abs() < 0.03);
+        assert!((rotated.eye.z - base.eye.z).abs() < 1e-3);
+    }
+
+    #[test]
+    fn video_preview_samples_rgb_channels() {
+        let mut video = vec![0u8; KINECT_W * KINECT_H * 3];
+        let src = (2 * KINECT_W + 2) * 3;
+        video[src] = 10;
+        video[src + 1] = 20;
+        video[src + 2] = 30;
+        let mut out = vec![0u8; PREVIEW_W * PREVIEW_H * 4];
+        build_video_preview(&video, &mut out);
+        assert_eq!(&out[0..4], &[10, 20, 30, 255]);
     }
 
     #[test]
