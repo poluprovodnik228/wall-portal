@@ -8,7 +8,6 @@ import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Color
-import android.graphics.Matrix
 import android.graphics.Typeface
 import android.os.Bundle
 import android.os.Handler
@@ -51,11 +50,11 @@ class MainActivity : Activity() {
     private lateinit var stableFocusBox: CheckBox
     private lateinit var highResolutionBox: CheckBox
     @Volatile private var preferredStableFocus = false
-    @Volatile private var preferredHighResolution = false
+    @Volatile private var preferredHighResolution = true
 
     private val tcp = PoseTcpClient()
     private var camera: CameraController? = null
-    private var faceTracker: FaceTracker? = null
+    private var engine: TrackingEngine? = null
     private val trackerRunning = AtomicBoolean(false)
     private val sequence = AtomicInteger(0)
     private val debugSequence = AtomicInteger(0)
@@ -100,7 +99,7 @@ class MainActivity : Activity() {
         }
     }
 
-    private val faceCallback = object : FaceTracker.Callback {
+    private val faceCallback = object : TrackingEngine.Callback {
         override fun onObservation(observation: FaceObservation) {
             if (!trackerRunning.get()) return
             if (observation.faceFound) {
@@ -304,33 +303,41 @@ class MainActivity : Activity() {
     }
 
     private val cameraListener = object : CameraController.Listener {
-        override fun onCameraFrame(
-            bitmap: Bitmap,
-            timestampUs: Long,
-            cameraFps: Float,
-            rotationDegrees: Int,
-            metadata: FrameCaptureMetadata,
-        ) {
-            recording?.offer(bitmap, timestampUs, metadata, preferredProfile)
-            // Low-rate JPEG monitor for the laptop (10 FPS, 320 px max side).
-            if (trackerRunning.get()) {
-                val nowNs = SystemClock.elapsedRealtimeNanos()
-                if (nowNs - lastPreviewNs >= 100_000_000L) {
-                    lastPreviewNs = nowNs
+        override fun onCameraFrame(frame: CameraFrame) {
+            if (!trackerRunning.get()) return
+            engine?.onCameraFrame(frame)
+            recording?.let { rec ->
+                val scale = minOf(1f, 960f / maxOf(frame.uprightWidth, frame.uprightHeight).toFloat())
+                val rw = (frame.uprightWidth * scale).roundToInt().coerceAtLeast(16)
+                val rh = (frame.uprightHeight * scale).roundToInt().coerceAtLeast(16)
+                val bitmap = try {
+                    frame.extractor.extract(0f, 0f, 1f, 1f, rw, rh)
+                } catch (_: Throwable) {
+                    null
+                }
+                if (bitmap != null) {
                     try {
-                        val preview = makePreviewBitmap(bitmap, rotationDegrees)
-                        val old = previewLatest.swap(PreviewFrame(preview, timestampUs))
-                        if (old != null && !old.bitmap.isRecycled) old.bitmap.recycle()
-                    } catch (_: Throwable) {
+                        rec.offer(bitmap, frame.timestampUs, frame.metadata, preferredProfile)
+                    } finally {
+                        bitmap.recycle()
                     }
                 }
             }
-            val ft = faceTracker
-            val accepted = trackerRunning.get() &&
-                ft != null &&
-                ft.submit(bitmap, timestampUs, cameraFps, rotationDegrees)
-            if (!accepted && !bitmap.isRecycled) {
-                bitmap.recycle()
+            // Low-rate preview for the laptop; also measures luma for exposure feedback.
+            val nowNs = SystemClock.elapsedRealtimeNanos()
+            if (nowNs - lastPreviewNs >= 120_000_000L) {
+                lastPreviewNs = nowNs
+                try {
+                    val scale = minOf(1f, 480f / maxOf(frame.uprightWidth, frame.uprightHeight).toFloat())
+                    val pw = (frame.uprightWidth * scale).roundToInt().coerceAtLeast(16)
+                    val ph = (frame.uprightHeight * scale).roundToInt().coerceAtLeast(16)
+                    val preview = frame.extractor.extract(0f, 0f, 1f, 1f, pw, ph, computeLuma = true)
+                    if (preview != null) {
+                        val old = previewLatest.swap(PreviewFrame(preview, frame.timestampUs))
+                        if (old != null && !old.bitmap.isRecycled) old.bitmap.recycle()
+                    }
+                } catch (_: Throwable) {
+                }
             }
         }
 
@@ -353,21 +360,6 @@ class MainActivity : Activity() {
         camera?.setHighResolution(preferredHighResolution)
         startPreviewThread()
         uiHandler.post(uiTick)
-    }
-
-    private fun makePreviewBitmap(src: Bitmap, rotationDegrees: Int): Bitmap {
-        val maxSide = maxOf(src.width, src.height)
-        if (rotationDegrees % 360 == 0 && maxSide <= 640) {
-            // Always return a separate bitmap: the tracker owns and recycles `src`.
-            return src.copy(Bitmap.Config.ARGB_8888, false)
-        }
-        val matrix = Matrix()
-        if (rotationDegrees != 0) matrix.postRotate(rotationDegrees.toFloat())
-        val rotatedW = if (rotationDegrees % 180 == 0) src.width else src.height
-        val rotatedH = if (rotationDegrees % 180 == 0) src.height else src.width
-        val scale = 640f / maxOf(rotatedW, rotatedH).coerceAtLeast(1).toFloat()
-        if (scale < 1f) matrix.postScale(scale, scale)
-        return Bitmap.createBitmap(src, 0, 0, src.width, src.height, matrix, true)
     }
 
     private fun startPreviewThread() {
@@ -497,7 +489,7 @@ class MainActivity : Activity() {
         root.addView(stableFocusBox)
 
         highResolutionBox = CheckBox(this).apply {
-            text = "Высокое разрешение (1080p, ~2 м)"
+            text = "Высокое разрешение (1440p, ~2 м)"
             setTextColor(Color.rgb(170, 180, 170))
             setOnCheckedChangeListener { _, checked ->
                 preferredHighResolution = checked
@@ -574,7 +566,7 @@ class MainActivity : Activity() {
         calibrated = prefs.getBoolean("calibrated", false)
         preferredProfile = CaptureProfile.fromName(prefs.getString("captureProfile", null))
         preferredStableFocus = prefs.getBoolean("stableFocus", false)
-        preferredHighResolution = prefs.getBoolean("highResolution", false)
+        preferredHighResolution = prefs.getBoolean("highResolution", true)
     }
 
     private fun fillFields() {
@@ -656,7 +648,7 @@ class MainActivity : Activity() {
         }
         if (!trackerRunning.compareAndSet(false, true)) return
         latestError = null
-        val tracker = faceTracker ?: FaceTracker(this, faceCallback).also { faceTracker = it }
+        val tracker = engine ?: TrackingEngine(this, faceCallback).also { engine = it }
         tracker.start()
         tcp.start()
         camera?.setProfile(preferredProfile)
@@ -671,7 +663,7 @@ class MainActivity : Activity() {
         recording?.stop()
         if (!trackerRunning.getAndSet(false)) return
         camera?.stop()
-        faceTracker?.stop()
+        engine?.stop()
         tcp.stop()
         startButton.text = "Старт"
         latestCameraStatus = "камера остановлена"
@@ -742,7 +734,7 @@ class MainActivity : Activity() {
     private fun updateStatus() {
         val cam = camera
         val tcpStatus = tcp.status()
-        val dropped = faceTracker?.droppedFrames() ?: 0L
+        val dropped = engine?.droppedFrames() ?: 0L
         val calibrationText = if (calibrated) "сохранена" else "не сохранена"
         if (::exposureButton.isInitialized && cam != null) {
             exposureButton.text = "Выд.: ${cam.captureProfile().label}"
@@ -816,7 +808,7 @@ class MainActivity : Activity() {
         stopPreviewThread()
         previewLatest.take(0)?.let { if (!it.bitmap.isRecycled) it.bitmap.recycle() }
         camera?.release()
-        faceTracker?.release()
+        engine?.release()
         tcp.stop()
         super.onDestroy()
     }

@@ -16,17 +16,31 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.max
+import kotlin.math.min
 
 /**
- * High-speed camera preview path for OnePlus: Camera2 constrained high-speed
- * sessions reject YUV ImageReader surfaces, but accept a SurfaceTexture.
- *
- * Pass 1 samples the OES camera texture into a raw FBO; pass 2 rotates/scales
- * it into an upright portrait FBO (matching the physical sensor orientation),
- * then glReadPixels delivers a top-down Bitmap. MediaPipe, the skeleton and
- * the laptop preview all consume the same upright image (rotation 0).
- *
- * All GL calls happen on [handler]'s thread (the CameraController handler).
+ * Synchronous crop extraction from the current camera frame. Only valid on the
+ * camera/GL thread inside [CameraController.Listener.onCameraFrame].
+ */
+interface FrameExtractor {
+    fun extract(
+        left: Float,
+        top: Float,
+        width: Float,
+        height: Float,
+        outW: Int,
+        outH: Int,
+        computeLuma: Boolean = false,
+    ): Bitmap?
+}
+
+/**
+ * Camera2 SurfaceTexture -> GLES reader that keeps the full-resolution frame on
+ * the GPU and reads back only the small windows requested by the tracker
+ * (256 px crops for the detector/landmarker, one downscaled frame for body
+ * pose, preview and optional recording). This avoids per-frame full-frame
+ * glReadPixels and Bitmap churn.
  */
 class GlPreviewReader(
     private val width: Int,
@@ -34,14 +48,15 @@ class GlPreviewReader(
     rotationDegrees: Int,
     handler: Handler,
     private val listener: Listener,
-) {
+) : FrameExtractor {
     interface Listener {
-        fun onGlFrame(timestampNs: Long, bitmap: Bitmap)
+        /** Called on the GL thread after the external camera texture was updated. */
+        fun onCameraFrame(timestampNs: Long)
     }
 
     private val rotation = ((rotationDegrees % 360) + 360) % 360
-    private val outWidth = if (rotation == 90 || rotation == 270) height else width
-    private val outHeight = if (rotation == 90 || rotation == 270) width else height
+    val uprightWidth = if (rotation == 90 || rotation == 270) height else width
+    val uprightHeight = if (rotation == 90 || rotation == 270) width else height
 
     private var eglDisplay: EGLDisplay = EGL14.EGL_NO_DISPLAY
     private var eglContext: EGLContext = EGL14.EGL_NO_CONTEXT
@@ -49,30 +64,36 @@ class GlPreviewReader(
     private var oesTexture = 0
     private var rawFbo = 0
     private var rawTexture = 0
-    private var outFbo = 0
-    private var outTexture = 0
+    private var scratchFbo = 0
+    private var scratchTexture = 0
+    private var scratchW = 0
+    private var scratchH = 0
     private var rawProgram = 0
-    private var rotProgram = 0
+    private var extractProgram = 0
     private var aPos = -1
     private var aTex = -1
-    private var aOutUv = -1
     private var uMatrix = -1
     private var uTexture = -1
     private var uGain = -1
-    private var uRotTexture = -1
+    private var aExtractUv = -1
+    private var uExtractTexture = -1
     private var uRotation = -1
+    private var uCrop = -1
     private var surfaceTexture: SurfaceTexture? = null
     private var surface: Surface? = null
-    private var released = AtomicBoolean(false)
+    private val released = AtomicBoolean(false)
     private var currentGain = 1.0f
     @Volatile private var lastLuma = 0f
     @Volatile private var lastRawLuma = 0f
-    @Volatile private var lastGlMs = 0f
-    @Volatile private var lastReadPixelsMs = 0f
-    @Volatile private var lastCopyMs = 0f
+    @Volatile private var lastExtractMs = 0f
+    @Volatile private var lastReadMs = 0f
+    @Volatile private var currentTimestampNs = 0L
+    private var bytes: ByteBuffer? = null
+
+    /** Called on the GL thread when a full-frame extraction measures luma. */
+    var onLuma: ((timestampNs: Long, rawLuma: Float) -> Unit)? = null
 
     private val matrix = FloatArray(16)
-    private val bytes = ByteBuffer.allocateDirect(outWidth * outHeight * 4).order(ByteOrder.nativeOrder())
     private val positions: FloatBuffer = ByteBuffer.allocateDirect(8 * 4)
         .order(ByteOrder.nativeOrder()).asFloatBuffer()
         .apply { put(floatArrayOf(-1f, -1f, 1f, -1f, -1f, 1f, 1f, 1f)); position(0) }
@@ -87,17 +108,10 @@ class GlPreviewReader(
         get() = surface ?: throw IllegalStateException("GL reader is closed")
 
     fun currentGain(): Float = currentGain
-
     fun lastLuma(): Float = lastLuma
-
-    /** Luma before the preview software gain, useful for camera AE feedback. */
     fun lastRawLuma(): Float = lastRawLuma
-
-    fun lastGlMs(): Float = lastGlMs
-
-    fun lastReadPixelsMs(): Float = lastReadPixelsMs
-
-    fun lastCopyMs(): Float = lastCopyMs
+    fun lastExtractMs(): Float = lastExtractMs
+    fun lastReadMs(): Float = lastReadMs
 
     init {
         try {
@@ -151,12 +165,13 @@ class GlPreviewReader(
             throw IllegalStateException("raw shader locations missing")
         }
 
-        rotProgram = buildProgram(ROT_VERTEX_SHADER, ROT_FRAGMENT_SHADER)
-        aOutUv = GLES20.glGetAttribLocation(rotProgram, "aUv")
-        uRotTexture = GLES20.glGetUniformLocation(rotProgram, "sTexture")
-        uRotation = GLES20.glGetUniformLocation(rotProgram, "uRotation")
-        if (aOutUv < 0 || uRotTexture < 0 || uRotation < 0) {
-            throw IllegalStateException("rotation shader locations missing")
+        extractProgram = buildProgram(ROT_VERTEX_SHADER, EXTRACT_FRAGMENT_SHADER)
+        aExtractUv = GLES20.glGetAttribLocation(extractProgram, "aUv")
+        uExtractTexture = GLES20.glGetUniformLocation(extractProgram, "sTexture")
+        uRotation = GLES20.glGetUniformLocation(extractProgram, "uRotation")
+        uCrop = GLES20.glGetUniformLocation(extractProgram, "uCrop")
+        if (aExtractUv < 0 || uExtractTexture < 0 || uRotation < 0 || uCrop < 0) {
+            throw IllegalStateException("extract shader locations missing")
         }
 
         val textures = IntArray(1)
@@ -170,8 +185,6 @@ class GlPreviewReader(
 
         rawTexture = createFboTexture(width, height)
         rawFbo = createFbo(rawTexture)
-        outTexture = createFboTexture(outWidth, outHeight)
-        outFbo = createFbo(outTexture)
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
 
         val st = SurfaceTexture(oesTexture)
@@ -213,6 +226,25 @@ class GlPreviewReader(
         return fbo
     }
 
+    private fun ensureScratch(w: Int, h: Int) {
+        if (scratchTexture == 0) {
+            scratchTexture = createFboTexture(w, h)
+            scratchFbo = createFbo(scratchTexture)
+            scratchW = w
+            scratchH = h
+            return
+        }
+        if (scratchW != w || scratchH != h) {
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, scratchTexture)
+            GLES20.glTexImage2D(
+                GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, w, h, 0,
+                GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, null,
+            )
+            scratchW = w
+            scratchH = h
+        }
+    }
+
     private fun buildProgram(vertex: String, fragment: String): Int {
         val vs = compileShader(GLES20.GL_VERTEX_SHADER, vertex)
         val fs = compileShader(GLES20.GL_FRAGMENT_SHADER, fragment)
@@ -249,12 +281,12 @@ class GlPreviewReader(
     private fun onFrameAvailable() {
         if (released.get()) return
         val st = surfaceTexture ?: return
-        val glStartNs = System.nanoTime()
         try {
             st.updateTexImage()
             st.getTransformMatrix(matrix)
+            val timestampNs = st.timestamp
 
-            // Pass 1: camera OES texture -> raw landscape FBO.
+            // Pass 1: OES camera texture -> raw landscape texture (kept on GPU).
             GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, rawFbo)
             GLES20.glViewport(0, 0, width, height)
             GLES20.glClearColor(0f, 0f, 0f, 1f)
@@ -273,48 +305,85 @@ class GlPreviewReader(
             GLES20.glDisableVertexAttribArray(aPos)
             GLES20.glDisableVertexAttribArray(aTex)
 
-            // Pass 2: rotate raw image into upright portrait FBO.
-            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, outFbo)
-            GLES20.glViewport(0, 0, outWidth, outHeight)
-            GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
-            GLES20.glUseProgram(rotProgram)
-            GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
-            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, rawTexture)
-            GLES20.glUniform1i(uRotTexture, 0)
-            GLES20.glUniform1i(uRotation, rotation)
-            GLES20.glEnableVertexAttribArray(aOutUv)
-            GLES20.glVertexAttribPointer(aOutUv, 2, GLES20.GL_FLOAT, false, 0, outCoords)
-            GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
-            GLES20.glDisableVertexAttribArray(aOutUv)
-
-            bytes.position(0)
-            val readStartNs = System.nanoTime()
-            GLES20.glReadPixels(0, 0, outWidth, outHeight, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, bytes)
-            val readEndNs = System.nanoTime()
-            bytes.position(0)
-            val luma = sampleLuma(bytes, outWidth, outHeight)
-            lastLuma = luma
-            lastRawLuma = luma / currentGain.coerceAtLeast(0.05f)
-            val desired = (currentGain * 95f / luma.coerceAtLeast(8f)).coerceIn(0.3f, 3.5f)
-            currentGain = (currentGain * 0.75f + desired * 0.25f).coerceIn(0.3f, 3.5f)
-            val copyStartNs = System.nanoTime()
-            val bitmap = Bitmap.createBitmap(outWidth, outHeight, Bitmap.Config.ARGB_8888)
-            bytes.position(0)
-            bitmap.copyPixelsFromBuffer(bytes)
-            val copyEndNs = System.nanoTime()
-            val timestampNs = st.timestamp
-            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
-            lastGlMs = (copyEndNs - glStartNs) / 1_000_000f
-            lastReadPixelsMs = (readEndNs - readStartNs) / 1_000_000f
-            lastCopyMs = (copyEndNs - copyStartNs) / 1_000_000f
-            listener.onGlFrame(timestampNs, bitmap)
+            currentTimestampNs = timestampNs
+            listener.onCameraFrame(timestampNs)
         } catch (e: Throwable) {
             Log.w(TAG, "GL frame failed: ${e.message}")
+        } finally {
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+        }
+    }
+
+    override fun extract(
+        left: Float,
+        top: Float,
+        width: Float,
+        height: Float,
+        outW: Int,
+        outH: Int,
+        computeLuma: Boolean,
+    ): Bitmap? {
+        if (released.get()) return null
+        if (outW !in 16..1024 || outH !in 16..1024) return null
+        if (!left.isFinite() || !top.isFinite() || !width.isFinite() || !height.isFinite()) return null
+        if (width <= 0f || height <= 0f) return null
+        val l = left.coerceIn(0f, 1f)
+        val t = top.coerceIn(0f, 1f)
+        val r = (left + width).coerceIn(0f, 1f)
+        val b = (top + height).coerceIn(0f, 1f)
+        if (r - l <= 0.0001f || b - t <= 0.0001f) return null
+        try {
+            ensureScratch(outW, outH)
+            val startNs = System.nanoTime()
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, scratchFbo)
+            GLES20.glViewport(0, 0, outW, outH)
+            GLES20.glUseProgram(extractProgram)
+            GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
+            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, rawTexture)
+            GLES20.glUniform1i(uExtractTexture, 0)
+            GLES20.glUniform1i(uRotation, rotation)
+            GLES20.glUniform4f(uCrop, l, t, r - l, b - t)
+            GLES20.glEnableVertexAttribArray(aExtractUv)
+            GLES20.glVertexAttribPointer(aExtractUv, 2, GLES20.GL_FLOAT, false, 0, outCoords)
+            GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
+            GLES20.glDisableVertexAttribArray(aExtractUv)
+
+            val need = outW * outH * 4
+            var buf = bytes
+            if (buf == null || buf.capacity() < need) {
+                buf = ByteBuffer.allocateDirect(need).order(ByteOrder.nativeOrder())
+                bytes = buf
+            }
+            buf.position(0)
+            val readStartNs = System.nanoTime()
+            GLES20.glReadPixels(0, 0, outW, outH, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, buf)
+            val readEndNs = System.nanoTime()
+            if (computeLuma) {
+                val luma = sampleLuma(buf, outW, outH)
+                lastLuma = luma
+                val raw = luma / currentGain.coerceAtLeast(0.05f)
+                lastRawLuma = raw
+                val desired = (currentGain * TARGET_LUMA / luma.coerceAtLeast(8f)).coerceIn(0.3f, 3.5f)
+                currentGain = (currentGain * 0.7f + desired * 0.3f).coerceIn(0.3f, 3.5f)
+                onLuma?.invoke(currentTimestampNs, raw)
+            }
+            val bitmap = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+            buf.position(0)
+            bitmap.copyPixelsFromBuffer(buf)
+            val endNs = System.nanoTime()
+            lastReadMs = (readEndNs - readStartNs) / 1_000_000f
+            lastExtractMs = (endNs - startNs) / 1_000_000f
+            return bitmap
+        } catch (e: Throwable) {
+            Log.w(TAG, "GL extract failed: ${e.message}")
+            return null
+        } finally {
+            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
         }
     }
 
     private fun sampleLuma(buf: ByteBuffer, w: Int, h: Int): Float {
-        val step = 8
+        val step = max(1, min(w, h) / 48)
         var sum = 0L
         var count = 0
         var y = 0
@@ -355,13 +424,13 @@ class GlPreviewReader(
                 EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)
             }
             if (rawProgram != 0) GLES20.glDeleteProgram(rawProgram)
-            if (rotProgram != 0) GLES20.glDeleteProgram(rotProgram)
+            if (extractProgram != 0) GLES20.glDeleteProgram(extractProgram)
             val tex = IntArray(3)
             tex[0] = oesTexture
             tex[1] = rawTexture
-            tex[2] = outTexture
+            tex[2] = scratchTexture
             GLES20.glDeleteTextures(3, tex, 0)
-            val fbos = intArrayOf(rawFbo, outFbo)
+            val fbos = intArrayOf(rawFbo, scratchFbo)
             GLES20.glDeleteFramebuffers(2, fbos, 0)
             EGL14.eglMakeCurrent(
                 eglDisplay, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_SURFACE, EGL14.EGL_NO_CONTEXT,
@@ -377,15 +446,18 @@ class GlPreviewReader(
         eglSurface = EGL14.EGL_NO_SURFACE
         oesTexture = 0
         rawTexture = 0
-        outTexture = 0
-        rawFbo = 0
-        outFbo = 0
+        scratchTexture = 0
+        scratchFbo = 0
         rawProgram = 0
-        rotProgram = 0
+        extractProgram = 0
+        scratchW = 0
+        scratchH = 0
+        bytes = null
     }
 
     companion object {
         private const val TAG = "WallPortalFace"
+        private const val TARGET_LUMA = 95f
         private const val RAW_VERTEX_SHADER = """
             attribute vec4 aPos;
             attribute vec2 aTex;
@@ -417,19 +489,25 @@ class GlPreviewReader(
                 gl_Position = vec4(aUv.x * 2.0 - 1.0, aUv.y * 2.0 - 1.0, 0.0, 1.0);
             }
         """
-        private const val ROT_FRAGMENT_SHADER = """
+        private const val EXTRACT_FRAGMENT_SHADER = """
+            #ifdef GL_FRAGMENT_PRECISION_HIGH
+            precision highp float;
+            #else
             precision mediump float;
+            #endif
             uniform sampler2D sTexture;
             uniform int uRotation;
+            uniform vec4 uCrop;
             varying vec2 vUv;
             void main() {
-                vec2 uv = vUv;
+                vec2 p = uCrop.xy + vUv * uCrop.zw;
+                vec2 uv = p;
                 if (uRotation == 90) {
-                    uv = vec2(vUv.y, 1.0 - vUv.x);
+                    uv = vec2(p.y, 1.0 - p.x);
                 } else if (uRotation == 270) {
-                    uv = vec2(1.0 - vUv.y, vUv.x);
+                    uv = vec2(1.0 - p.y, p.x);
                 } else if (uRotation == 180) {
-                    uv = vec2(1.0 - vUv.x, 1.0 - vUv.y);
+                    uv = vec2(1.0 - p.x, 1.0 - p.y);
                 }
                 gl_FragColor = texture2D(sTexture, uv);
             }
