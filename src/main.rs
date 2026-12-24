@@ -963,8 +963,14 @@ impl WallPortalApp {
                     .head
                     .map(|h| (h.pixels, h.depth_m))
                     .unwrap_or((0, 0.0));
+                let motor_txt = if self.kinect_state.motor_available {
+                    "yes"
+                } else {
+                    "no"
+                };
+                let tilt_txt = self.kinect_state.tilt_deg.unwrap_or(-99.0);
                 eprintln!(
-                    "[diag] fps={} avg={:.1} scale={:.2} rt={}x{} radius={:.0} locked={} world={:?} kinect_conn={} kinect_fps={:.1} kinect_rgb_fps={:.1} kinect_age_ms={:.1} kinect_head_px={} kinect_z={:.2} eye=({:.2},{:.2},{:.2})",
+                    "[diag] fps={} avg={:.1} scale={:.2} rt={}x{} radius={:.0} locked={} world={:?} kinect_conn={} kinect_fps={:.1} kinect_rgb_fps={:.1} kinect_motor={} kinect_tilt={:.1} kinect_age_ms={:.1} kinect_head_px={} kinect_z={:.2} eye=({:.2},{:.2},{:.2})",
                     self.fps_display,
                     self.fps_avg,
                     self.render_scale,
@@ -976,6 +982,8 @@ impl WallPortalApp {
                     self.kinect_state.connected,
                     self.kinect_state.fps,
                     self.kinect_state.video_fps,
+                    motor_txt,
+                    tilt_txt,
                     kinect_age_ms,
                     head_px,
                     head_z,
@@ -2323,6 +2331,81 @@ impl WallPortalApp {
                                         .monospace()
                                         .size(11.0),
                                     );
+
+                                    ui.separator();
+                                    ui.label(egui::RichText::new("Мотор и LED").size(12.0));
+                                    if self.kinect_state.motor_available {
+                                        if let Some(t) = self.kinect_state.tilt_deg {
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "Текущий наклон: {:.1}°",
+                                                    t
+                                                ))
+                                                .monospace()
+                                                .size(10.5),
+                                            );
+                                        }
+                                        let mut tilt = self.kinect_config.tilt_deg.unwrap_or_else(|| {
+                                            self.kinect_state.tilt_deg.unwrap_or(0.0)
+                                        });
+                                        if ui
+                                            .add(
+                                                egui::Slider::new(&mut tilt, -31.0..=31.0)
+                                                    .text("Наклон мотора, °"),
+                                            )
+                                            .changed()
+                                        {
+                                            self.kinect_config.tilt_deg = Some(tilt);
+                                            cfg_changed = true;
+                                        }
+                                        ui.horizontal_wrapped(|ui| {
+                                            cfg_changed |= ui
+                                                .selectable_value(&mut self.kinect_config.led_mode, 0, "Выкл")
+                                                .changed();
+                                            cfg_changed |= ui
+                                                .selectable_value(&mut self.kinect_config.led_mode, 1, "Зелёный")
+                                                .changed();
+                                            cfg_changed |= ui
+                                                .selectable_value(&mut self.kinect_config.led_mode, 2, "Красный")
+                                                .changed();
+                                            cfg_changed |= ui
+                                                .selectable_value(&mut self.kinect_config.led_mode, 3, "Жёлтый")
+                                                .changed();
+                                            cfg_changed |= ui
+                                                .selectable_value(
+                                                    &mut self.kinect_config.led_mode,
+                                                    4,
+                                                    "Мигание",
+                                                )
+                                                .changed();
+                                            cfg_changed |= ui
+                                                .selectable_value(
+                                                    &mut self.kinect_config.led_mode,
+                                                    6,
+                                                    "Красно-жёлтое",
+                                                )
+                                                .changed();
+                                        });
+                                        if let Some(a) = self.kinect_state.accel {
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "Акселерометр: X {:.1}  Y {:.1}  Z {:.1} м/с²",
+                                                    a[0], a[1], a[2]
+                                                ))
+                                                .monospace()
+                                                .size(10.0)
+                                                .color(Color32::from_rgb(161, 161, 166)),
+                                            );
+                                        }
+                                    } else {
+                                        ui.label(
+                                            egui::RichText::new(
+                                                "Мотор/LED недоступны: нужна аудио-прошивка audios.bin и udev-права на USB",
+                                            )
+                                            .size(10.0)
+                                            .color(Color32::from_rgb(133, 133, 139)),
+                                        );
+                                    }
 
                                     ui.separator();
                                     ui.label(egui::RichText::new("Калибровка").size(12.0));

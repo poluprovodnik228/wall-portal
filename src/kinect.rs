@@ -67,6 +67,10 @@ pub struct KinectConfig {
     pub min_head_px: u32,
     #[serde(default)]
     pub preview_rgb: bool,
+    #[serde(default)]
+    pub led_mode: u8,
+    #[serde(default)]
+    pub tilt_deg: Option<f32>,
 }
 
 impl Default for KinectConfig {
@@ -88,6 +92,8 @@ impl Default for KinectConfig {
             foreground_margin_m: default_foreground_margin_m(),
             min_head_px: default_min_head_px(),
             preview_rgb: false,
+            led_mode: 0,
+            tilt_deg: None,
         }
     }
 }
@@ -123,6 +129,14 @@ impl KinectConfig {
                 self.min_head_px.clamp(10, 5000)
             },
             preview_rgb: self.preview_rgb,
+            led_mode: match self.led_mode {
+                1 | 2 | 3 | 4 | 6 => self.led_mode,
+                _ => 0,
+            },
+            tilt_deg: self
+                .tilt_deg
+                .filter(|v| v.is_finite())
+                .map(|v| v.clamp(-31.0, 31.0)),
         }
     }
 }
@@ -155,6 +169,9 @@ pub struct KinectSnapshot {
     pub video_preview: Option<Arc<PreviewFrame>>,
     pub video_fps: f32,
     pub video_frames: u64,
+    pub motor_available: bool,
+    pub tilt_deg: Option<f32>,
+    pub accel: Option<[f32; 3]>,
     pub head: Option<KinectDetection>,
 }
 
@@ -172,6 +189,9 @@ impl Default for KinectSnapshot {
             video_preview: None,
             video_fps: 0.0,
             video_frames: 0,
+            motor_available: false,
+            tilt_deg: None,
+            accel: None,
             head: None,
         }
     }
@@ -196,6 +216,15 @@ struct FreenectFrameMode {
     is_valid: i8,
 }
 
+#[repr(C)]
+struct FreenectRawTiltState {
+    accelerometer_x: i16,
+    accelerometer_y: i16,
+    accelerometer_z: i16,
+    tilt_angle: i8,
+    tilt_status: c_int,
+}
+
 type DepthCb = unsafe extern "C" fn(*mut c_void, *mut c_void, u32);
 type InitFn = unsafe extern "C" fn(*mut *mut c_void, *mut c_void) -> c_int;
 type ShutdownFn = unsafe extern "C" fn(*mut c_void) -> c_int;
@@ -208,6 +237,12 @@ type SetDepthCallbackFn = unsafe extern "C" fn(*mut c_void, Option<DepthCb>);
 type StartDepthFn = unsafe extern "C" fn(*mut c_void) -> c_int;
 type StopDepthFn = unsafe extern "C" fn(*mut c_void) -> c_int;
 type ProcessEventsFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+type SetLedFn = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
+type SetTiltDegsFn = unsafe extern "C" fn(*mut c_void, f64) -> c_int;
+type UpdateTiltStateFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+type GetTiltStateFn = unsafe extern "C" fn(*mut c_void) -> *mut FreenectRawTiltState;
+type GetTiltDegsFn = unsafe extern "C" fn(*mut FreenectRawTiltState) -> f64;
+type GetMksAccelFn = unsafe extern "C" fn(*mut FreenectRawTiltState, *mut f64, *mut f64, *mut f64);
 
 struct FreenectApi {
     handle: *mut c_void,
@@ -227,6 +262,12 @@ struct FreenectApi {
     start_video: StartDepthFn,
     stop_video: StopDepthFn,
     process_events: ProcessEventsFn,
+    set_led: SetLedFn,
+    set_tilt_degs: SetTiltDegsFn,
+    update_tilt_state: UpdateTiltStateFn,
+    get_tilt_state: GetTiltStateFn,
+    get_tilt_degs: GetTiltDegsFn,
+    get_mks_accel: GetMksAccelFn,
 }
 
 unsafe impl Send for FreenectApi {}
@@ -326,6 +367,25 @@ impl FreenectApi {
                         process_events: std::mem::transmute::<*mut c_void, ProcessEventsFn>(
                             load("freenect_process_events")?,
                         ),
+                        set_led: std::mem::transmute::<*mut c_void, SetLedFn>(load(
+                            "freenect_set_led",
+                        )?),
+                        set_tilt_degs: std::mem::transmute::<*mut c_void, SetTiltDegsFn>(load(
+                            "freenect_set_tilt_degs",
+                        )?),
+                        update_tilt_state: std::mem::transmute::<
+                            *mut c_void,
+                            UpdateTiltStateFn,
+                        >(load("freenect_update_tilt_state")?),
+                        get_tilt_state: std::mem::transmute::<*mut c_void, GetTiltStateFn>(
+                            load("freenect_get_tilt_state")?,
+                        ),
+                        get_tilt_degs: std::mem::transmute::<*mut c_void, GetTiltDegsFn>(
+                            load("freenect_get_tilt_degs")?,
+                        ),
+                        get_mks_accel: std::mem::transmute::<*mut c_void, GetMksAccelFn>(
+                            load("freenect_get_mks_accel")?,
+                        ),
                     })
                 }
             })();
@@ -355,7 +415,9 @@ impl Drop for FreenectApi {
 
 const RTLD_NOW: c_int = 2;
 const RTLD_LOCAL: c_int = 0;
+const FREENECT_DEVICE_MOTOR: c_int = 0x01;
 const FREENECT_DEVICE_CAMERA: c_int = 0x02;
+const FREENECT_DEVICE_AUDIO: c_int = 0x04;
 const FREENECT_RESOLUTION_MEDIUM: c_int = 1;
 const FREENECT_DEPTH_MM: c_int = 5;
 const FREENECT_VIDEO_RGB: c_int = 0;
@@ -476,9 +538,44 @@ impl Drop for KinectDevice {
     }
 }
 
+fn firmware_available() -> bool {
+    let mut paths: Vec<std::path::PathBuf> = Vec::new();
+    if let Ok(dir) = std::env::var("LIBFREENECT_FIRMWARE_PATH") {
+        paths.push(std::path::PathBuf::from(dir).join("audios.bin"));
+    }
+    paths.push(std::path::PathBuf::from("./audios.bin"));
+    if let Ok(home) = std::env::var("HOME") {
+        paths.push(std::path::PathBuf::from(home).join(".libfreenect/audios.bin"));
+    }
+    paths.push(std::path::PathBuf::from("/usr/local/share/libfreenect/audios.bin"));
+    paths.push(std::path::PathBuf::from("/usr/share/libfreenect/audios.bin"));
+    paths.push(std::path::PathBuf::from("./../Resources/audios.bin"));
+    paths.iter().any(|p| p.is_file())
+}
+
+/// Opening the audio-only subdevice makes libfreenect upload audios.bin for
+/// 1473 devices in bootloader state; after that motor/LED control works.
+fn upload_audio_firmware(api: &FreenectApi) -> bool {
+    let mut fctx: *mut c_void = std::ptr::null_mut();
+    let mut dev: *mut c_void = std::ptr::null_mut();
+    unsafe {
+        if (api.init)(&mut fctx, std::ptr::null_mut()) < 0 {
+            return false;
+        }
+        (api.select_subdevices)(fctx, FREENECT_DEVICE_AUDIO);
+        let ok = (api.open_device)(fctx, &mut dev, 0) >= 0;
+        if ok {
+            (api.close_device)(dev);
+        }
+        (api.shutdown)(fctx);
+        ok
+    }
+}
+
 fn open_depth_stream(
     api: &FreenectApi,
     callback_ctx: &mut CallbackCtx,
+    with_motor: bool,
 ) -> Result<(*mut c_void, *mut c_void), String> {
     let mut fctx: *mut c_void = std::ptr::null_mut();
     let mut dev: *mut c_void = std::ptr::null_mut();
@@ -486,12 +583,19 @@ fn open_depth_stream(
         if (api.init)(&mut fctx, std::ptr::null_mut()) < 0 {
             return Err("freenect_init failed".into());
         }
-        // Open only the camera subdevice: the audio/motor path on 1473
-        // devices rejects open on many DIY setups and aborts the whole device.
-        (api.select_subdevices)(fctx, FREENECT_DEVICE_CAMERA);
+        let flags = if with_motor {
+            FREENECT_DEVICE_MOTOR | FREENECT_DEVICE_CAMERA
+        } else {
+            FREENECT_DEVICE_CAMERA
+        };
+        (api.select_subdevices)(fctx, flags);
         if (api.open_device)(fctx, &mut dev, 0) < 0 {
             (api.shutdown)(fctx);
-            return Err("Kinect не найден или нет доступа к USB".into());
+            return Err(if with_motor {
+                "Мотор/LED или камера недоступны (нужна аудио-прошивка и права USB)".into()
+            } else {
+                "Kinect не найден или нет доступа к USB".into()
+            });
         }
         let mode = (api.find_depth_mode)(FREENECT_RESOLUTION_MEDIUM, FREENECT_DEPTH_MM);
         if mode.is_valid == 0 {
@@ -513,6 +617,7 @@ fn open_depth_stream(
             CALLBACK_CTX.store(std::ptr::null_mut(), Ordering::Release);
             (api.set_depth_callback)(dev, None);
             (api.set_video_callback)(dev, None);
+            (api.stop_video)(dev);
             (api.close_device)(dev);
             (api.shutdown)(fctx);
             return Err("Не удалось запустить поток глубины".into());
@@ -524,8 +629,11 @@ fn open_depth_stream(
     Ok((fctx, dev))
 }
 
-fn close_depth_stream(api: &FreenectApi, fctx: *mut c_void, dev: *mut c_void) {
+fn close_depth_stream(api: &FreenectApi, fctx: *mut c_void, dev: *mut c_void, motor: bool) {
     unsafe {
+        if motor {
+            let _ = (api.set_led)(dev, 0);
+        }
         CALLBACK_CTX.store(std::ptr::null_mut(), Ordering::Release);
         (api.set_depth_callback)(dev, None);
         (api.set_video_callback)(dev, None);
@@ -571,28 +679,90 @@ fn capture_loop(
     let mut video_seq = 0u64;
 
     while !stop.load(Ordering::Relaxed) {
-        let (fctx, dev) = match open_depth_stream(&api, &mut callback_ctx) {
-            Ok(v) => v,
-            Err(err) => {
-                let mut st = state.lock().unwrap();
-                st.snapshot.connected = false;
-                st.snapshot.head = None;
-                st.snapshot.preview = None;
-                st.snapshot.video_preview = None;
-                st.snapshot.error = Some(err);
-                drop(st);
-                std::thread::sleep(Duration::from_millis(500));
-                continue;
+        let (fctx, dev, motor) = match open_depth_stream(&api, &mut callback_ctx, true) {
+            Ok((f, d)) => (f, d, true),
+            Err(_) => {
+                if firmware_available() {
+                    let _ = upload_audio_firmware(&api);
+                }
+                match open_depth_stream(&api, &mut callback_ctx, true) {
+                    Ok((f, d)) => (f, d, true),
+                    Err(_) => match open_depth_stream(&api, &mut callback_ctx, false) {
+                        Ok((f, d)) => (f, d, false),
+                        Err(err) => {
+                            let mut st = state.lock().unwrap();
+                            st.snapshot.connected = false;
+                            st.snapshot.motor_available = false;
+                            st.snapshot.tilt_deg = None;
+                            st.snapshot.accel = None;
+                            st.snapshot.head = None;
+                            st.snapshot.preview = None;
+                            st.snapshot.video_preview = None;
+                            st.snapshot.error = Some(err);
+                            drop(st);
+                            std::thread::sleep(Duration::from_millis(500));
+                            continue;
+                        }
+                    },
+                }
             }
         };
         fps_frames = 0;
         fps_started = Instant::now();
         video_fps_frames = 0;
         video_fps_started = Instant::now();
+        let mut last_control: Option<Instant> = None;
+        let mut last_led: Option<u8> = None;
+        let mut last_tilt: Option<f32> = None;
+        let mut current_tilt: Option<f32> = None;
+        let mut current_accel: Option<[f32; 3]> = None;
         while !stop.load(Ordering::Relaxed) {
             let rc = unsafe { (api.process_events)(fctx) };
             if rc < 0 {
                 break;
+            }
+            if motor {
+                let now = Instant::now();
+                let due = last_control
+                    .map(|t| now.duration_since(t) >= Duration::from_millis(250))
+                    .unwrap_or(true);
+                if due {
+                    last_control = Some(now);
+                    let cfg = *config.lock().unwrap();
+                    if last_led != Some(cfg.led_mode) {
+                        let _ = unsafe { (api.set_led)(dev, cfg.led_mode as c_int) };
+                        last_led = Some(cfg.led_mode);
+                    }
+                    if let Some(t) = cfg.tilt_deg {
+                        if last_tilt
+                            .map(|prev| (prev - t).abs() > 0.05)
+                            .unwrap_or(true)
+                        {
+                            let _ = unsafe { (api.set_tilt_degs)(dev, t as f64) };
+                            last_tilt = Some(t);
+                        }
+                    }
+                    if unsafe { (api.update_tilt_state)(dev) } >= 0 {
+                        let st_ptr = unsafe { (api.get_tilt_state)(dev) };
+                        if !st_ptr.is_null() {
+                            let degs = unsafe { (api.get_tilt_degs)(st_ptr) };
+                            if degs.is_finite() {
+                                current_tilt = Some(degs as f32);
+                            }
+                            let (mut ax, mut ay, mut az) = (0.0f64, 0.0f64, 0.0f64);
+                            unsafe {
+                                (api.get_mks_accel)(st_ptr, &mut ax, &mut ay, &mut az)
+                            };
+                            if ax.is_finite() && ay.is_finite() && az.is_finite() {
+                                current_accel = Some([ax as f32, ay as f32, az as f32]);
+                            }
+                        }
+                    }
+                    let mut st = state.lock().unwrap();
+                    st.snapshot.motor_available = true;
+                    st.snapshot.tilt_deg = current_tilt;
+                    st.snapshot.accel = current_accel;
+                }
             }
             let has_depth = callback_ctx.received;
             let has_video = callback_ctx.video_received;
@@ -618,6 +788,9 @@ fn capture_loop(
                 let mut st = state.lock().unwrap();
                 st.snapshot.connected = true;
                 st.snapshot.error = None;
+                st.snapshot.motor_available = motor;
+                st.snapshot.tilt_deg = current_tilt;
+                st.snapshot.accel = current_accel;
                 st.snapshot.fps = fps;
                 st.snapshot.frames = frame_count;
                 st.snapshot.last_frame_at = Some(Instant::now());
@@ -643,6 +816,7 @@ fn capture_loop(
                 let mut st = state.lock().unwrap();
                 st.snapshot.connected = true;
                 st.snapshot.error = None;
+                st.snapshot.motor_available = motor;
                 st.snapshot.last_frame_at = Some(Instant::now());
                 st.snapshot.video_seq = video_seq;
                 st.snapshot.video_fps = video_fps;
@@ -654,12 +828,15 @@ fn capture_loop(
                 }));
             }
         }
-        close_depth_stream(&api, fctx, dev);
+        close_depth_stream(&api, fctx, dev, motor);
         if stop.load(Ordering::Relaxed) {
             break;
         }
         let mut st = state.lock().unwrap();
         st.snapshot.connected = false;
+        st.snapshot.motor_available = false;
+        st.snapshot.tilt_deg = None;
+        st.snapshot.accel = None;
         st.snapshot.head = None;
         st.snapshot.preview = None;
         st.snapshot.video_preview = None;
@@ -1083,11 +1260,15 @@ mod tests {
             fov_x_deg: 500.0,
             min_depth_m: 3.0,
             max_depth_m: 1.0,
+            led_mode: 9,
+            tilt_deg: Some(80.0),
             ..KinectConfig::default()
         }
         .sanitized();
         assert_eq!(cfg.offset_x, 0.0);
         assert!(cfg.fov_x_deg <= 100.0);
         assert!(cfg.max_depth_m > cfg.min_depth_m);
+        assert_eq!(cfg.led_mode, 0);
+        assert_eq!(cfg.tilt_deg, Some(31.0));
     }
 }
