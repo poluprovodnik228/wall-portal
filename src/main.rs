@@ -22,6 +22,7 @@ use renderer::{
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::mpsc::{sync_channel, Receiver as StdReceiver, SyncSender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc::{channel, Receiver};
@@ -274,6 +275,31 @@ struct SurfaceSyncCache {
     pts: [[f32; 2]; 4],
 }
 
+struct PreviewDecodeJob {
+    session: u64,
+    sequence: u32,
+    jpeg: Vec<u8>,
+}
+struct DecodedFacePreview {
+    session: u64,
+    sequence: u32,
+    width: usize,
+    height: usize,
+    rgba: Vec<u8>,
+}
+fn decode_face_preview(session: u64, sequence: u32, jpeg: &[u8]) -> Option<DecodedFacePreview> {
+    let img = image::load_from_memory_with_format(jpeg, image::ImageFormat::Jpeg).ok()?;
+    let rgba = img.to_rgba8();
+    let (width, height) = (rgba.width() as usize, rgba.height() as usize);
+    Some(DecodedFacePreview {
+        session,
+        sequence,
+        width,
+        height,
+        rgba: rgba.into_raw(),
+    })
+}
+
 struct WallPortalApp {
     assets_dir: PathBuf,
     layout_path: PathBuf,
@@ -351,8 +377,11 @@ struct WallPortalApp {
     face_vel: Vec3,
     face_body_prediction: bool,
     face_preview_seq: u32,
+    face_preview_uploaded_seq: u32,
     face_preview_dims: Option<(usize, usize)>,
     face_preview_tex: Option<egui::TextureHandle>,
+    preview_decode_tx: SyncSender<PreviewDecodeJob>,
+    preview_result_rx: StdReceiver<DecodedFacePreview>,
     marker_debug: Vec<MarkerDebug>,
     marker_debug_at: Option<Instant>,
 
@@ -660,6 +689,22 @@ impl WallPortalApp {
                 egui::TextureOptions::NEAREST,
             ))
         };
+        let (preview_decode_tx, preview_job_rx) = sync_channel::<PreviewDecodeJob>(1);
+        let (preview_result_tx, preview_result_rx) = sync_channel::<DecodedFacePreview>(2);
+        std::thread::Builder::new()
+            .name("face-preview-decode".into())
+            .spawn(move || {
+                while let Ok(job) = preview_job_rx.recv() {
+                    if let Some(decoded) =
+                        decode_face_preview(job.session, job.sequence, &job.jpeg)
+                    {
+                        if preview_result_tx.send(decoded).is_err() {
+                            break;
+                        }
+                    }
+                }
+            })
+            .expect("spawn face preview decode thread");
 
         Self {
             assets_dir,
@@ -758,8 +803,11 @@ impl WallPortalApp {
             face_vel: Vec3::ZERO,
             face_body_prediction: false,
             face_preview_seq: 0,
+            face_preview_uploaded_seq: 0,
             face_preview_dims: None,
             face_preview_tex: None,
+            preview_decode_tx,
+            preview_result_rx,
             marker_debug: Vec::new(),
             marker_debug_at: None,
             held_keys: HashSet::new(),
@@ -871,31 +919,6 @@ impl WallPortalApp {
         if self.tracking_source != TrackingSource::AndroidFace {
             return;
         }
-        if let Some(preview) = self.face_snap.preview.as_ref() {
-            if preview.packet.sequence != self.face_preview_seq {
-                self.face_preview_seq = preview.packet.sequence;
-                if let Ok(img) = image::load_from_memory_with_format(
-                    &preview.packet.jpeg,
-                    image::ImageFormat::Jpeg,
-                ) {
-                    let rgba = img.to_rgba8();
-                    let dims = [rgba.width() as usize, rgba.height() as usize];
-                    let color = egui::ColorImage::from_rgba_unmultiplied(dims, &rgba);
-                    if let Some(tex) = self.face_preview_tex.as_mut() {
-                        tex.set(color, egui::TextureOptions::LINEAR);
-                    } else {
-                        self.face_preview_tex = Some(self.egui_ctx.load_texture(
-                            "face-preview",
-                            color,
-                            egui::TextureOptions::LINEAR,
-                        ));
-                    }
-                    self.face_preview_dims = Some((dims[0], dims[1]));
-                } else if std::env::var_os("WP_DIAG").is_some() {
-                    eprintln!("[preview] JPEG decode failed");
-                }
-            }
-        }
         if self.face_applied_session != self.face_snap.session {
             self.face_applied_session = self.face_snap.session;
             self.face_applied_sequence = None;
@@ -905,6 +928,42 @@ impl WallPortalApp {
             self.face_last_image_at = None;
             self.face_vel = Vec3::ZERO;
             self.face_body_prediction = false;
+            self.face_preview_seq = 0;
+            self.face_preview_uploaded_seq = 0;
+        }
+        if let Some(preview) = self.face_snap.preview.as_ref() {
+            if preview.packet.sequence != self.face_preview_seq {
+                let job = PreviewDecodeJob {
+                    session: self.face_snap.session,
+                    sequence: preview.packet.sequence,
+                    jpeg: preview.packet.jpeg.clone(),
+                };
+                if self.preview_decode_tx.try_send(job).is_ok() {
+                    self.face_preview_seq = preview.packet.sequence;
+                }
+            }
+        }
+        while let Ok(decoded) = self.preview_result_rx.try_recv() {
+            if decoded.session != self.face_snap.session
+                || decoded.sequence <= self.face_preview_uploaded_seq
+            {
+                continue;
+            }
+            self.face_preview_uploaded_seq = decoded.sequence;
+            let color = egui::ColorImage::from_rgba_unmultiplied(
+                [decoded.width, decoded.height],
+                &decoded.rgba,
+            );
+            if let Some(tex) = self.face_preview_tex.as_mut() {
+                tex.set(color, egui::TextureOptions::LINEAR);
+            } else {
+                self.face_preview_tex = Some(self.egui_ctx.load_texture(
+                    "face-preview",
+                    color,
+                    egui::TextureOptions::LINEAR,
+                ));
+            }
+            self.face_preview_dims = Some((decoded.width, decoded.height));
         }
         let now = Instant::now();
         if let Some(latest) = self.face_snap.unconsumed_pose(self.face_applied_sequence, now) {
@@ -4449,6 +4508,22 @@ fn main() {
 #[cfg(test)]
 mod layout_sanitize_tests {
     use super::*;
+
+    #[test]
+    fn decodes_preview_jpeg_off_render_thread() {
+        let mut jpeg = Vec::new();
+        let img = image::DynamicImage::new_rgb8(3, 2);
+        img.write_to(
+            &mut std::io::Cursor::new(&mut jpeg),
+            image::ImageFormat::Jpeg,
+        )
+        .unwrap();
+        let decoded = decode_face_preview(7, 11, &jpeg).unwrap();
+        assert_eq!((decoded.session, decoded.sequence), (7, 11));
+        assert_eq!((decoded.width, decoded.height), (3, 2));
+        assert_eq!(decoded.rgba.len(), 3 * 2 * 4);
+        assert!(decode_face_preview(7, 12, b"not a jpeg").is_none());
+    }
 
     #[test]
     fn face_square_indices_cover_contour_without_duplicates() {
