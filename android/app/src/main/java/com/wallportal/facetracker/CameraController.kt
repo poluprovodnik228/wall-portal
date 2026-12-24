@@ -355,8 +355,10 @@ class CameraController(
         val afModes = chars.get(CameraCharacteristics.CONTROL_AF_AVAILABLE_MODES) ?: return
         val minFocusDistance = chars.get(CameraCharacteristics.LENS_INFO_MINIMUM_FOCUS_DISTANCE) ?: 0f
         if (stableFocus && minFocusDistance > 0f) {
+            // Fixed focus near the ~2 m interaction distance: the continuous AF
+            // on this device settled near 3.3 m and made the face soft.
             request.set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_OFF)
-            request.set(CaptureRequest.LENS_FOCUS_DISTANCE, minOf(0.67f, minFocusDistance))
+            request.set(CaptureRequest.LENS_FOCUS_DISTANCE, minOf(0.5f, minFocusDistance))
             return
         }
         if (afModes.contains(CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)) {

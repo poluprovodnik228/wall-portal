@@ -363,8 +363,10 @@ class GlPreviewReader(
                 lastLuma = luma
                 val raw = luma / currentGain.coerceAtLeast(0.05f)
                 lastRawLuma = raw
-                val desired = (currentGain * TARGET_LUMA / luma.coerceAtLeast(8f)).coerceIn(0.3f, 3.5f)
-                currentGain = (currentGain * 0.7f + desired * 0.3f).coerceIn(0.3f, 3.5f)
+                val desired = (currentGain * TARGET_LUMA / luma.coerceAtLeast(8f)).coerceIn(1.0f, 3.5f)
+                // Never darken a frame the camera already exposed correctly: a
+                // software gain below 1 only lowered face contrast/noise margin.
+                currentGain = (currentGain * 0.7f + desired * 0.3f).coerceIn(1.0f, 3.5f)
                 onLuma?.invoke(currentTimestampNs, raw)
             }
             val bitmap = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
@@ -457,7 +459,7 @@ class GlPreviewReader(
 
     companion object {
         private const val TAG = "WallPortalFace"
-        private const val TARGET_LUMA = 95f
+        private const val TARGET_LUMA = 120f
         private const val RAW_VERTEX_SHADER = """
             attribute vec4 aPos;
             attribute vec2 aTex;

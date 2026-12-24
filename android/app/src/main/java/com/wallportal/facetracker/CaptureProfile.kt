@@ -29,7 +29,7 @@ enum class CaptureProfile(
 }
 
 object ManualAePolicy {
-    const val TARGET_LUMA = 78f
+    const val TARGET_LUMA = 110f
 
     fun clampExposureNs(
         targetNs: Long,

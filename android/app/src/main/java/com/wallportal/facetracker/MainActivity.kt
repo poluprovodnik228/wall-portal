@@ -478,7 +478,7 @@ class MainActivity : Activity() {
         root.addView(invertRow)
 
         stableFocusBox = CheckBox(this).apply {
-            text = "Стабильный фокус (~1.5 м)"
+            text = "Стабильный фокус (~2 м)"
             setTextColor(Color.rgb(170, 180, 170))
             setOnCheckedChangeListener { _, checked ->
                 preferredStableFocus = checked
