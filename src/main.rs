@@ -305,6 +305,8 @@ struct WallPortalApp {
     web_info: web_remote::WebServerInfo,
     web_rx: std::sync::mpsc::Receiver<WebCommand>,
     web_shared: Arc<Mutex<WebShared>>,
+    web_qr_url: String,
+    web_qr_tex: Option<egui::TextureHandle>,
 
     held_keys: HashSet<KeyCode>,
     drag: Option<DragState>,
@@ -573,6 +575,7 @@ impl WallPortalApp {
         let kinect = KinectDevice::spawn(kinect_config);
         let kinect_state = kinect.snapshot();
         let web_shared = Arc::new(Mutex::new(WebShared {
+            url: String::new(),
             kinect: kinect_state.clone(),
             kinect_config,
             surfaces: surfaces.clone(),
@@ -669,6 +672,8 @@ impl WallPortalApp {
             web_info,
             web_rx,
             web_shared,
+            web_qr_url: String::new(),
+            web_qr_tex: None,
             held_keys: HashSet::new(),
             drag: None,
             selected_point: None,
@@ -819,6 +824,61 @@ impl WallPortalApp {
             }
         }
         self.kinect_state = snap;
+    }
+
+    fn web_url(&self) -> String {
+        self.web_shared
+            .lock()
+            .map(|s| s.url.clone())
+            .unwrap_or_default()
+    }
+
+    fn refresh_web_qr(&mut self) {
+        let url = self.web_url();
+        if url.is_empty() {
+            self.web_qr_url.clear();
+            self.web_qr_tex = None;
+            return;
+        }
+        if url == self.web_qr_url && self.web_qr_tex.is_some() {
+            return;
+        }
+        self.web_qr_url = url.clone();
+        self.web_qr_tex = None;
+        let Ok(code) = qrcode::QrCode::new(url.as_bytes()) else {
+            return;
+        };
+        let width = code.width();
+        let colors = code.to_colors();
+        let pad = 2usize;
+        let cells = width + pad * 2;
+        let scale = 4usize;
+        let tex_size = cells * scale;
+        let mut rgba = vec![0u8; tex_size * tex_size * 4];
+        for y in 0..cells {
+            for x in 0..cells {
+                let dark = if x >= pad && y >= pad && x < pad + width && y < pad + width {
+                    colors[(y - pad) * width + (x - pad)] == qrcode::Color::Dark
+                } else {
+                    false
+                };
+                let (r, g, b) = if dark { (25u8, 25u8, 27u8) } else { (237u8, 237u8, 237u8) };
+                for sy in 0..scale {
+                    for sx in 0..scale {
+                        let o = ((y * scale + sy) * tex_size + x * scale + sx) * 4;
+                        rgba[o] = r;
+                        rgba[o + 1] = g;
+                        rgba[o + 2] = b;
+                        rgba[o + 3] = 255;
+                    }
+                }
+            }
+        }
+        self.web_qr_tex = Some(self.egui_ctx.load_texture(
+            "web-qr",
+            egui::ColorImage::from_rgba_unmultiplied([tex_size, tex_size], &rgba),
+            egui::TextureOptions::NEAREST,
+        ));
     }
 
     fn publish_web(&self) {
@@ -1253,6 +1313,7 @@ impl WallPortalApp {
         }
         self.render_state.eye = self.smoothed_eye;
         self.publish_web();
+        self.refresh_web_qr();
     }
 
     fn apply_render_scale(&mut self) {
@@ -2355,14 +2416,40 @@ impl WallPortalApp {
                                                 .color(Color32::from_rgb(235, 87, 87)),
                                         );
                                     } else {
+                                        let web_url = self.web_url();
                                         ui.label(
-                                            egui::RichText::new(format!(
-                                                "Веб-пульт: {}",
-                                                self.web_info.url
-                                            ))
-                                            .monospace()
-                                            .size(10.0)
-                                            .color(Color32::from_rgb(229, 160, 64)),
+                                            egui::RichText::new(format!("Веб-пульт: {web_url}"))
+                                                .monospace()
+                                                .size(10.0)
+                                                .color(Color32::from_rgb(229, 160, 64)),
+                                        );
+                                        if let Some(qr) = &self.web_qr_tex {
+                                            let qr_px = 128.0;
+                                            let (rect, _) = ui.allocate_exact_size(
+                                                EguiVec2::splat(qr_px),
+                                                egui::Sense::hover(),
+                                            );
+                                            ui.painter().rect_filled(
+                                                rect,
+                                                4.0,
+                                                Color32::from_rgb(237, 237, 237),
+                                            );
+                                            ui.painter().image(
+                                                qr.id(),
+                                                rect.shrink(4.0),
+                                                Rect::from_min_max(
+                                                    Pos2::ZERO,
+                                                    Pos2::new(1.0, 1.0),
+                                                ),
+                                                Color32::WHITE,
+                                            );
+                                        }
+                                        ui.label(
+                                            egui::RichText::new(
+                                                "QR обновляется при смене Wi‑Fi сети / IP",
+                                            )
+                                            .size(9.5)
+                                            .color(Color32::from_rgb(133, 133, 139)),
                                         );
                                     }
 

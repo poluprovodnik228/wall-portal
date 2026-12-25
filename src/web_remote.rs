@@ -11,6 +11,7 @@ use std::time::Duration;
 const REMOTE_HTML: &str = include_str!("../assets/web/remote.html");
 
 pub struct WebShared {
+    pub url: String,
     pub kinect: KinectSnapshot,
     pub kinect_config: KinectConfig,
     pub surfaces: Vec<Surface>,
@@ -34,7 +35,6 @@ pub enum WebCommand {
 }
 
 pub struct WebServerInfo {
-    pub url: String,
     pub error: Option<String>,
 }
 
@@ -57,13 +57,15 @@ pub fn spawn(shared: Arc<Mutex<WebShared>>) -> (WebServerInfo, Receiver<WebComma
     let Some((listener, port)) = listener else {
         return (
             WebServerInfo {
-                url: String::new(),
                 error: Some("Не удалось открыть порт веб-пульта".into()),
             },
             rx,
         );
     };
-    let url = format!("http://{}:{}/", local_ip(), port);
+    let initial_url = format!("http://{}:{}/", local_ip(), port);
+    if let Ok(mut state) = shared.lock() {
+        state.url = initial_url;
+    }
     let shared_thread = Arc::clone(&shared);
     let thread_spawn = std::thread::Builder::new()
         .name("web-remote".into())
@@ -78,13 +80,21 @@ pub fn spawn(shared: Arc<Mutex<WebShared>>) -> (WebServerInfo, Receiver<WebComma
             }
         });
     let error = thread_spawn.err().map(|e| e.to_string());
-    (
-        WebServerInfo {
-            url: if error.is_some() { String::new() } else { url },
-            error,
-        },
-        rx,
-    )
+    if error.is_none() {
+        let shared_url = Arc::clone(&shared);
+        let _ = std::thread::Builder::new()
+            .name("web-url".into())
+            .spawn(move || loop {
+                std::thread::sleep(Duration::from_secs(1));
+                let url = format!("http://{}:{}/", local_ip(), port);
+                if let Ok(mut state) = shared_url.lock() {
+                    if state.url != url {
+                        state.url = url;
+                    }
+                }
+            });
+    }
+    (WebServerInfo { error }, rx)
 }
 
 fn local_ip() -> String {
@@ -94,12 +104,30 @@ fn local_ip() -> String {
         }
     }
     if let Ok(sock) = UdpSocket::bind("0.0.0.0:0") {
-        for target in ["192.168.1.1:80", "8.8.8.8:80"] {
+        for target in ["192.168.1.1:80", "192.168.0.1:80", "10.0.0.1:80", "8.8.8.8:80"] {
             if sock.connect(target).is_ok() {
                 if let Ok(addr) = sock.local_addr() {
                     let ip = addr.ip();
                     if !ip.is_loopback() && !ip.is_unspecified() {
                         return ip.to_string();
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "linux")]
+    if let Ok(out) = std::process::Command::new("ip")
+        .args(["-4", "-o", "addr", "show", "scope", "global"])
+        .output()
+    {
+        if out.status.success() {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                if let Some(pos) = line.find(" inet ") {
+                    let rest = &line[pos + 6..];
+                    if let Some(ip) = rest.split('/').next() {
+                        if !ip.is_empty() && ip != "127.0.0.1" {
+                            return ip.to_string();
+                        }
                     }
                 }
             }
@@ -260,6 +288,7 @@ fn state_json(s: &WebShared) -> String {
         "portal_w": s.portal_w,
         "portal_h": s.portal_h,
         "smoothing": s.smoothing,
+        "url": s.url,
     });
     serde_json::to_string(&value).unwrap_or_else(|_| "{}".into())
 }
