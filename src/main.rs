@@ -2544,6 +2544,29 @@ impl WallPortalApp {
                                     );
 
                                     ui.separator();
+                                    ui.label(
+                                        egui::RichText::new("Положение Kinect относительно картинки")
+                                            .size(12.0),
+                                    );
+                                    let (pw, ph) = (
+                                        self.render_state.portal_w,
+                                        self.render_state.portal_h,
+                                    );
+                                    if kinect_position_pad(
+                                        ui,
+                                        &mut self.kinect_config,
+                                        pw,
+                                        ph,
+                                    ) {
+                                        cfg_changed = true;
+                                    }
+                                    ui.label(
+                                        egui::RichText::new("Тяни маркер Kinect по полю; Z — ползунком/полем ниже")
+                                            .size(9.5)
+                                            .color(Color32::from_rgb(133, 133, 139)),
+                                    );
+
+                                    ui.separator();
                                     ui.label(egui::RichText::new("Мотор и LED").size(12.0));
                                     if self.kinect_state.motor_available {
                                         if let Some(t) = self.kinect_state.tilt_deg {
@@ -3239,6 +3262,120 @@ fn adaptive_follow_rate(base_rate: f32, speed_mps: f32) -> f32 {
         0.0
     };
     idle_rate + (fast_rate - idle_rate) * motion
+}
+
+/// Draggable 2D pad: Kinect position (offset X/Y in metres) relative to the
+/// projected picture rectangle. Returns true when the user moved it.
+fn kinect_position_pad(
+    ui: &mut egui::Ui,
+    cfg: &mut KinectConfig,
+    portal_w: f32,
+    portal_h: f32,
+) -> bool {
+    let portal_w = portal_w.max(0.1);
+    let portal_h = portal_h.max(0.1);
+    let half_x = (portal_w * 0.5 + 0.6).max(2.0);
+    let half_y = (portal_h * 0.5 + 0.6).max(1.4);
+    let width = ui.available_width().max(160.0);
+    let height = (width * half_y / half_x).clamp(120.0, 320.0);
+    let (rect, response) = ui.allocate_exact_size(
+        EguiVec2::new(width, height),
+        egui::Sense::click_and_drag(),
+    );
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 6.0, Color32::from_rgb(11, 11, 13));
+    let ppm_x = rect.width() / (2.0 * half_x);
+    let ppm_y = rect.height() / (2.0 * half_y);
+    let map = |x: f32, y: f32| -> Pos2 {
+        Pos2::new(
+            rect.center().x + x * ppm_x,
+            rect.center().y - y * ppm_y,
+        )
+    };
+    // metre grid (0.5 m steps)
+    for i in -8..=8 {
+        let v = i as f32 * 0.5;
+        if v >= -half_x && v <= half_x {
+            let x = map(v, 0.0).x;
+            painter.line_segment(
+                [Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())],
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(237, 237, 237, 14)),
+            );
+        }
+        if v >= -half_y && v <= half_y {
+            let y = map(0.0, v).y;
+            painter.line_segment(
+                [Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)],
+                Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(237, 237, 237, 14)),
+            );
+        }
+    }
+    // projected picture rectangle
+    let p_tl = map(-portal_w * 0.5, portal_h * 0.5);
+    let p_br = map(portal_w * 0.5, -portal_h * 0.5);
+    let portal_rect = Rect::from_two_pos(p_tl, p_br);
+    painter.rect_filled(
+        portal_rect,
+        2.0,
+        Color32::from_rgba_unmultiplied(229, 160, 64, 22),
+    );
+    painter.rect_stroke(
+        portal_rect,
+        2.0,
+        Stroke::new(1.5_f32, Color32::from_rgb(229, 160, 64)),
+    );
+    painter.text(
+        Pos2::new(portal_rect.center().x, portal_rect.top() + 4.0),
+        egui::Align2::CENTER_TOP,
+        "картинка / портал",
+        FontId::proportional(9.5),
+        Color32::from_rgb(229, 160, 64),
+    );
+    painter.line_segment(
+        [rect.center(), map(0.0, 0.0)],
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(237, 237, 237, 40)),
+    );
+    // Kinect marker
+    let kx = cfg.offset_x.clamp(-half_x, half_x);
+    let ky = cfg.offset_y.clamp(-half_y, half_y);
+    let kpos = map(kx, ky);
+    painter.line_segment(
+        [rect.center(), kpos],
+        Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(76, 195, 138, 140)),
+    );
+    painter.circle_filled(kpos, 9.0, Color32::from_rgb(229, 160, 64));
+    painter.circle_stroke(kpos, 9.0, Stroke::new(1.5_f32, Color32::from_rgb(15, 15, 16)));
+    painter.circle_filled(kpos, 3.5, Color32::from_rgb(15, 15, 16));
+    painter.text(
+        Pos2::new(kpos.x, kpos.y + 13.0),
+        egui::Align2::CENTER_TOP,
+        "Kinect",
+        FontId::proportional(10.0),
+        Color32::from_rgb(237, 237, 237),
+    );
+    painter.text(
+        rect.left_top() + EguiVec2::new(6.0, 5.0),
+        egui::Align2::LEFT_TOP,
+        format!("X {:+.2}  Y {:+.2}  Z {:+.2} м", cfg.offset_x, cfg.offset_y, cfg.offset_z),
+        FontId::monospace(9.5),
+        Color32::from_rgb(180, 180, 185),
+    );
+    painter.text(
+        rect.right_bottom() - EguiVec2::new(6.0, 5.0),
+        egui::Align2::RIGHT_BOTTOM,
+        "перетащи маркер",
+        FontId::proportional(9.0),
+        Color32::from_rgb(133, 133, 139),
+    );
+    let mut changed = false;
+    if response.clicked() || response.dragged() {
+        if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+            cfg.offset_x = ((pos.x - rect.center().x) / ppm_x).clamp(-half_x, half_x);
+            cfg.offset_y = (-(pos.y - rect.center().y) / ppm_y).clamp(-half_y, half_y);
+            changed = true;
+        }
+    }
+    changed
 }
 
 /// Keeps an input crop rectangle inside the unit stage with a usable size.
