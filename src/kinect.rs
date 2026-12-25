@@ -1223,6 +1223,49 @@ fn detect_head(
         return None;
     }
     let head_z_m = head_z_mm as f32 / 1000.0;
+    // Depth-skeleton sanity checks: an arbitrary foreground object is not a
+    // head. Require a person-sized head width and a torso/shoulders below it.
+    let head_w_px = (hx1 - hx0 + 1) as f32;
+    let head_w_m = head_w_px * head_z_m / fx;
+    if !(0.09..=0.36).contains(&head_w_m) {
+        return None;
+    }
+    let body_x0 = (u - head_w_px * 3.0).max(0.0) as usize;
+    let body_x1 = (u + head_w_px * 3.0).min((KINECT_W - 1) as f32) as usize;
+    let body_scan_end =
+        ((hy1 + 1) + ((0.9 * fy / head_z_m).ceil() as usize)).min(KINECT_H);
+    let body_min_rows = ((0.18 * fy / head_z_m).ceil() as usize).max(8);
+    let mut body_rows = 0usize;
+    let mut shoulder_w = 0.0f32;
+    let mut body_sum_x = 0.0f32;
+    let mut body_n = 0usize;
+    for y in (hy1 + 1)..body_scan_end {
+        let mut minx = KINECT_W;
+        let mut maxx = 0usize;
+        let mut row_n = 0usize;
+        for x in body_x0..=body_x1 {
+            if is_fg(depth[y * KINECT_W + x]) {
+                minx = minx.min(x);
+                maxx = maxx.max(x);
+                row_n += 1;
+                body_sum_x += x as f32 + 0.5;
+                body_n += 1;
+            }
+        }
+        if row_n >= 3 {
+            body_rows += 1;
+            shoulder_w = shoulder_w.max((maxx - minx + 1) as f32);
+        }
+    }
+    if body_rows < body_min_rows || shoulder_w < head_w_px * 1.35 {
+        return None;
+    }
+    if body_n >= 20 {
+        let body_cx = body_sum_x / body_n as f32;
+        if (body_cx - u).abs() > head_w_px {
+            return None;
+        }
+    }
     let x_cam = (u - KINECT_W as f32 * 0.5) / fx * head_z_m;
     let y_cam = (v - KINECT_H as f32 * 0.5) / fy * head_z_m;
     let mut ex = -x_cam;
@@ -1422,6 +1465,30 @@ mod tests {
         assert!((det.eye.x).abs() < 0.08, "x={}", det.eye.x);
         assert!(det.eye.y.abs() < 0.16, "y={}", det.eye.y);
         assert!((det.eye.z - 3.0).abs() < 0.08, "z={}", det.eye.z);
+    }
+
+    #[test]
+    fn rejects_narrow_post_without_shoulders() {
+        let mut frame = vec![3000u16; KINECT_W * KINECT_H];
+        for y in 150..420 {
+            for x in 310..350 {
+                frame[y * KINECT_W + x] = 1500;
+            }
+        }
+        let mut scratch = DepthScratch::new();
+        assert!(detect_head(&frame, &KinectConfig::default(), &mut scratch).is_none());
+    }
+
+    #[test]
+    fn rejects_floating_round_object() {
+        let mut frame = vec![3000u16; KINECT_W * KINECT_H];
+        for y in 100..140 {
+            for x in 300..340 {
+                frame[y * KINECT_W + x] = 1500;
+            }
+        }
+        let mut scratch = DepthScratch::new();
+        assert!(detect_head(&frame, &KinectConfig::default(), &mut scratch).is_none());
     }
 
     #[test]
