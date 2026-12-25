@@ -1,7 +1,7 @@
 use glam::{Mat3, Vec3};
 use serde::{Deserialize, Serialize};
 use std::ffi::CString;
-use std::os::raw::{c_char, c_int, c_void};
+use std::os::raw::{c_char, c_int, c_long, c_void};
 use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -224,6 +224,12 @@ struct FreenectFrameMode {
 }
 
 #[repr(C)]
+struct Timeval {
+    tv_sec: c_long,
+    tv_usec: c_long,
+}
+
+#[repr(C)]
 struct FreenectRawTiltState {
     accelerometer_x: i16,
     accelerometer_y: i16,
@@ -243,7 +249,7 @@ type SetDepthModeFn = unsafe extern "C" fn(*mut c_void, FreenectFrameMode) -> c_
 type SetDepthCallbackFn = unsafe extern "C" fn(*mut c_void, Option<DepthCb>);
 type StartDepthFn = unsafe extern "C" fn(*mut c_void) -> c_int;
 type StopDepthFn = unsafe extern "C" fn(*mut c_void) -> c_int;
-type ProcessEventsFn = unsafe extern "C" fn(*mut c_void) -> c_int;
+type ProcessEventsTimeoutFn = unsafe extern "C" fn(*mut c_void, *mut Timeval) -> c_int;
 type SetLedFn = unsafe extern "C" fn(*mut c_void, c_int) -> c_int;
 type SetTiltDegsFn = unsafe extern "C" fn(*mut c_void, f64) -> c_int;
 type UpdateTiltStateFn = unsafe extern "C" fn(*mut c_void) -> c_int;
@@ -268,7 +274,7 @@ struct FreenectApi {
     set_video_callback: SetDepthCallbackFn,
     start_video: StartDepthFn,
     stop_video: StopDepthFn,
-    process_events: ProcessEventsFn,
+    process_events_timeout: ProcessEventsTimeoutFn,
     set_led: SetLedFn,
     set_tilt_degs: SetTiltDegsFn,
     update_tilt_state: UpdateTiltStateFn,
@@ -372,9 +378,10 @@ impl FreenectApi {
                         stop_video: std::mem::transmute::<*mut c_void, StopDepthFn>(load(
                             "freenect_stop_video",
                         )?),
-                        process_events: std::mem::transmute::<*mut c_void, ProcessEventsFn>(
-                            load("freenect_process_events")?,
-                        ),
+                        process_events_timeout: std::mem::transmute::<
+                            *mut c_void,
+                            ProcessEventsTimeoutFn,
+                        >(load("freenect_process_events_timeout")?),
                         set_led: std::mem::transmute::<*mut c_void, SetLedFn>(load(
                             "freenect_set_led",
                         )?),
@@ -580,6 +587,21 @@ fn upload_audio_firmware(api: &FreenectApi) -> bool {
     }
 }
 
+fn ensure_audio_firmware(api: &FreenectApi) -> bool {
+    if !firmware_available() {
+        return false;
+    }
+    for attempt in 0..4 {
+        if upload_audio_firmware(api) {
+            return true;
+        }
+        if attempt < 3 {
+            std::thread::sleep(Duration::from_millis(250));
+        }
+    }
+    false
+}
+
 fn open_depth_stream(
     api: &FreenectApi,
     callback_ctx: &mut CallbackCtx,
@@ -775,33 +797,31 @@ fn capture_loop(
     let mut video_seq = 0u64;
 
     while !stop.load(Ordering::Relaxed) {
+        // Bring the audio firmware up BEFORE requesting MOTOR: on a freshly
+        // replugged 1473 the audio device is in 1-interface bootloader state,
+        // and a MOTOR open would reset/re-enumerate it before upload can run.
+        if firmware_available() {
+            let _ = ensure_audio_firmware(&api);
+        }
         let (fctx, dev, motor) = match open_depth_stream(&api, &mut callback_ctx, true) {
             Ok((f, d)) => (f, d, true),
-            Err(_) => {
-                if firmware_available() {
-                    let _ = upload_audio_firmware(&api);
+            Err(_) => match open_depth_stream(&api, &mut callback_ctx, false) {
+                Ok((f, d)) => (f, d, false),
+                Err(err) => {
+                    let mut st = state.lock().unwrap();
+                    st.snapshot.connected = false;
+                    st.snapshot.motor_available = false;
+                    st.snapshot.tilt_deg = None;
+                    st.snapshot.accel = None;
+                    st.snapshot.head = None;
+                    st.snapshot.preview = None;
+                    st.snapshot.video_preview = None;
+                    st.snapshot.error = Some(err);
+                    drop(st);
+                    std::thread::sleep(Duration::from_millis(500));
+                    continue;
                 }
-                match open_depth_stream(&api, &mut callback_ctx, true) {
-                    Ok((f, d)) => (f, d, true),
-                    Err(_) => match open_depth_stream(&api, &mut callback_ctx, false) {
-                        Ok((f, d)) => (f, d, false),
-                        Err(err) => {
-                            let mut st = state.lock().unwrap();
-                            st.snapshot.connected = false;
-                            st.snapshot.motor_available = false;
-                            st.snapshot.tilt_deg = None;
-                            st.snapshot.accel = None;
-                            st.snapshot.head = None;
-                            st.snapshot.preview = None;
-                            st.snapshot.video_preview = None;
-                            st.snapshot.error = Some(err);
-                            drop(st);
-                            std::thread::sleep(Duration::from_millis(500));
-                            continue;
-                        }
-                    },
-                }
-            }
+            },
         };
         fps_frames = 0;
         fps_started = Instant::now();
@@ -840,17 +860,25 @@ fn capture_loop(
             } else {
                 None
             };
+            let mut last_progress = Instant::now();
             while !stop.load(Ordering::Relaxed) {
-                let rc = unsafe { (api.process_events)(fctx) };
+                let mut tv = Timeval {
+                    tv_sec: 0,
+                    tv_usec: 50_000,
+                };
+                let rc = unsafe { (api.process_events_timeout)(fctx, &mut tv) };
                 if rc < 0 {
                     break;
                 }
                 let has_depth = callback_ctx.received;
                 let has_video = callback_ctx.video_received;
                 if !has_depth && !has_video {
-                    std::thread::sleep(Duration::from_millis(1));
+                    if last_progress.elapsed() > Duration::from_secs(2) {
+                        break;
+                    }
                     continue;
                 }
+                last_progress = Instant::now();
                 callback_ctx.received = false;
                 callback_ctx.video_received = false;
                 let cfg = *config.lock().unwrap();
