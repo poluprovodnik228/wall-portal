@@ -17,7 +17,7 @@ use renderer::{
     PortalRenderer, RenderState, WeatherKind, WindowRenderOpts, WindowSurface, WorldKind,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -307,6 +307,7 @@ struct WallPortalApp {
     web_shared: Arc<Mutex<WebShared>>,
     web_qr_url: String,
     web_qr_tex: Option<egui::TextureHandle>,
+    web_corner_targets: HashMap<usize, [[f32; 2]; 4]>,
 
     held_keys: HashSet<KeyCode>,
     drag: Option<DragState>,
@@ -674,6 +675,7 @@ impl WallPortalApp {
             web_shared,
             web_qr_url: String::new(),
             web_qr_tex: None,
+            web_corner_targets: HashMap::new(),
             held_keys: HashSet::new(),
             drag: None,
             selected_point: None,
@@ -881,6 +883,72 @@ impl WallPortalApp {
         ));
     }
 
+    fn apply_web_surface_targets(&mut self, dt: f32) {
+        if self.web_corner_targets.is_empty() {
+            return;
+        }
+        let alpha = 1.0 - (-18.0 * dt.max(0.001)).exp();
+        let mut done = Vec::new();
+        let mut changed = false;
+        for (&idx, target) in &self.web_corner_targets {
+            let Some(surface) = self.surfaces.get_mut(idx) else {
+                done.push(idx);
+                continue;
+            };
+            if surface.surface_type == SurfaceType::Polygon {
+                let mut max_err = 0.0f32;
+                for i in 0..4 {
+                    let tx = target[i][0];
+                    let ty = target[i][1];
+                    let cur = &mut surface.warp_corners[i];
+                    max_err = max_err.max((cur.x - tx).abs().max((cur.y - ty).abs()));
+                    cur.x += (tx - cur.x) * alpha;
+                    cur.y += (ty - cur.y) * alpha;
+                }
+                if max_err < 0.0005 {
+                    for i in 0..4 {
+                        surface.warp_corners[i] = Point2 {
+                            x: target[i][0],
+                            y: target[i][1],
+                        };
+                    }
+                    done.push(idx);
+                }
+                changed = true;
+            } else if surface.points.len() == 4 {
+                let mut max_err = 0.0f32;
+                for i in 0..4 {
+                    let tx = target[i][0];
+                    let ty = target[i][1];
+                    let cur = &mut surface.points[i];
+                    max_err = max_err.max((cur.x - tx).abs().max((cur.y - ty).abs()));
+                    cur.x += (tx - cur.x) * alpha;
+                    cur.y += (ty - cur.y) * alpha;
+                }
+                surface.sync_quad_warp();
+                if max_err < 0.0005 {
+                    for i in 0..4 {
+                        surface.points[i] = Point2 {
+                            x: target[i][0],
+                            y: target[i][1],
+                        };
+                    }
+                    surface.sync_quad_warp();
+                    done.push(idx);
+                }
+                changed = true;
+            } else {
+                done.push(idx);
+            }
+        }
+        for idx in done {
+            self.web_corner_targets.remove(&idx);
+        }
+        if changed {
+            self.queue_layout_save();
+        }
+    }
+
     fn publish_web(&self) {
         if let Ok(mut w) = self.web_shared.lock() {
             w.kinect = self.kinect_state.clone();
@@ -902,26 +970,21 @@ impl WallPortalApp {
                     self.queue_layout_save();
                 }
                 WebCommand::SetCorners { index, corners } => {
-                    if let Some(surface) = self.surfaces.get_mut(index) {
-                        if corners.iter().all(|c| c[0].is_finite() && c[1].is_finite()) {
-                            let pts: Vec<Point2> = corners
-                                .iter()
-                                .map(|c| Point2 {
-                                    x: c[0].clamp(0.0, 1.0),
-                                    y: c[1].clamp(0.0, 1.0),
-                                })
-                                .collect();
-                            if surface.surface_type == SurfaceType::Polygon {
-                                surface.warp_corners = [pts[0], pts[1], pts[2], pts[3]];
-                            } else {
-                                surface.points = pts;
-                                surface.sync_quad_warp();
-                            }
-                            self.queue_layout_save();
+                    if index < self.surfaces.len()
+                        && corners.iter().all(|c| c[0].is_finite() && c[1].is_finite())
+                    {
+                        let mut clamped = [[0.0f32; 2]; 4];
+                        for i in 0..4 {
+                            clamped[i] = [
+                                corners[i][0].clamp(0.0, 1.0),
+                                corners[i][1].clamp(0.0, 1.0),
+                            ];
                         }
+                        self.web_corner_targets.insert(index, clamped);
                     }
                 }
                 WebCommand::ResetCorners(index) => {
+                    self.web_corner_targets.remove(&index);
                     if let Some(surface) = self.surfaces.get_mut(index) {
                         let full = [
                             Point2 { x: 0.0, y: 0.0 },
@@ -1312,6 +1375,7 @@ impl WallPortalApp {
             self.smoothed_eye = self.default_eye;
         }
         self.render_state.eye = self.smoothed_eye;
+        self.apply_web_surface_targets(dt);
         self.publish_web();
         self.refresh_web_qr();
     }
@@ -3257,7 +3321,7 @@ fn adaptive_follow_rate(base_rate: f32, speed_mps: f32) -> f32 {
     let idle_rate = (base_rate + 6.0).max(8.0);
     let fast_rate = base_rate * 6.0 + 25.0;
     let motion = if speed_mps.is_finite() {
-        (speed_mps / 0.35).clamp(0.0, 1.0)
+        (speed_mps / 0.6).clamp(0.0, 1.0)
     } else {
         0.0
     };
@@ -3948,6 +4012,7 @@ impl ApplicationHandler for WallPortalApp {
                         return;
                     }
                     if let Some((si, kind, idx)) = self.hit_test(self.last_cursor, input_stage_rect, preview_rect) {
+                        self.web_corner_targets.clear();
                         self.render_state.selected_idx = si;
                         let mut drag_idx = idx;
                         if kind == HandleKind::Midpoint {

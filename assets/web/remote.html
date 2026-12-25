@@ -417,7 +417,7 @@ canvas.addEventListener('pointermove', (e) => {
   corners[dragIdx] = canvasPoint(e);
   lastLocalEdit = Date.now();
   drawCanvas();
-  if (Date.now() - trapLastSend > 80) {
+  if (Date.now() - trapLastSend > 50) {
     trapLastSend = Date.now();
     sendCorners();
   }

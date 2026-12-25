@@ -674,6 +674,137 @@ fn close_depth_stream(api: &FreenectApi, fctx: *mut c_void, dev: *mut c_void, mo
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct LowPass {
+    value: Option<f32>,
+}
+
+impl LowPass {
+    fn update(&mut self, x: f32, alpha: f32) -> f32 {
+        let y = match self.value {
+            Some(v) => v + alpha * (x - v),
+            None => x,
+        };
+        self.value = Some(y);
+        y
+    }
+}
+
+struct OneEuroAxis {
+    x: LowPass,
+    dx: LowPass,
+    min_cutoff: f32,
+    beta: f32,
+}
+
+impl OneEuroAxis {
+    fn new(min_cutoff: f32, beta: f32) -> Self {
+        Self {
+            x: LowPass::default(),
+            dx: LowPass::default(),
+            min_cutoff,
+            beta,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.x = LowPass::default();
+        self.dx = LowPass::default();
+    }
+
+    fn filter(&mut self, value: f32, dt: f32) -> f32 {
+        let dt = dt.clamp(0.004, 0.2);
+        let dx = match self.x.value {
+            Some(prev) => (value - prev) / dt,
+            None => 0.0,
+        };
+        let dx_alpha = 1.0 - (-std::f32::consts::TAU * dt).exp();
+        let dx_hat = self.dx.update(dx, dx_alpha);
+        let cutoff = self.min_cutoff + self.beta * dx_hat.abs();
+        let alpha = 1.0 - (-std::f32::consts::TAU * cutoff * dt).exp();
+        self.x.update(value, alpha)
+    }
+}
+
+struct EyeStabilizer {
+    samples: [Vec3; 3],
+    len: usize,
+    next: usize,
+    fx: OneEuroAxis,
+    fy: OneEuroAxis,
+    fz: OneEuroAxis,
+    last_at: Option<Instant>,
+    out: Option<Vec3>,
+}
+
+impl EyeStabilizer {
+    fn new() -> Self {
+        Self {
+            samples: [Vec3::ZERO; 3],
+            len: 0,
+            next: 0,
+            fx: OneEuroAxis::new(1.8, 2.0),
+            fy: OneEuroAxis::new(1.8, 2.0),
+            fz: OneEuroAxis::new(1.0, 1.0),
+            last_at: None,
+            out: None,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.len = 0;
+        self.next = 0;
+        self.fx.reset();
+        self.fy.reset();
+        self.fz.reset();
+        self.last_at = None;
+        self.out = None;
+    }
+
+    fn update(&mut self, eye: Vec3, now: Instant) -> Vec3 {
+        if !eye.is_finite() {
+            return self.out.unwrap_or(eye);
+        }
+        if let Some(t) = self.last_at {
+            if now.duration_since(t) > Duration::from_millis(500) {
+                self.reset();
+            }
+        }
+        self.samples[self.next] = eye;
+        self.next = (self.next + 1) % 3;
+        self.len = (self.len + 1).min(3);
+        let mut xs = [0.0f32; 3];
+        let mut ys = [0.0f32; 3];
+        let mut zs = [0.0f32; 3];
+        for i in 0..self.len {
+            xs[i] = self.samples[i].x;
+            ys[i] = self.samples[i].y;
+            zs[i] = self.samples[i].z;
+        }
+        let mid = self.len / 2;
+        let mc = |vals: &mut [f32; 3], len: usize, mid: usize| -> f32 {
+            let slice = &mut vals[..len];
+            slice.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            slice[mid]
+        };
+        let mx = mc(&mut xs, self.len, mid);
+        let my = mc(&mut ys, self.len, mid);
+        let mz = mc(&mut zs, self.len, mid);
+        let dt = self
+            .last_at
+            .map(|t| now.duration_since(t).as_secs_f32())
+            .unwrap_or(0.033);
+        let out = Vec3::new(
+            self.fx.filter(mx, dt),
+            self.fy.filter(my, dt),
+            self.fz.filter(mz, dt),
+        );
+        self.last_at = Some(now);
+        self.out = Some(out);
+        out
+    }
+}
+
 fn motor_control_loop(
     api: &FreenectApi,
     dev_addr: usize,
@@ -769,6 +900,7 @@ fn capture_loop(
     stop: Arc<AtomicBool>,
 ) {
     let mut scratch = DepthScratch::new();
+    let mut stabilizer = EyeStabilizer::new();
     let mut callback_ctx = CallbackCtx {
         frame: vec![0; KINECT_W * KINECT_H],
         received: false,
@@ -827,6 +959,7 @@ fn capture_loop(
         fps_started = Instant::now();
         video_fps_frames = 0;
         video_fps_started = Instant::now();
+        stabilizer.reset();
         {
             let mut st = state.lock().unwrap();
             st.snapshot.motor_available = motor;
@@ -883,7 +1016,10 @@ fn capture_loop(
                 callback_ctx.video_received = false;
                 let cfg = *config.lock().unwrap();
                 if has_depth {
-                    let detection = detect_head(&callback_ctx.frame, &cfg, &mut scratch);
+                    let mut detection = detect_head(&callback_ctx.frame, &cfg, &mut scratch);
+                    if let Some(det) = detection.as_mut() {
+                        det.eye = stabilizer.update(det.eye, Instant::now());
+                    }
                     if let Some(det) = detection {
                         let cy = (det.head_box[1] + det.head_box[3]) * 0.5;
                         let half_h = KINECT_H as f32 * 0.5;
@@ -1409,6 +1545,35 @@ mod tests {
         assert!((moved.eye.x - (base.eye.x + 0.2)).abs() < 0.12);
         assert!((moved.eye.y - (base.eye.y - 0.1)).abs() < 1e-3);
         assert!((moved.eye.z - (base.eye.z + 0.3)).abs() < 1e-3);
+    }
+
+    #[test]
+    fn eye_stabilizer_suppresses_jitter_and_tracks_motion() {
+        let mut st = EyeStabilizer::new();
+        let base = Vec3::new(0.5, 0.2, 2.0);
+        let mut now = Instant::now();
+        let mut max_dev = 0.0f32;
+        for i in 0..90 {
+            now += Duration::from_millis(33);
+            let s = if i % 2 == 0 { 1.0 } else { -1.0 };
+            let raw = base + Vec3::new(0.02 * s, 0.02 * s, 0.04 * s);
+            let out = st.update(raw, now);
+            if i > 5 {
+                max_dev = max_dev.max((out - base).length());
+            }
+        }
+        assert!(max_dev < 0.035, "jitter not suppressed: {max_dev}");
+        let mut st = EyeStabilizer::new();
+        let mut out = Vec3::ZERO;
+        for i in 1..=30 {
+            now += Duration::from_millis(33);
+            out = st.update(Vec3::new(i as f32 * 0.01, 0.0, 2.0), now);
+        }
+        assert!(out.x > 0.15, "stabilizer lags too much: {}", out.x);
+        // A long dropout resets the filter for instant reacquisition.
+        now += Duration::from_millis(800);
+        let jumped = st.update(Vec3::new(1.2, 0.3, 2.0), now);
+        assert!((jumped.x - 1.2).abs() < 0.25, "no reset after dropout: {}", jumped.x);
     }
 
     #[test]
