@@ -6,6 +6,7 @@ mod model;
 mod math;
 mod renderer;
 mod scenes;
+mod web_remote;
 
 use bluemap::load_bluemap_assets;
 use egui::{Color32, FontId, Pos2, Rect, Stroke, Vec2 as EguiVec2};
@@ -18,8 +19,9 @@ use renderer::{
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use web_remote::{WebCommand, WebShared};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalPosition, LogicalSize};
 use winit::event::{ElementState, MouseButton, WindowEvent};
@@ -300,6 +302,9 @@ struct WallPortalApp {
     kinect_preview_tex: Option<egui::TextureHandle>,
     kinect_video_seq: u64,
     kinect_video_tex: Option<egui::TextureHandle>,
+    web_info: web_remote::WebServerInfo,
+    web_rx: std::sync::mpsc::Receiver<WebCommand>,
+    web_shared: Arc<Mutex<WebShared>>,
 
     held_keys: HashSet<KeyCode>,
     drag: Option<DragState>,
@@ -567,6 +572,16 @@ impl WallPortalApp {
         configure_graphite_theme(&egui_ctx);
         let kinect = KinectDevice::spawn(kinect_config);
         let kinect_state = kinect.snapshot();
+        let web_shared = Arc::new(Mutex::new(WebShared {
+            kinect: kinect_state.clone(),
+            kinect_config,
+            surfaces: surfaces.clone(),
+            selected_idx: 0,
+            portal_w,
+            portal_h,
+            smoothing,
+        }));
+        let (web_info, web_rx) = web_remote::spawn(Arc::clone(&web_shared));
 
         Self {
             assets_dir,
@@ -651,6 +666,9 @@ impl WallPortalApp {
             kinect_preview_tex: None,
             kinect_video_seq: 0,
             kinect_video_tex: None,
+            web_info,
+            web_rx,
+            web_shared,
             held_keys: HashSet::new(),
             drag: None,
             selected_point: None,
@@ -801,6 +819,94 @@ impl WallPortalApp {
             }
         }
         self.kinect_state = snap;
+    }
+
+    fn publish_web(&self) {
+        if let Ok(mut w) = self.web_shared.lock() {
+            w.kinect = self.kinect_state.clone();
+            w.kinect_config = self.kinect_config;
+            w.surfaces = self.surfaces.clone();
+            w.selected_idx = self.render_state.selected_idx;
+            w.portal_w = self.render_state.portal_w;
+            w.portal_h = self.render_state.portal_h;
+            w.smoothing = self.smoothing;
+        }
+    }
+
+    fn drain_web_commands(&mut self) {
+        while let Ok(cmd) = self.web_rx.try_recv() {
+            match cmd {
+                WebCommand::SetKinect(cfg) => {
+                    self.kinect_config = cfg.sanitized();
+                    self.kinect.set_config(self.kinect_config);
+                    self.queue_layout_save();
+                }
+                WebCommand::SetCorners { index, corners } => {
+                    if let Some(surface) = self.surfaces.get_mut(index) {
+                        if corners.iter().all(|c| c[0].is_finite() && c[1].is_finite()) {
+                            let pts: Vec<Point2> = corners
+                                .iter()
+                                .map(|c| Point2 {
+                                    x: c[0].clamp(0.0, 1.0),
+                                    y: c[1].clamp(0.0, 1.0),
+                                })
+                                .collect();
+                            if surface.surface_type == SurfaceType::Polygon {
+                                surface.warp_corners = [pts[0], pts[1], pts[2], pts[3]];
+                            } else {
+                                surface.points = pts;
+                                surface.sync_quad_warp();
+                            }
+                            self.queue_layout_save();
+                        }
+                    }
+                }
+                WebCommand::ResetCorners(index) => {
+                    if let Some(surface) = self.surfaces.get_mut(index) {
+                        let full = [
+                            Point2 { x: 0.0, y: 0.0 },
+                            Point2 { x: 1.0, y: 0.0 },
+                            Point2 { x: 1.0, y: 1.0 },
+                            Point2 { x: 0.0, y: 1.0 },
+                        ];
+                        if surface.surface_type == SurfaceType::Polygon {
+                            surface.warp_corners = full;
+                        } else {
+                            surface.points = full.to_vec();
+                            surface.sync_quad_warp();
+                        }
+                        self.queue_layout_save();
+                    }
+                }
+                WebCommand::SelectSurface(index) => {
+                    if index < self.surfaces.len() {
+                        self.render_state.selected_idx = index;
+                    }
+                }
+                WebCommand::SetProjection {
+                    portal_w,
+                    portal_h,
+                    smoothing,
+                } => {
+                    if portal_w.is_finite() {
+                        self.render_state.portal_w = portal_w.clamp(0.3, 5.0);
+                    }
+                    if portal_h.is_finite() {
+                        self.render_state.portal_h = portal_h.clamp(0.3, 4.0);
+                    }
+                    if smoothing.is_finite() {
+                        self.smoothing = smoothing.clamp(0.05, 1.0);
+                    }
+                    self.queue_layout_save();
+                }
+                WebCommand::ResetView => {
+                    self.target_eye = self.default_eye;
+                    self.smoothed_eye = self.default_eye;
+                    self.last_mouse_eye = None;
+                    self.pose_fast = false;
+                }
+            }
+        }
     }
 
     /// Left click on the village model in look mode: center the clicked spot
@@ -1146,6 +1252,7 @@ impl WallPortalApp {
             self.smoothed_eye = self.default_eye;
         }
         self.render_state.eye = self.smoothed_eye;
+        self.publish_web();
     }
 
     fn apply_render_scale(&mut self) {
@@ -2241,6 +2348,23 @@ impl WallPortalApp {
                                             .color(Color32::from_rgb(161, 161, 166)),
                                         );
                                     }
+                                    if let Some(err) = &self.web_info.error {
+                                        ui.label(
+                                            egui::RichText::new(format!("Веб-пульт: {err}"))
+                                                .size(10.0)
+                                                .color(Color32::from_rgb(235, 87, 87)),
+                                        );
+                                    } else {
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "Веб-пульт: {}",
+                                                self.web_info.url
+                                            ))
+                                            .monospace()
+                                            .size(10.0)
+                                            .color(Color32::from_rgb(229, 160, 64)),
+                                        );
+                                    }
 
                                     ui.horizontal(|ui| {
                                         if ui
@@ -2898,6 +3022,7 @@ impl WallPortalApp {
             });
             if !control_drawable0 && !projector_drawable0 {
                 self.sync_kinect();
+                self.drain_web_commands();
                 self.tick_simulation();
                 return;
             }
@@ -2907,6 +3032,7 @@ impl WallPortalApp {
             // no longer includes UI layout time.
             let egui_out = self.build_egui_ui(event_loop);
             self.sync_kinect();
+            self.drain_web_commands();
             self.tick_simulation();
             self.apply_render_scale();
             let control_drawable = self.control_win.as_ref().is_some_and(|cw| {

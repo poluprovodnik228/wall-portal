@@ -1,0 +1,512 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Wall Portal — Пульт</title>
+<style>
+:root {
+  --bg: #0f0f10;
+  --panel: #18181b;
+  --panel2: #202024;
+  --line: rgba(237, 237, 237, 0.12);
+  --text: #ededed;
+  --muted: #a1a1a6;
+  --amber: #e5a040;
+  --green: #4cc38a;
+  --red: #e5484d;
+}
+* { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+html, body { margin: 0; padding: 0; background: var(--bg); color: var(--text); font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; font-size: 15px; }
+body { padding: 0 10px 32px; max-width: 720px; margin: 0 auto; }
+header { position: sticky; top: 0; z-index: 10; margin: 0 -10px; padding: 10px 14px; background: rgba(15,15,16,0.94); backdrop-filter: blur(8px); border-bottom: 1px solid var(--line); display: flex; align-items: center; gap: 10px; }
+header h1 { font-size: 15px; margin: 0; color: var(--amber); letter-spacing: 0.04em; flex: 1; }
+.dot { width: 10px; height: 10px; border-radius: 50%; background: var(--red); display: inline-block; flex: none; }
+.dot.on { background: var(--green); }
+.dot.warn { background: var(--amber); }
+#connText { font-size: 12px; color: var(--muted); }
+.card { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 12px; margin-top: 12px; }
+.card h2 { margin: 0 0 10px; font-size: 14px; color: var(--amber); font-weight: 650; }
+.row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.between { justify-content: space-between; }
+.btn { appearance: none; border: 1px solid var(--line); background: var(--panel2); color: var(--text); border-radius: 8px; padding: 9px 12px; font-size: 13px; font-weight: 550; }
+.btn:active { transform: scale(0.98); }
+.btn.primary { background: var(--amber); color: #1b1307; border-color: transparent; }
+.btn.danger { background: #3a1518; border-color: #6d2228; color: #ffb4b7; }
+.btn.active { background: var(--amber); color: #1b1307; border-color: transparent; }
+.btn:disabled { opacity: 0.4; }
+.seg { display: flex; gap: 6px; flex-wrap: wrap; }
+.seg .btn { padding: 7px 10px; }
+.preview-wrap { position: relative; width: 100%; aspect-ratio: 4 / 3; background: #0a0a0c; border-radius: 8px; overflow: hidden; border: 1px solid var(--line); }
+.preview-wrap img { width: 100%; height: 100%; object-fit: contain; display: block; }
+#headBox { position: absolute; border: 2px solid var(--green); border-radius: 3px; pointer-events: none; display: none; box-shadow: 0 0 0 1px rgba(0,0,0,0.35); }
+.preview-empty { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: var(--muted); font-size: 13px; text-align: center; padding: 16px; }
+.mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.muted { color: var(--muted); }
+.small { font-size: 11.5px; line-height: 1.45; color: var(--muted); }
+.grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.control { margin-top: 10px; }
+.control .label { display: flex; justify-content: space-between; align-items: center; font-size: 12.5px; margin-bottom: 3px; }
+.control .label output { color: var(--amber); font-family: ui-monospace, monospace; font-size: 12px; }
+input[type=range] { width: 100%; accent-color: var(--amber); height: 30px; }
+input[type=number] { width: 100%; background: var(--panel2); border: 1px solid var(--line); color: var(--text); border-radius: 7px; padding: 8px; font-size: 13px; }
+select { width: 100%; background: var(--panel2); border: 1px solid var(--line); color: var(--text); border-radius: 7px; padding: 9px; font-size: 13px; }
+label.check { display: flex; align-items: center; gap: 8px; padding: 8px 0; font-size: 13px; }
+label.check input { width: 20px; height: 20px; accent-color: var(--amber); }
+canvas { width: 100%; aspect-ratio: 4 / 3; display: block; background: #0b0b0d; border: 1px solid var(--line); border-radius: 8px; touch-action: none; }
+.status-line { display: flex; justify-content: space-between; gap: 8px; font-size: 12.5px; padding: 3px 0; }
+.status-line .k { color: var(--muted); }
+.status-line .v { text-align: right; }
+.err { color: var(--red); font-size: 12px; margin-top: 4px; word-break: break-word; }
+.coords { margin-top: 8px; }
+footer { margin-top: 18px; text-align: center; color: var(--muted); font-size: 11px; }
+@media (min-width: 560px) { .grid2 { gap: 12px; } }
+</style>
+</head>
+<body>
+<header>
+  <span id="connDot" class="dot"></span>
+  <h1>WALL PORTAL · ПУЛЬТ</h1>
+  <span id="connText">подключение…</span>
+</header>
+
+<section class="card" id="previewCard">
+  <div class="row between">
+    <h2 style="margin:0">Кинект</h2>
+    <div class="seg">
+      <button class="btn" id="btnPreviewDepth">Глубина</button>
+      <button class="btn" id="btnPreviewRgb">RGB</button>
+    </div>
+  </div>
+  <div style="margin-top:10px" class="preview-wrap">
+    <img id="previewImg" alt="">
+    <div id="previewEmpty" class="preview-empty">Нет кадров Kinect</div>
+    <div id="headBox"></div>
+  </div>
+  <div id="kinectError" class="err"></div>
+  <div class="grid2 coords">
+    <div class="status-line"><span class="k">FPS</span><span class="v mono" id="fpsText">—</span></div>
+    <div class="status-line"><span class="k">Голова</span><span class="v mono" id="headText">—</span></div>
+  </div>
+  <div class="status-line"><span class="k">Глаза X / Y / Z, м</span><span class="v mono" id="eyeText">—</span></div>
+</section>
+
+<section class="card" id="projectionCard">
+  <h2>Проекция и трапеция</h2>
+  <div class="control">
+    <div class="label"><span>Слой</span></div>
+    <select id="surfaceSelect"></select>
+  </div>
+  <div style="margin-top:8px">
+    <canvas id="trapCanvas" width="640" height="480"></canvas>
+  </div>
+  <div class="small" style="margin-top:6px">Тяни 4 угла — это меняет трапецию выбранного слоя. 0 — левый верх, 1 — правый верх, 2 — правый низ, 3 — левый низ.</div>
+  <div class="row" style="margin-top:8px">
+    <button class="btn" id="btnResetCorners">Сбросить 4 угла</button>
+    <button class="btn" id="btnResetView">Сбросить взгляд</button>
+  </div>
+  <div class="grid2" style="margin-top:10px">
+    <div class="control" style="margin-top:0">
+      <div class="label"><span>Ширина портала, м</span></div>
+      <input type="number" id="portalW" min="0.3" max="5" step="0.01">
+    </div>
+    <div class="control" style="margin-top:0">
+      <div class="label"><span>Высота портала, м</span></div>
+      <input type="number" id="portalH" min="0.3" max="4" step="0.01">
+    </div>
+  </div>
+  <div class="control">
+    <div class="label"><span>Плавность слежения</span><output id="smoothingOut"></output></div>
+    <input type="range" id="smoothing" min="0.05" max="1" step="0.01">
+  </div>
+  <button class="btn primary" id="btnApplyProjection" style="width:100%;margin-top:6px">Применить размеры портала</button>
+</section>
+
+<section class="card" id="kinectPositionCard">
+  <h2>Кинект относительно проекции</h2>
+  <div class="grid2">
+    <div class="control" style="margin-top:0"><div class="label"><span>Смещение X, м</span><output id="offset_xOut"></output></div><input type="range" id="offset_x" min="-2" max="2" step="0.01"></div>
+    <div class="control" style="margin-top:0"><div class="label"><span>Смещение Y, м</span><output id="offset_yOut"></output></div><input type="range" id="offset_y" min="-2" max="2" step="0.01"></div>
+    <div class="control" style="margin-top:0"><div class="label"><span>Смещение Z, м</span><output id="offset_zOut"></output></div><input type="range" id="offset_z" min="-2" max="2" step="0.01"></div>
+    <div class="control" style="margin-top:0"><div class="label"><span>Крен, °</span><output id="roll_degOut"></output></div><input type="range" id="roll_deg" min="-180" max="180" step="1"></div>
+    <div class="control" style="margin-top:0"><div class="label"><span>Наклон, °</span><output id="pitch_degOut"></output></div><input type="range" id="pitch_deg" min="-60" max="60" step="1"></div>
+    <div class="control" style="margin-top:0"><div class="label"><span>Рыскание, °</span><output id="yaw_degOut"></output></div><input type="range" id="yaw_deg" min="-60" max="60" step="1"></div>
+    <div class="control" style="margin-top:0"><div class="label"><span>FOV X, °</span><output id="fov_x_degOut"></output></div><input type="range" id="fov_x_deg" min="40" max="80" step="0.5"></div>
+    <div class="control" style="margin-top:0"><div class="label"><span>FOV Y, °</span><output id="fov_y_degOut"></output></div><input type="range" id="fov_y_deg" min="30" max="70" step="0.5"></div>
+    <div class="control" style="margin-top:0"><div class="label"><span>Мин. дальность, м</span><output id="min_depth_mOut"></output></div><input type="range" id="min_depth_m" min="0.4" max="2" step="0.05"></div>
+    <div class="control" style="margin-top:0"><div class="label"><span>Макс. дальность, м</span><output id="max_depth_mOut"></output></div><input type="range" id="max_depth_m" min="1" max="5" step="0.1"></div>
+    <div class="control" style="margin-top:0"><div class="label"><span>Высота головы, м</span><output id="head_band_mOut"></output></div><input type="range" id="head_band_m" min="0.12" max="0.4" step="0.01"></div>
+    <div class="control" style="margin-top:0"><div class="label"><span>Мин. точек</span><output id="min_head_pxOut"></output></div><input type="range" id="min_head_px" min="20" max="400" step="5"></div>
+  </div>
+  <div class="control">
+    <div class="label"><span>Запас ближнего плана, м</span><output id="foreground_margin_mOut"></output></div>
+    <input type="range" id="foreground_margin_m" min="0.15" max="1" step="0.01">
+  </div>
+  <div class="grid2">
+    <label class="check"><input type="checkbox" id="invert_x"> Инверсия X</label>
+    <label class="check"><input type="checkbox" id="invert_y"> Инверсия Y</label>
+  </div>
+</section>
+
+<section class="card" id="motorCard">
+  <h2>Мотор и LED</h2>
+  <div id="motorUnavailable" class="small" style="display:none">Мотор/LED недоступны: нужна аудио-прошивка audios.bin и udev-права USB.</div>
+  <div id="motorControls">
+    <div class="status-line"><span class="k">Текущий наклон</span><span class="v mono" id="currentTilt">—</span></div>
+    <label class="check"><input type="checkbox" id="auto_tilt"> Авто-наклон по голове (эксперимент)</label>
+    <div class="control">
+      <div class="label"><span>Ручной наклон мотора, °</span><output id="tilt_degOut"></output></div>
+      <input type="range" id="tilt_deg" min="-31" max="31" step="1">
+    </div>
+    <div class="small">LED:</div>
+    <div class="seg" id="ledButtons" style="margin-top:6px">
+      <button class="btn" data-led="0">Выкл</button>
+      <button class="btn" data-led="1">Зелёный</button>
+      <button class="btn" data-led="2">Красный</button>
+      <button class="btn" data-led="3">Жёлтый</button>
+      <button class="btn" data-led="4">Мигание</button>
+      <button class="btn" data-led="6">Красно-жёлтое</button>
+    </div>
+    <div class="status-line" style="margin-top:8px"><span class="k">Акселерометр X / Y / Z</span><span class="v mono" id="accelText">—</span></div>
+  </div>
+  <div class="row" style="margin-top:10px">
+    <button class="btn" id="btnResetCalibration">Сбросить калибровку</button>
+  </div>
+</section>
+
+<footer>Wall Portal · локальный веб-пульт</footer>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const kineticKeys = [
+  'offset_x','offset_y','offset_z','roll_deg','pitch_deg','yaw_deg',
+  'fov_x_deg','fov_y_deg','min_depth_m','max_depth_m','head_band_m',
+  'foreground_margin_m','min_head_px'
+];
+const checkKeys = ['invert_x','invert_y'];
+const defaultKinect = () => ({
+  offset_x:0, offset_y:0, offset_z:0, fov_x_deg:57, fov_y_deg:43,
+  min_depth_m:0.6, max_depth_m:3.5, invert_x:false, invert_y:false,
+  roll_deg:0, pitch_deg:0, yaw_deg:0, head_band_m:0.22,
+  foreground_margin_m:0.45, min_head_px:80, preview_rgb:false,
+  led_mode:0, tilt_deg:null, auto_tilt:false
+});
+let state = null;
+let kinectCfg = defaultKinect();
+let previewKind = 'depth';
+let selectedIdx = 0;
+let corners = [[0,0],[1,0],[1,1],[0,1]];
+let dragIdx = -1;
+let lastLocalEdit = 0;
+let lastSeq = { depth: -1, rgb: -1 };
+let sendKinectTimer = 0;
+
+function clamp(v, a, b) { return Math.max(a, Math.min(b, v)); }
+function fmt(v, digits = 2) {
+  if (v === null || v === undefined || Number.isNaN(Number(v))) return '—';
+  return Number(v).toFixed(digits);
+}
+
+function setKinectInputs() {
+  for (const key of kineticKeys) {
+    const el = $(key); if (!el) continue;
+    const v = kinectCfg[key] ?? defaultKinect()[key];
+    el.value = v;
+    $(key + 'Out').textContent = key === 'min_head_px' ? String(Math.round(v)) : fmt(v, key === 'fov_x_deg' || key === 'fov_y_deg' ? 1 : 2);
+  }
+  for (const key of checkKeys) {
+    const el = $(key); if (el) el.checked = !!kinectCfg[key];
+  }
+  const auto = $('auto_tilt'); if (auto) auto.checked = !!kinectCfg.auto_tilt;
+  const tilt = $('tilt_deg');
+  if (tilt) {
+    const current = state?.kinect_status?.tilt_deg;
+    const v = kinectCfg.tilt_deg ?? current ?? 0;
+    tilt.value = clamp(Number(v), -31, 31);
+    $('tilt_degOut').textContent = fmt(tilt.value, 1);
+    tilt.disabled = !!kinectCfg.auto_tilt;
+  }
+  document.querySelectorAll('#ledButtons [data-led]').forEach(b => {
+    b.classList.toggle('active', Number(b.dataset.led) === Number(kinectCfg.led_mode));
+  });
+}
+
+function readKinectInputs() {
+  for (const key of kineticKeys) {
+    const el = $(key); if (!el) continue;
+    let v = Number(el.value);
+    if (key === 'min_head_px') v = Math.round(v);
+    kinectCfg[key] = v;
+  }
+  for (const key of checkKeys) kinectCfg[key] = $(key).checked;
+  kinectCfg.auto_tilt = $('auto_tilt').checked;
+  lastLocalEdit = Date.now();
+  setKinectInputs();
+  scheduleKinectSend();
+}
+
+function scheduleKinectSend() {
+  clearTimeout(sendKinectTimer);
+  sendKinectTimer = setTimeout(sendKinect, 120);
+}
+async function sendKinect() {
+  lastLocalEdit = Date.now();
+  try {
+    await fetch('/api/kinect', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(kinectCfg)
+    });
+  } catch (e) {}
+}
+
+for (const key of kineticKeys) {
+  const el = $(key);
+  if (el) el.addEventListener('input', readKinectInputs);
+}
+for (const key of checkKeys) {
+  const el = $(key);
+  if (el) el.addEventListener('change', readKinectInputs);
+}
+$('auto_tilt').addEventListener('change', readKinectInputs);
+$('tilt_deg').addEventListener('input', () => {
+  const v = Number($('tilt_deg').value);
+  kinectCfg.tilt_deg = v;
+  $('tilt_degOut').textContent = fmt(v, 1);
+  lastLocalEdit = Date.now();
+  scheduleKinectSend();
+});
+document.querySelectorAll('#ledButtons [data-led]').forEach(b => {
+  b.addEventListener('click', () => {
+    kinectCfg.led_mode = Number(b.dataset.led);
+    lastLocalEdit = Date.now();
+    setKinectInputs();
+    scheduleKinectSend();
+  });
+});
+$('btnResetCalibration').addEventListener('click', () => {
+  kinectCfg = defaultKinect();
+  lastLocalEdit = Date.now();
+  setKinectInputs();
+  scheduleKinectSend();
+});
+$('btnResetView').addEventListener('click', () => fetch('/api/view/reset', { method: 'POST' }));
+
+$('btnPreviewDepth').addEventListener('click', () => { previewKind = 'depth'; updatePreviewButtons(); refreshPreview(); });
+$('btnPreviewRgb').addEventListener('click', () => { previewKind = 'rgb'; updatePreviewButtons(); refreshPreview(); });
+function updatePreviewButtons() {
+  $('btnPreviewDepth').classList.toggle('active', previewKind === 'depth');
+  $('btnPreviewRgb').classList.toggle('active', previewKind === 'rgb');
+}
+updatePreviewButtons();
+
+$('smoothing').addEventListener('input', () => { $('smoothingOut').textContent = fmt($('smoothing').value, 2); });
+$('btnApplyProjection').addEventListener('click', async () => {
+  const body = {
+    portal_w: Number($('portalW').value),
+    portal_h: Number($('portalH').value),
+    smoothing: Number($('smoothing').value)
+  };
+  lastLocalEdit = Date.now();
+  try {
+    await fetch('/api/projection', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  } catch (e) {}
+});
+
+function surfaceCorners(surface) {
+  if (!surface) return [[0,0],[1,0],[1,1],[0,1]];
+  const src = surface.type === 'polygon' ? surface.warpCorners : (surface.points || []);
+  const out = [];
+  for (let i = 0; i < 4; i++) {
+    const p = src[i] || [[0,0],[1,0],[1,1],[0,1]][i];
+    out.push([Number(p.x), Number(p.y)]);
+  }
+  return out;
+}
+
+function refreshSurfaceSelect() {
+  const sel = $('surfaceSelect');
+  if (!state || !Array.isArray(state.surfaces)) return;
+  const active = document.activeElement === sel;
+  if (sel.options.length !== state.surfaces.length) {
+    sel.innerHTML = '';
+    state.surfaces.forEach((s, i) => {
+      const opt = document.createElement('option');
+      opt.value = String(i);
+      opt.textContent = `${s.name || s.id || ('Слой ' + (i + 1))} (${s.type || 'quad'})`;
+      sel.appendChild(opt);
+    });
+  }
+  if (!active) sel.value = String(selectedIdx);
+}
+
+$('surfaceSelect').addEventListener('change', async () => {
+  selectedIdx = Number($('surfaceSelect').value);
+  if (state?.surfaces?.[selectedIdx]) corners = surfaceCorners(state.surfaces[selectedIdx]);
+  drawCanvas();
+  try {
+    await fetch('/api/surface/select', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ index: selectedIdx }) });
+  } catch (e) {}
+});
+
+$('btnResetCorners').addEventListener('click', async () => {
+  try {
+    await fetch('/api/surface/reset', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ index: selectedIdx }) });
+  } catch (e) {}
+});
+
+const canvas = $('trapCanvas');
+const ctx = canvas.getContext('2d');
+function canvasPoint(e) {
+  const r = canvas.getBoundingClientRect();
+  return [clamp((e.clientX - r.left) / r.width, 0, 1), clamp((e.clientY - r.top) / r.height, 0, 1)];
+}
+function drawCanvas() {
+  const w = canvas.width, h = canvas.height;
+  ctx.clearRect(0, 0, w, h);
+  ctx.fillStyle = '#0b0b0d'; ctx.fillRect(0, 0, w, h);
+  ctx.strokeStyle = 'rgba(237,237,237,0.10)'; ctx.lineWidth = 1;
+  for (let i = 1; i < 8; i++) {
+    const x = w * i / 8, y = h * i / 8;
+    ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, h); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke();
+  }
+  if (corners.length === 4) {
+    ctx.beginPath();
+    corners.forEach((c, i) => { const x = c[0] * w, y = c[1] * h; if (i === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); });
+    ctx.closePath();
+    ctx.fillStyle = 'rgba(229,160,64,0.12)'; ctx.fill();
+    ctx.strokeStyle = '#e5a040'; ctx.lineWidth = 3; ctx.stroke();
+    corners.forEach((c, i) => {
+      const x = c[0] * w, y = c[1] * h;
+      ctx.beginPath(); ctx.arc(x, y, i === dragIdx ? 16 : 12, 0, Math.PI * 2);
+      ctx.fillStyle = i === dragIdx ? '#ffffff' : '#e5a040'; ctx.fill();
+      ctx.strokeStyle = '#0f0f10'; ctx.lineWidth = 3; ctx.stroke();
+      ctx.fillStyle = '#1b1307'; ctx.font = 'bold 15px system-ui'; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      ctx.fillText(String(i), x, y + 1);
+    });
+  }
+}
+canvas.addEventListener('pointerdown', (e) => {
+  e.preventDefault();
+  canvas.setPointerCapture(e.pointerId);
+  const p = canvasPoint(e);
+  let best = -1, bestDist = Infinity;
+  corners.forEach((c, i) => {
+    const dx = p[0] - c[0], dy = p[1] - c[1];
+    const d = dx * dx + dy * dy;
+    if (d < bestDist) { bestDist = d; best = i; }
+  });
+  if (bestDist <= 0.04) { dragIdx = best; drawCanvas(); }
+});
+canvas.addEventListener('pointermove', (e) => {
+  if (dragIdx < 0) return;
+  e.preventDefault();
+  corners[dragIdx] = canvasPoint(e);
+  drawCanvas();
+});
+function endDrag(e) {
+  if (dragIdx < 0) return;
+  const idx = dragIdx;
+  dragIdx = -1;
+  drawCanvas();
+  lastLocalEdit = Date.now();
+  fetch('/api/surface/corners', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ index: selectedIdx, corners })
+  }).catch(() => {});
+}
+canvas.addEventListener('pointerup', endDrag);
+canvas.addEventListener('pointercancel', endDrag);
+
+function updateStatus() {
+  if (!state) return;
+  const st = state.kinect_status || {};
+  const dot = $('connDot');
+  dot.classList.toggle('on', !!st.connected);
+  dot.classList.toggle('warn', !!st.connected && !st.head);
+  $('connText').textContent = !st.connected ? 'нет устройства' : (st.head ? 'голова найдена' : 'подключён');
+  $('kinectError').textContent = st.error || '';
+  $('fpsText').textContent = st.connected ? `${fmt(st.fps, 0)} / ${fmt(st.video_fps, 0)} FPS` : '—';
+  $('headText').textContent = st.head ? `${Math.round(st.head.pixels)} px · ${fmt(st.head.depth_m, 2)} м` : '—';
+  $('eyeText').textContent = st.head ? st.head.eye.map(v => fmt(v, 2)).join(' / ') : '—';
+  $('currentTilt').textContent = st.tilt_deg === null || st.tilt_deg === undefined ? '—' : `${fmt(st.tilt_deg, 1)}°`;
+  $('accelText').textContent = st.accel ? st.accel.map(v => fmt(v, 1)).join(' / ') : '—';
+  const motorOk = !!st.motor_available;
+  $('motorUnavailable').style.display = motorOk ? 'none' : 'block';
+  $('motorControls').style.display = motorOk ? 'block' : 'none';
+  // head box
+  const box = $('headBox');
+  if (previewKind === 'depth' && st.head && Array.isArray(st.head.head_box)) {
+    const [x0, y0, x1, y1] = st.head.head_box;
+    box.style.display = 'block';
+    box.style.left = `${clamp(x0 / 640, 0, 1) * 100}%`;
+    box.style.top = `${clamp(y0 / 480, 0, 1) * 100}%`;
+    box.style.width = `${clamp((x1 - x0) / 640, 0, 1) * 100}%`;
+    box.style.height = `${clamp((y1 - y0) / 480, 0, 1) * 100}%`;
+  } else {
+    box.style.display = 'none';
+  }
+}
+
+function refreshPreview() {
+  if (!state) return;
+  const st = state.kinect_status || {};
+  const seq = previewKind === 'rgb' ? st.video_seq : st.preview_seq;
+  if (seq === undefined || seq === null) return;
+  const img = $('previewImg');
+  if (lastSeq[previewKind] !== seq || !img.src) {
+    lastSeq[previewKind] = seq;
+    img.src = `/api/preview?kind=${previewKind}&seq=${seq}`;
+  }
+}
+
+$('previewImg').addEventListener('error', () => { $('previewEmpty').style.display = 'flex'; });
+$('previewImg').addEventListener('load', () => { $('previewEmpty').style.display = 'none'; });
+
+async function pollState() {
+  try {
+    const r = await fetch('/api/state', { cache: 'no-store' });
+    if (!r.ok) throw new Error('bad state');
+    const s = await r.json();
+    state = s;
+    selectedIdx = Number.isInteger(s.selected_idx) ? s.selected_idx : 0;
+    if (dragIdx < 0 && $('surfaceSelect') !== document.activeElement) {
+      refreshSurfaceSelect();
+      const surf = s.surfaces?.[selectedIdx];
+      if (surf) {
+        const fresh = surfaceCorners(surf);
+        if (Date.now() - lastLocalEdit > 500) corners = fresh;
+      }
+    }
+    if ($('surfaceSelect').options.length === 0) refreshSurfaceSelect();
+    const editing = document.activeElement && ['INPUT','SELECT','TEXTAREA'].includes(document.activeElement.tagName);
+    if (!editing && Date.now() - lastLocalEdit > 1000 && s.kinect) {
+      kinectCfg = Object.assign(defaultKinect(), s.kinect);
+      setKinectInputs();
+    }
+    if (!editing) {
+      $('portalW').value = fmt(s.portal_w, 2);
+      $('portalH').value = fmt(s.portal_h, 2);
+      $('smoothing').value = s.smoothing;
+      $('smoothingOut').textContent = fmt(s.smoothing, 2);
+    }
+    updateStatus();
+    refreshPreview();
+    drawCanvas();
+  } catch (e) {
+    $('connDot').classList.remove('on');
+    $('connText').textContent = 'нет связи с ПК';
+  }
+}
+async function init() {
+  await pollState();
+  if (state?.kinect) { kinectCfg = Object.assign(defaultKinect(), state.kinect); }
+  setKinectInputs();
+  drawCanvas();
+  setInterval(pollState, 500);
+  setInterval(refreshPreview, 250);
+}
+init();
+</script>
+</body>
+</html>
