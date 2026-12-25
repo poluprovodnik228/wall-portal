@@ -200,6 +200,7 @@ let previewKind = 'depth';
 let selectedIdx = 0;
 let corners = [[0,0],[1,0],[1,1],[0,1]];
 let dragIdx = -1;
+let trapLastSend = 0;
 let kinectPadDrag = false;
 let kinectPadLastSend = 0;
 let lastLocalEdit = 0;
@@ -404,22 +405,30 @@ canvas.addEventListener('pointerdown', (e) => {
   });
   if (bestDist <= 0.04) { dragIdx = best; drawCanvas(); }
 });
+function sendCorners() {
+  return fetch('/api/surface/corners', {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ index: selectedIdx, corners })
+  }).catch(() => {});
+}
 canvas.addEventListener('pointermove', (e) => {
   if (dragIdx < 0) return;
   e.preventDefault();
   corners[dragIdx] = canvasPoint(e);
+  lastLocalEdit = Date.now();
   drawCanvas();
+  if (Date.now() - trapLastSend > 80) {
+    trapLastSend = Date.now();
+    sendCorners();
+  }
 });
 function endDrag(e) {
   if (dragIdx < 0) return;
-  const idx = dragIdx;
   dragIdx = -1;
   drawCanvas();
   lastLocalEdit = Date.now();
-  fetch('/api/surface/corners', {
-    method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ index: selectedIdx, corners })
-  }).catch(() => {});
+  trapLastSend = Date.now();
+  sendCorners();
 }
 canvas.addEventListener('pointerup', endDrag);
 canvas.addEventListener('pointercancel', endDrag);
