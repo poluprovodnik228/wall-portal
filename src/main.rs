@@ -287,8 +287,7 @@ struct WallPortalApp {
     default_eye: Vec3,
     target_eye: Vec3,
     smoothed_eye: Vec3,
-    filter_prev_target: Vec3,
-    filter_target_speed: f32,
+    eye_vel: Vec3,
     smoothing: f32,
     last_tracker_pose: Option<Instant>,
     last_mouse_eye: Option<Instant>,
@@ -657,8 +656,7 @@ impl WallPortalApp {
             default_eye: Vec3::new(0.0, 0.0, 2.0),
             target_eye: Vec3::new(0.0, 0.0, 2.0),
             smoothed_eye: Vec3::new(0.0, 0.0, 2.0),
-            filter_prev_target: Vec3::new(0.0, 0.0, 2.0),
-            filter_target_speed: 0.0,
+            eye_vel: Vec3::ZERO,
             smoothing,
             last_tracker_pose: None,
             last_mouse_eye: None,
@@ -975,6 +973,7 @@ impl WallPortalApp {
                 WebCommand::ResetView => {
                     self.target_eye = self.default_eye;
                     self.smoothed_eye = self.default_eye;
+                    self.eye_vel = Vec3::ZERO;
                     self.kinect_latched_eye = None;
                     self.last_mouse_eye = None;
                     self.pose_fast = false;
@@ -1292,38 +1291,34 @@ impl WallPortalApp {
             }
         }
 
-        // dt-independent damping. Kinect depth poses are already averaged in
-        // the capture thread, so they get the adaptive follow filter, still
-        // scaled by the smoothness slider.
-        let base_rate = self.smoothing * 42.0;
-        if dt > 1e-5 {
-            let target_delta = self.target_eye - self.filter_prev_target;
-            let target_speed = if target_delta.is_finite() {
-                target_delta.length() / dt
-            } else {
-                0.0
-            };
-            self.filter_target_speed = self.filter_target_speed * 0.8 + target_speed * 0.2;
-        }
-        self.filter_prev_target = self.target_eye;
-        // Kinect depth poses are absolute metres from the sensor. At rest damp
-        // residual depth jitter, but open the filter as soon as the target
-        // actually moves so fast motion is not lagged or rejected.
-        let rate = if self.pose_fast {
-            adaptive_follow_rate(base_rate, self.filter_target_speed)
-        } else {
-            base_rate
-        };
-        let alpha = 1.0 - (-rate * dt).exp();
         if !self.target_eye.is_finite() {
             self.target_eye = self.default_eye;
         }
         if !self.smoothed_eye.is_finite() {
             self.smoothed_eye = self.default_eye;
+            self.eye_vel = Vec3::ZERO;
         }
-        self.smoothed_eye = self.smoothed_eye.lerp(self.target_eye, alpha);
-        if !self.smoothed_eye.is_finite() {
-            self.smoothed_eye = self.default_eye;
+        if self.pose_fast {
+            // Critically damped spring: interpolates 30 FPS depth detections
+            // smoothly at render rate (60 FPS), strongly attenuating the 30 Hz
+            // stair-step while keeping motion continuous.
+            let omega = 18.0 + self.smoothing * 55.0;
+            spring_step(
+                &mut self.smoothed_eye,
+                &mut self.eye_vel,
+                self.target_eye,
+                omega,
+                dt,
+            );
+            if !self.smoothed_eye.is_finite() || !self.eye_vel.is_finite() {
+                self.smoothed_eye = self.default_eye;
+                self.eye_vel = Vec3::ZERO;
+            }
+        } else {
+            self.eye_vel = Vec3::ZERO;
+            let rate = self.smoothing * 42.0;
+            let alpha = 1.0 - (-rate * dt).exp();
+            self.smoothed_eye = self.smoothed_eye.lerp(self.target_eye, alpha);
         }
         self.render_state.eye = self.smoothed_eye;
         self.publish_web();
@@ -2360,6 +2355,7 @@ impl WallPortalApp {
                                     if ui.button("Сбросить взгляд").clicked() {
                                         self.target_eye = self.default_eye;
                                         self.smoothed_eye = self.default_eye;
+                                        self.eye_vel = Vec3::ZERO;
                                         self.kinect_latched_eye = None;
                                         self.last_mouse_eye = None;
                                         self.pose_fast = false;
@@ -3274,9 +3270,19 @@ fn accumulate_fps_window(frames: &mut u32, accum: &mut f32, raw_dt: f32) -> Opti
     }
 }
 
-/// Follow rate for Kinect eye positions. Slow/stationary targets get a lower
-/// rate to suppress depth noise; real motion above a few cm/s opens the filter
-/// quickly.
+/// Critically damped spring step for smooth 60 FPS interpolation of the
+/// 30 FPS Kinect target without overshoot.
+fn spring_step(pos: &mut Vec3, vel: &mut Vec3, target: Vec3, omega: f32, dt: f32) {
+    let dt = dt.clamp(0.0, 0.05);
+    let omega = omega.max(0.001);
+    // Exact critically damped solution, stable for any frame time.
+    let e = *pos - target;
+    let k = (*vel + e * omega) * dt;
+    let decay = (-omega * dt).exp();
+    *pos = target + (e + k) * decay;
+    *vel = (*vel - k * omega) * decay;
+}
+
 fn adaptive_follow_rate(base_rate: f32, speed_mps: f32) -> f32 {
     let idle_rate = (base_rate + 6.0).max(8.0);
     let fast_rate = base_rate * 6.0 + 25.0;
@@ -4230,15 +4236,24 @@ mod follow_filter_tests {
     use super::*;
 
     #[test]
-    fn follow_rate_opens_with_real_motion() {
-        let base = 21.0;
-        let still = adaptive_follow_rate(base, 0.0);
-        let moving = adaptive_follow_rate(base, 0.1);
-        let fast = adaptive_follow_rate(base, 2.0);
-        assert!(still < moving);
-        assert!(moving < fast);
-        assert!((fast - (base * 6.0 + 25.0)).abs() < 1e-4);
-        assert!((adaptive_follow_rate(base, f32::NAN) - still).abs() < 1e-4);
+    fn spring_smooths_30_fps_target_at_60_fps() {
+        let mut pos = Vec3::ZERO;
+        let mut vel = Vec3::ZERO;
+        let dt = 1.0 / 60.0;
+        for frame in 0..90 {
+            // Target steps every 2 render frames (30 FPS detection), 1 cm/step.
+            let target = Vec3::new((frame / 2) as f32 * 0.01, 0.0, 2.0);
+            spring_step(&mut pos, &mut vel, target, 37.0, dt);
+        }
+        assert!(pos.x > 0.25, "too much lag: {}", pos.x);
+        assert!(pos.x <= 0.451, "overshoot: {}", pos.x);
+        assert!(pos.is_finite() && vel.is_finite());
+        // Stable even at a slow 20 FPS frame with max smoothing.
+        let mut p2 = Vec3::new(1.0, 0.0, 2.0);
+        let mut v2 = Vec3::ZERO;
+        spring_step(&mut p2, &mut v2, Vec3::new(0.0, 0.0, 2.0), 73.0, 0.05);
+        assert!(p2.is_finite() && v2.is_finite());
+        assert!(p2.x < 1.1, "unstable spring: {}", p2.x);
     }
 
 }
