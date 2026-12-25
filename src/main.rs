@@ -302,6 +302,7 @@ struct WallPortalApp {
     kinect_preview_tex: Option<egui::TextureHandle>,
     kinect_video_seq: u64,
     kinect_video_tex: Option<egui::TextureHandle>,
+    kinect_latched_eye: Option<Vec3>,
     web_info: web_remote::WebServerInfo,
     web_rx: std::sync::mpsc::Receiver<WebCommand>,
     web_shared: Arc<Mutex<WebShared>>,
@@ -669,6 +670,7 @@ impl WallPortalApp {
             kinect_preview_tex: None,
             kinect_video_seq: 0,
             kinect_video_tex: None,
+            kinect_latched_eye: None,
             web_info,
             web_rx,
             web_shared,
@@ -814,13 +816,24 @@ impl WallPortalApp {
         if let Some(head) = snap.head {
             let eye = head.eye;
             if eye.x.is_finite() && eye.y.is_finite() && eye.z.is_finite() {
-                self.last_tracker_pose = Some(Instant::now());
-                self.pose_fast = true;
-                self.target_eye = Vec3::new(
+                let raw = Vec3::new(
                     eye.x.clamp(-5.0, 5.0),
                     eye.y.clamp(-5.0, 5.0),
                     eye.z.clamp(0.35, 10.0),
                 );
+                let dead = self.kinect_config.jitter_deadband_m.clamp(0.0, 0.08);
+                let within = dead > 0.0
+                    && self.kinect_latched_eye.is_some_and(|prev| {
+                        (raw.x - prev.x).abs() <= dead
+                            && (raw.y - prev.y).abs() <= dead
+                            && (raw.z - prev.z).abs() <= dead * 2.0
+                    });
+                if !within {
+                    self.kinect_latched_eye = Some(raw);
+                    self.target_eye = raw;
+                }
+                self.last_tracker_pose = Some(Instant::now());
+                self.pose_fast = true;
             }
         }
         self.kinect_state = snap;
@@ -962,6 +975,7 @@ impl WallPortalApp {
                 WebCommand::ResetView => {
                     self.target_eye = self.default_eye;
                     self.smoothed_eye = self.default_eye;
+                    self.kinect_latched_eye = None;
                     self.last_mouse_eye = None;
                     self.pose_fast = false;
                 }
@@ -2346,6 +2360,7 @@ impl WallPortalApp {
                                     if ui.button("Сбросить взгляд").clicked() {
                                         self.target_eye = self.default_eye;
                                         self.smoothed_eye = self.default_eye;
+                                        self.kinect_latched_eye = None;
                                         self.last_mouse_eye = None;
                                         self.pose_fast = false;
                                     }
@@ -2757,6 +2772,15 @@ impl WallPortalApp {
                                         .add(
                                             egui::Slider::new(&mut self.kinect_config.min_head_px, 20..=400)
                                                 .text("Мин. точек"),
+                                        )
+                                        .changed();
+                                    cfg_changed |= ui
+                                        .add(
+                                            egui::Slider::new(
+                                                &mut self.kinect_config.jitter_deadband_m,
+                                                0.0..=0.06,
+                                            )
+                                            .text("Мёртвая зона, м"),
                                         )
                                         .changed();
                                     if ui.button("Сбросить калибровку").clicked() {

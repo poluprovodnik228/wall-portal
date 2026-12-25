@@ -35,6 +35,9 @@ fn default_min_head_px() -> u32 {
 fn default_auto_tilt() -> bool {
     false
 }
+fn default_jitter_deadband_m() -> f32 {
+    0.015
+}
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct KinectConfig {
@@ -76,6 +79,8 @@ pub struct KinectConfig {
     pub tilt_deg: Option<f32>,
     #[serde(default = "default_auto_tilt")]
     pub auto_tilt: bool,
+    #[serde(default = "default_jitter_deadband_m")]
+    pub jitter_deadband_m: f32,
 }
 
 impl Default for KinectConfig {
@@ -100,6 +105,7 @@ impl Default for KinectConfig {
             led_mode: 0,
             tilt_deg: None,
             auto_tilt: false,
+            jitter_deadband_m: default_jitter_deadband_m(),
         }
     }
 }
@@ -144,6 +150,11 @@ impl KinectConfig {
                 .filter(|v| v.is_finite())
                 .map(|v| v.clamp(-31.0, 31.0)),
             auto_tilt: self.auto_tilt,
+            jitter_deadband_m: finite(
+                self.jitter_deadband_m,
+                default_jitter_deadband_m(),
+            )
+            .clamp(0.0, 0.08),
         }
     }
 }
@@ -1507,6 +1518,7 @@ mod tests {
             max_depth_m: 1.0,
             led_mode: 9,
             tilt_deg: Some(80.0),
+            jitter_deadband_m: 9.0,
             ..KinectConfig::default()
         }
         .sanitized();
@@ -1515,5 +1527,6 @@ mod tests {
         assert!(cfg.max_depth_m > cfg.min_depth_m);
         assert_eq!(cfg.led_mode, 0);
         assert_eq!(cfg.tilt_deg, Some(31.0));
+        assert!((cfg.jitter_deadband_m - 0.08).abs() < 1e-6);
     }
 }

@@ -145,6 +145,10 @@ footer { margin-top: 18px; text-align: center; color: var(--muted); font-size: 1
     <div class="label"><span>Запас ближнего плана, м</span><output id="foreground_margin_mOut"></output></div>
     <input type="range" id="foreground_margin_m" min="0.15" max="1" step="0.01">
   </div>
+  <div class="control">
+    <div class="label"><span>Мёртвая зона (анти-дрожь), м</span><output id="jitter_deadband_mOut"></output></div>
+    <input type="range" id="jitter_deadband_m" min="0" max="0.06" step="0.005">
+  </div>
   <div class="grid2">
     <label class="check"><input type="checkbox" id="invert_x"> Инверсия X</label>
     <label class="check"><input type="checkbox" id="invert_y"> Инверсия Y</label>
@@ -184,7 +188,7 @@ const $ = (id) => document.getElementById(id);
 const kineticKeys = [
   'offset_x','offset_y','offset_z','roll_deg','pitch_deg','yaw_deg',
   'fov_x_deg','fov_y_deg','min_depth_m','max_depth_m','head_band_m',
-  'foreground_margin_m','min_head_px'
+  'foreground_margin_m','min_head_px','jitter_deadband_m'
 ];
 const checkKeys = ['invert_x','invert_y'];
 const defaultKinect = () => ({
@@ -192,7 +196,7 @@ const defaultKinect = () => ({
   min_depth_m:0.6, max_depth_m:3.5, invert_x:false, invert_y:false,
   roll_deg:0, pitch_deg:0, yaw_deg:0, head_band_m:0.22,
   foreground_margin_m:0.45, min_head_px:80, preview_rgb:false,
-  led_mode:0, tilt_deg:null, auto_tilt:false
+  led_mode:0, tilt_deg:null, auto_tilt:false, jitter_deadband_m:0.015
 });
 let state = null;
 let kinectCfg = defaultKinect();
