@@ -148,6 +148,7 @@
     "preview_rgb": false,
     "led_mode": 0,
     "tilt_deg": null,
-    "auto_tilt": false
+    "auto_tilt": false,
+    "jitter_deadband_m": 0.015
   }
 }
